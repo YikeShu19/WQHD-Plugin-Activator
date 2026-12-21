@@ -525,7 +525,12 @@ public struct StaticInspector {
             guard !sizeText.isEmpty, sizeText.allSatisfy({ $0.isNumber }), let storedSize = Int(sizeText) else {
                 throw StaticInspectionError.malformed("ar成员长度字段无效")
             }
-            let nameField = String(decoding: header[0..<16], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            let rawNameField = header[0..<16]
+            guard let decodedNameField = String(bytes: rawNameField, encoding: .utf8),
+                  !decodedNameField.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                throw StaticInspectionError.malformed("ar成员名称不是有效UTF-8或含控制字符")
+            }
+            let nameField = decodedNameField.trimmingCharacters(in: .whitespaces)
             let dataStart = try checkedEnd(offset, 60, label: "ar成员头部")
             let dataEnd = try checkedEnd(dataStart, storedSize, label: "ar成员数据")
             guard dataEnd <= b.count else { throw StaticInspectionError.truncated("ar成员数据超出文件边界") }
@@ -820,6 +825,9 @@ public struct StaticInspector {
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         guard !components.contains(where: { $0 == "." || $0 == ".." }) else {
             throw StaticInspectionError.malformed("ZIP条目包含路径穿越组件")
+        }
+        guard !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw StaticInspectionError.malformed("ZIP条目路径包含控制字符")
         }
         guard path.utf8.count <= maximumPathBytes else {
             throw StaticInspectionError.malformed("ZIP条目路径超长")
