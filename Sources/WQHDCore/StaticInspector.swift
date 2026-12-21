@@ -58,6 +58,21 @@ public struct InspectionReport: Codable, Equatable {
 
     public static let currentSchemaVersion = 1
 
+    /// Decodes a machine-readable report only when its schema is explicitly supported.
+    /// Unknown older or newer versions are rejected rather than silently interpreted lossily.
+    public static func decodeValidatedJSON(_ data: Data) throws -> InspectionReport {
+        let report: InspectionReport
+        do {
+            report = try JSONDecoder().decode(InspectionReport.self, from: data)
+        } catch {
+            throw StaticInspectionError.malformed("报告JSON结构无效")
+        }
+        guard report.schemaVersion == currentSchemaVersion else {
+            throw StaticInspectionError.unsupported("不支持的报告Schema版本：\(report.schemaVersion)")
+        }
+        return report
+    }
+
     public let schemaVersion: Int
     public let fileName: String
     public let byteCount: Int
