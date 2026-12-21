@@ -194,6 +194,9 @@ public struct StaticInspector {
         let maximumStringTableBytes = 8 * 1024 * 1024
 
         for index in 0..<commandCount {
+            guard cursor >= headerSize, cursor <= commandEnd - 8 else {
+                throw StaticInspectionError.truncated("第\(index)条Load Command头部不完整")
+            }
             let command = try readUInt32(b, cursor, littleEndian: littleEndian)
             let size = Int(try readUInt32(b, cursor + 4, littleEndian: littleEndian))
             let commandAlignment = is64Bit ? 8 : 4
@@ -251,6 +254,10 @@ public struct StaticInspector {
                 guard !symbolBytes.overflow else { throw StaticInspectionError.malformed("符号表长度溢出") }
                 let symbolEnd = try checkedEnd(symbolOffset, symbolBytes.partialValue, label: "符号表")
                 let stringEnd = try checkedEnd(stringOffset, stringSize, label: "符号字符串表")
+                if symbolBytes.partialValue > 0 && stringSize > 0 &&
+                   symbolOffset < stringEnd && stringOffset < symbolEnd {
+                    throw StaticInspectionError.malformed("符号表与符号字符串表范围重叠")
+                }
                 guard (symbolBytes.partialValue == 0 || symbolOffset >= commandEnd),
                       (stringSize == 0 || stringOffset >= commandEnd),
                       symbolEnd <= b.count, stringEnd <= b.count else {
