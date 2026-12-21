@@ -10,12 +10,13 @@ func run() -> Int32 {
 
     let url = URL(fileURLWithPath: arguments[0])
     do {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        if let size = attributes[.size] as? NSNumber,
-           size.intValue > StaticInspector.defaultMaximumInputBytes {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let readLimit = StaticInspector.defaultMaximumInputBytes + 1
+        let data = try handle.read(upToCount: readLimit) ?? Data()
+        guard data.count <= StaticInspector.defaultMaximumInputBytes else {
             throw StaticInspectionError.inputTooLarge(limit: StaticInspector.defaultMaximumInputBytes)
         }
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
         let report = try StaticInspector().inspect(data: data, fileName: url.lastPathComponent)
         print(report.renderedText)
         return 0
