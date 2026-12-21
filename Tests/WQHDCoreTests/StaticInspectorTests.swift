@@ -449,4 +449,24 @@ final class StaticInspectorTests: XCTestCase {
         ))
     }
 
+    func testCapsRenderedLoadCommandList() throws {
+        let commands = (0..<140).map { _ -> [UInt8] in
+            var command: [UInt8] = []
+            put32(0x0000001b, into: &command)
+            put32(8, into: &command)
+            return command
+        }
+        let report = try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: commands)), fileName: "many-commands"
+        )
+        XCTAssertTrue(report.facts.joined().contains("另有12条命令未展示"))
+    }
+
+    func testRejectsOversizedLoadCommandString() {
+        let command = makeDylibCommand(0x0000000c, path: String(repeating: "A", count: 4097))
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: [command])), fileName: "oversized-dylib-name"
+        ))
+    }
+
 }
