@@ -288,7 +288,7 @@ final class StaticInspectorTests: XCTestCase {
     }
 
     func testParsesGNUAndBSDLongARNames() throws {
-        var bytes = Array("!<arch>\\n".utf8)
+        var bytes = Array("!<arch>\n".utf8)
         let nameTable = Array("control.tar.xz/\\ndata.tar.xz/\\n".utf8)
         bytes += makeARRawMember(nameField: "//", payload: nameTable)
         bytes += makeARRawMember(nameField: "/0", payload: [1, 2])
@@ -471,9 +471,9 @@ final class StaticInspectorTests: XCTestCase {
 
 
     func testSanitizesControlCharactersInRenderedFilename() throws {
-        let report = try StaticInspector().inspect(data: Data([0, 1, 2]), fileName: "safe\\nINJECTED\\u{001B}[31m")
-        XCTAssertFalse(report.renderedText.contains("\\nINJECTED"))
-        XCTAssertFalse(report.renderedText.contains("\\u{001B}"))
+        let report = try StaticInspector().inspect(data: Data([0, 1, 2]), fileName: "safe\nINJECTED\u{001B}[31m")
+        XCTAssertFalse(report.renderedText.contains("\nINJECTED"))
+        XCTAssertFalse(report.renderedText.contains("\u{001B}"))
     }
 
     func testRejectsOversizedBSDArchiveMemberName() {
@@ -486,7 +486,7 @@ final class StaticInspectorTests: XCTestCase {
     func testCapsRenderedARMemberNames() throws {
         var bytes = Array("!<arch>\\n".utf8)
         for index in 0..<140 {
-            bytes += makeARMember(name: "member-\\(index)", payload: [UInt8(index & 0xff)])
+            bytes += makeARMember(name: "member-\(index)", payload: [UInt8(index & 0xff)])
         }
         let report = try StaticInspector().inspect(data: Data(bytes), fileName: "many-members.a")
         XCTAssertTrue(report.facts.joined().contains("另有12项未展示"))
