@@ -16,20 +16,62 @@ public enum StaticInspectionError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-public struct InspectionReport: Equatable {
-    public enum Kind: String {
+public struct InspectionFinding: Codable, Equatable, Identifiable {
+    public let id: String
+    public let category: String
+    public let message: String
+
+    public init(id: String, category: String, message: String) {
+        self.id = id
+        self.category = category
+        self.message = message
+    }
+}
+
+public struct InspectionReport: Codable, Equatable {
+    public enum Kind: String, Codable {
         case machO = "Mach-O"
         case universalMachO = "Universal Mach-O"
         case arArchive = "ar归档（Deb容器候选）"
         case zipArchive = "ZIP归档"
         case unknown = "未知格式"
+
+        public var code: String {
+            switch self {
+            case .machO: return "macho"
+            case .universalMachO: return "universal_macho"
+            case .arArchive: return "ar"
+            case .zipArchive: return "zip"
+            case .unknown: return "unknown"
+            }
+        }
     }
 
+    public static let currentSchemaVersion = 1
+
+    public let schemaVersion: Int
     public let fileName: String
     public let byteCount: Int
     public let kind: Kind
     public let facts: [String]
+    public let findings: [InspectionFinding]
     public let evidenceLevel: String
+
+    public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String) {
+        self.schemaVersion = Self.currentSchemaVersion
+        self.fileName = fileName
+        self.byteCount = byteCount
+        self.kind = kind
+        self.facts = facts
+        self.evidenceLevel = evidenceLevel
+        self.findings = facts.enumerated().map { index, message in
+            InspectionFinding(
+                id: String(format: "%@.observation.%03d", kind.code, index + 1),
+                category: kind.code,
+                message: message
+            )
+        }
+    }
 
     public var renderedText: String {
         var lines = [
