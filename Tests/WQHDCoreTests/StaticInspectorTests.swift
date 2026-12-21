@@ -289,7 +289,7 @@ final class StaticInspectorTests: XCTestCase {
 
     func testParsesGNUAndBSDLongARNames() throws {
         var bytes = Array("!<arch>\n".utf8)
-        let nameTable = Array("control.tar.xz/\\ndata.tar.xz/\\n".utf8)
+        let nameTable = Array("control.tar.xz/\ndata.tar.xz/\n".utf8)
         bytes += makeARRawMember(nameField: "//", payload: nameTable)
         bytes += makeARRawMember(nameField: "/0", payload: [1, 2])
         let bsdName = Array("debian-binary".utf8)
@@ -321,13 +321,13 @@ final class StaticInspectorTests: XCTestCase {
 
     func testRejectsZIPControlCharactersInEntryPath() {
         XCTAssertThrowsError(
-            try StaticInspector().inspect(data: makeZIP(name: "Payload/\\u{001B}escape.dylib"), fileName: "control.zip")
+            try StaticInspector().inspect(data: makeZIP(name: "Payload/\u{001B}escape.dylib"), fileName: "control.zip")
         )
     }
 
     func testRejectsARControlCharactersInShortMemberName() {
-        var bytes = Array("!<arch>\\n".utf8)
-        bytes += makeARMember(name: "evil\\u{001B}.o", payload: [1, 2])
+        var bytes = Array("!<arch>\n".utf8)
+        bytes += makeARMember(name: "evil\u{001B}.o", payload: [1, 2])
         XCTAssertThrowsError(
             try StaticInspector().inspect(data: Data(bytes), fileName: "control.a")
         )
@@ -396,7 +396,7 @@ final class StaticInspectorTests: XCTestCase {
 
     func testRejectsGNUARNameOffsetOutsideNameTable() {
         var bytes = Array("!<arch>\n".utf8)
-        bytes += makeARRawMember(nameField: "//", payload: Array("control.tar/\\n".utf8))
+        bytes += makeARRawMember(nameField: "//", payload: Array("control.tar/\n".utf8))
         bytes += makeARRawMember(nameField: "/999", payload: [1, 2])
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "bad-name-offset.deb"))
     }
