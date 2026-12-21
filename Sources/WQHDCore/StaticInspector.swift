@@ -196,7 +196,14 @@ public struct StaticInspector {
         for index in 0..<commandCount {
             let command = try readUInt32(b, cursor, littleEndian: littleEndian)
             let size = Int(try readUInt32(b, cursor + 4, littleEndian: littleEndian))
+            let commandAlignment = is64Bit ? 8 : 4
+            guard size >= 8, size % commandAlignment == 0 else {
+                throw StaticInspectionError.malformed("第\(index)条Load Command长度或对齐无效")
+            }
             let commandRangeEnd = try checkedEnd(cursor, size, label: "Load Command")
+            guard commandRangeEnd <= commandEnd else {
+                throw StaticInspectionError.truncated("第\(index)条Load Command越过声明区域")
+            }
             let name = dylibCommands[command] ?? simpleCommands[command] ?? String(format: "UNKNOWN(0x%08X)", command)
             commandNames.append(name)
 
@@ -244,7 +251,8 @@ public struct StaticInspector {
                 guard !symbolBytes.overflow else { throw StaticInspectionError.malformed("符号表长度溢出") }
                 let symbolEnd = try checkedEnd(symbolOffset, symbolBytes.partialValue, label: "符号表")
                 let stringEnd = try checkedEnd(stringOffset, stringSize, label: "符号字符串表")
-                guard symbolOffset >= commandEnd, stringOffset >= commandEnd,
+                guard (symbolBytes.partialValue == 0 || symbolOffset >= commandEnd),
+                      (stringSize == 0 || stringOffset >= commandEnd),
                       symbolEnd <= b.count, stringEnd <= b.count else {
                     throw StaticInspectionError.truncated("符号表或字符串表越过文件边界/Load Commands区域")
                 }
