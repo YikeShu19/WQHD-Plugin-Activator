@@ -29,7 +29,7 @@ final class StaticInspectorTests: XCTestCase {
         return bytes
     }
 
-    private func makeZIP(name: String = "Payload/Test.dylib", descriptor: [UInt8]? = nil) -> Data {
+    private func makeZIP(name: String = "Payload/Test.dylib", descriptor: [UInt8]? = nil, crc: UInt32 = 0) -> Data {
         let nameBytes = Array(name.utf8)
         var local: [UInt8] = [0x50, 0x4b, 0x03, 0x04]
         put16(20, into: &local); put16(descriptor == nil ? 0 : 8, into: &local); put16(0, into: &local)
@@ -44,7 +44,7 @@ final class StaticInspectorTests: XCTestCase {
         put16(20, into: &central); put16(20, into: &central)
         put16(descriptor == nil ? 0 : 8, into: &central); put16(0, into: &central)
         put16(0, into: &central); put16(0, into: &central)
-        put32(0, into: &central); put32(0, into: &central); put32(0, into: &central)
+        put32(crc, into: &central); put32(0, into: &central); put32(0, into: &central)
         put16(UInt16(nameBytes.count), into: &central)
         put16(0, into: &central); put16(0, into: &central); put16(0, into: &central)
         put16(0, into: &central); put32(0, into: &central); put32(0, into: &central)
@@ -262,6 +262,13 @@ final class StaticInspectorTests: XCTestCase {
     func testAcceptsZIPDataDescriptorWithoutSignature() throws {
         let data = makeZIP(descriptor: makeZIPDescriptor(signature: false))
         XCTAssertNoThrow(try StaticInspector().inspect(data: data, fileName: "unsigned-descriptor.zip"))
+    }
+
+    func testAcceptsZIPDataDescriptorWithoutSignatureWhenCRCEqualsSignature() throws {
+        let signatureValue: UInt32 = 0x08074b50
+        let descriptor = makeZIPDescriptor(signature: false, crc: signatureValue)
+        let data = makeZIP(descriptor: descriptor, crc: signatureValue)
+        XCTAssertNoThrow(try StaticInspector().inspect(data: data, fileName: "crc-equals-descriptor-signature.zip"))
     }
 
     func testRejectsTruncatedZIPDataDescriptor() {
