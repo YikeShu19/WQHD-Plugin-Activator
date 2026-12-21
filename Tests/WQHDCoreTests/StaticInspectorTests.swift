@@ -293,14 +293,14 @@ final class StaticInspectorTests: XCTestCase {
         bytes += makeARRawMember(nameField: "//", payload: nameTable)
         bytes += makeARRawMember(nameField: "/0", payload: [1, 2])
         let bsdName = Array("debian-binary".utf8)
-        bytes += makeARRawMember(nameField: "#1/13", payload: bsdName + Array("2.0\\n".utf8))
+        bytes += makeARRawMember(nameField: "#1/13", payload: bsdName + Array("2.0\n".utf8))
         let report = try StaticInspector().inspect(data: Data(bytes), fileName: "long-names.deb")
         XCTAssertTrue(report.facts.joined().contains("control.tar.xz"))
         XCTAssertTrue(report.facts.joined().contains("debian-binary"))
     }
 
     func testRejectsDuplicateARMemberNames() {
-        var bytes = Array("!<arch>\\n".utf8)
+        var bytes = Array("!<arch>\n".utf8)
         bytes += makeARMember(name: "control.tar", payload: [1, 2])
         bytes += makeARMember(name: "control.tar", payload: [3, 4])
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "duplicate.deb"))
@@ -381,7 +381,7 @@ final class StaticInspectorTests: XCTestCase {
     }
 
     func testRejectsGNUARNameOffsetOutsideNameTable() {
-        var bytes = Array("!<arch>\\n".utf8)
+        var bytes = Array("!<arch>\n".utf8)
         bytes += makeARRawMember(nameField: "//", payload: Array("control.tar/\\n".utf8))
         bytes += makeARRawMember(nameField: "/999", payload: [1, 2])
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "bad-name-offset.deb"))
@@ -478,13 +478,13 @@ final class StaticInspectorTests: XCTestCase {
 
     func testRejectsOversizedBSDArchiveMemberName() {
         let longName = Array(repeating: UInt8(ascii: "x"), count: 4097)
-        var bytes = Array("!<arch>\\n".utf8)
+        var bytes = Array("!<arch>\n".utf8)
         bytes += makeARRawMember(nameField: "#1/4097", payload: longName + [1])
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "long-name.a"))
     }
 
     func testCapsRenderedARMemberNames() throws {
-        var bytes = Array("!<arch>\\n".utf8)
+        var bytes = Array("!<arch>\n".utf8)
         for index in 0..<140 {
             bytes += makeARMember(name: "member-\(index)", payload: [UInt8(index & 0xff)])
         }
@@ -518,8 +518,8 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertEqual(zip.kind, .zipArchive)
         XCTAssertTrue(zip.renderedText.contains("ZIP条目数量：1"))
 
-        var arBytes = Array("!<arch>\\n".utf8)
-        arBytes += makeARMember(name: "debian-binary", payload: Array("2.0\\n".utf8))
+        var arBytes = Array("!<arch>\n".utf8)
+        arBytes += makeARMember(name: "debian-binary", payload: Array("2.0\n".utf8))
         arBytes += makeARMember(name: "control.tar.xz", payload: [1, 2])
         arBytes += makeARMember(name: "data.tar.xz", payload: [3, 4])
         let ar = try StaticInspector().inspect(data: Data(arBytes), fileName: "sample.deb")
