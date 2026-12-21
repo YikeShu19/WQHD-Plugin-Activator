@@ -209,10 +209,15 @@ public struct StaticInspector {
         guard tableEnd <= b.count else { throw StaticInspectionError.truncated("Universal Mach-O架构表不完整") }
 
         var slices: [(start: Int, end: Int, cpu: UInt32, subtype: UInt32, align: UInt32, name: String)] = []
+        var architectureKeys = Set<String>()
         for index in 0..<count {
             let base = 8 + index * entrySize
             let cpu = try readUInt32(b, base, littleEndian: isLittle)
             let subtype = try readUInt32(b, base + 4, littleEndian: isLittle)
+            let architectureKey = "\(cpu):\(subtype)"
+            guard architectureKeys.insert(architectureKey).inserted else {
+                throw StaticInspectionError.malformed("Universal Mach-O存在重复CPU架构声明")
+            }
             let offset: UInt64
             let size: UInt64
             let align: UInt32
@@ -254,12 +259,16 @@ public struct StaticInspector {
             guard innerCPU == cpu && innerSubtype == subtype else {
                 throw StaticInspectionError.malformed("第\(index)个切片CPU信息与fat架构表不一致")
             }
-            _ = try inspectThinMachO(Array(b[start..<end]))
             slices.append((start, end, cpu, subtype, align, "切片\(index + 1)"))
         }
         let sorted = slices.sorted { $0.start < $1.start }
         for pair in zip(sorted, sorted.dropFirst()) where pair.0.end > pair.1.start {
             throw StaticInspectionError.malformed("Universal Mach-O架构切片存在重叠")
+        }
+        // Validate every slice only after all ranges are proven disjoint. This prevents
+        // hostile fat tables from making the same large byte range be copied repeatedly.
+        for slice in slices {
+            _ = try inspectThinMachO(Array(b[slice.start..<slice.end]))
         }
         return ["架构切片数量：\(count)"] + slices.map {
             "\($0.name)：CPU \(String(format: "0x%08X", $0.cpu))，子类型\(String(format: "0x%08X", $0.subtype))，偏移\($0.start)，长度\($0.end - $0.start)，对齐指数\($0.align)"
