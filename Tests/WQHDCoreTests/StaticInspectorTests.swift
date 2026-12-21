@@ -87,6 +87,73 @@ final class StaticInspectorTests: XCTestCase {
         return header + payload + (payload.count % 2 == 1 ? [0x0a] : [])
     }
 
+
+    private func makeDylibCommand(_ command: UInt32, path: String) -> [UInt8] {
+        var bytes: [UInt8] = []
+        put32(command, into: &bytes)
+        put32(0, into: &bytes)
+        put32(24, into: &bytes)
+        put32(0, into: &bytes)
+        put32(0x0001_0000, into: &bytes)
+        put32(0x0001_0000, into: &bytes)
+        bytes += Array(path.utf8) + [0]
+        while bytes.count % 8 != 0 { bytes.append(0) }
+        let size = UInt32(bytes.count)
+        bytes[4] = UInt8(size & 0xff)
+        bytes[5] = UInt8((size >> 8) & 0xff)
+        bytes[6] = UInt8((size >> 16) & 0xff)
+        bytes[7] = UInt8((size >> 24) & 0xff)
+        return bytes
+    }
+
+    private func makeRPathCommand(_ path: String) -> [UInt8] {
+        var bytes: [UInt8] = []
+        put32(0x8000001c, into: &bytes)
+        put32(0, into: &bytes)
+        put32(12, into: &bytes)
+        bytes += Array(path.utf8) + [0]
+        while bytes.count % 8 != 0 { bytes.append(0) }
+        let size = UInt32(bytes.count)
+        bytes[4] = UInt8(size & 0xff)
+        bytes[5] = UInt8((size >> 8) & 0xff)
+        bytes[6] = UInt8((size >> 16) & 0xff)
+        bytes[7] = UInt8((size >> 24) & 0xff)
+        return bytes
+    }
+
+    private func makeMachO64(commands: [[UInt8]], trailing: [UInt8] = []) -> [UInt8] {
+        let loadBytes = commands.flatMap { $0 }
+        var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
+        put32(0x0100000c, into: &bytes)
+        put32(0, into: &bytes)
+        put32(2, into: &bytes)
+        put32(UInt32(commands.count), into: &bytes)
+        put32(UInt32(loadBytes.count), into: &bytes)
+        put32(0, into: &bytes)
+        put32(0, into: &bytes)
+        bytes += loadBytes
+        bytes += trailing
+        return bytes
+    }
+
+    private func makeSymbolTableMachO64(symbolName: String) -> [UInt8] {
+        let symbolOffset: UInt32 = 56
+        let stringTable = [UInt8(0)] + Array(symbolName.utf8) + [0]
+        let stringOffset = symbolOffset + 16
+        var symtab: [UInt8] = []
+        put32(0x2, into: &symtab)
+        put32(24, into: &symtab)
+        put32(symbolOffset, into: &symtab)
+        put32(1, into: &symtab)
+        put32(stringOffset, into: &symtab)
+        put32(UInt32(stringTable.count), into: &symtab)
+        var symbol: [UInt8] = []
+        put32(1, into: &symbol)
+        symbol += [0x0f, 0, 0, 0]
+        for _ in 0..<8 { symbol.append(0) }
+        return makeMachO64(commands: [symtab], trailing: symbol + stringTable)
+    }
+
     func testDetectsZIPWithoutExecutingContents() throws {
         let report = try StaticInspector().inspect(data: makeZIP(), fileName: "sample.zip")
         XCTAssertEqual(report.kind, .zipArchive)
@@ -318,6 +385,68 @@ final class StaticInspectorTests: XCTestCase {
         bytes += makeARRawMember(nameField: "//", payload: Array("control.tar/\\n".utf8))
         bytes += makeARRawMember(nameField: "/999", payload: [1, 2])
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "bad-name-offset.deb"))
+    }
+
+    func testRecognizesDylibDependenciesAndRPaths() throws {
+        let commands = [
+            makeDylibCommand(0x0000000c, path: "@rpath/Frameworks/Example.framework/Example"),
+            makeDylibCommand(0x80000018, path: "/usr/lib/libobjc.A.dylib"),
+            makeRPathCommand("@executable_path/Frameworks")
+        ]
+        let report = try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: commands)), fileName: "dependencies"
+        )
+        let facts = report.facts.joined(separator: "\n")
+        XCTAssertTrue(facts.contains("LC_LOAD_DYLIB"))
+        XCTAssertTrue(facts.contains("@rpath/Frameworks/Example.framework/Example"))
+        XCTAssertTrue(facts.contains("LC_LOAD_WEAK_DYLIB"))
+        XCTAssertTrue(facts.contains("LC_RPATH"))
+        XCTAssertTrue(facts.contains("@executable_path/Frameworks"))
+    }
+
+    func testExtractsBoundedSymbolNameFromLC_SYMTAB() throws {
+        let report = try StaticInspector().inspect(
+            data: Data(makeSymbolTableMachO64(symbolName: "_WQHDProbeEntry")),
+            fileName: "symbols"
+        )
+        XCTAssertTrue(report.facts.joined().contains("_WQHDProbeEntry"))
+        XCTAssertTrue(report.facts.joined().contains("符号表线索"))
+    }
+
+    func testRejectsInvalidDylibNameOffset() {
+        var command = makeDylibCommand(0x0000000c, path: "libExample.dylib")
+        let commandSize = command.count
+        let invalidOffset = UInt32(commandSize + 1)
+        command[8] = UInt8(invalidOffset & 0xff)
+        command[9] = UInt8((invalidOffset >> 8) & 0xff)
+        command[10] = UInt8((invalidOffset >> 16) & 0xff)
+        command[11] = UInt8((invalidOffset >> 24) & 0xff)
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: [command])), fileName: "bad-dylib-offset"
+        ))
+    }
+
+    func testRejectsSymbolTableOutsideMachOFile() {
+        var command: [UInt8] = []
+        put32(0x2, into: &command)
+        put32(24, into: &command)
+        put32(0xfffffff0, into: &command)
+        put32(1, into: &command)
+        put32(0xfffffff8, into: &command)
+        put32(32, into: &command)
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: [command])), fileName: "bad-symtab"
+        ))
+    }
+
+    func testRejectsMisaligned64BitLoadCommand() {
+        var command: [UInt8] = []
+        put32(0x12345678, into: &command)
+        put32(12, into: &command)
+        command += [0, 0, 0, 0]
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: [command])), fileName: "bad-command-alignment"
+        ))
     }
 
 }
