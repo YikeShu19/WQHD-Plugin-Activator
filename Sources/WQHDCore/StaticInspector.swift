@@ -140,6 +140,148 @@ public struct StaticInspector {
         return end.partialValue
     }
 
+    private func readCString(_ bytes: [UInt8], start: Int, limit: Int, label: String) throws -> String {
+        guard start >= 0, limit >= start, limit <= bytes.count else {
+            throw StaticInspectionError.malformed("\(label)字符串范围无效")
+        }
+        guard let terminator = bytes[start..<limit].firstIndex(of: 0) else {
+            throw StaticInspectionError.malformed("\(label)字符串缺少NUL终止符")
+        }
+        guard terminator > start else {
+            throw StaticInspectionError.malformed("\(label)字符串为空")
+        }
+        guard let value = String(bytes: bytes[start..<terminator], encoding: .utf8) else {
+            throw StaticInspectionError.malformed("\(label)字符串不是有效UTF-8")
+        }
+        return value
+    }
+
+    private func inspectMachOLoadCommands(
+        _ b: [UInt8], headerSize: Int, commandCount: Int, commandEnd: Int,
+        littleEndian: Bool, is64Bit: Bool
+    ) throws -> [String] {
+        let dylibCommands: [UInt32: String] = [
+            0x0000000c: "LC_LOAD_DYLIB",
+            0x0000000d: "LC_ID_DYLIB",
+            0x00000020: "LC_LAZY_LOAD_DYLIB",
+            0x80000018: "LC_LOAD_WEAK_DYLIB",
+            0x8000001f: "LC_REEXPORT_DYLIB",
+            0x80000023: "LC_LOAD_UPWARD_DYLIB"
+        ]
+        let simpleCommands: [UInt32: String] = [
+            0x00000001: "LC_SEGMENT", 0x00000002: "LC_SYMTAB",
+            0x00000004: "LC_THREAD", 0x00000005: "LC_UNIXTHREAD",
+            0x0000000e: "LC_LOAD_DYLINKER", 0x0000000f: "LC_ID_DYLINKER",
+            0x00000019: "LC_SEGMENT_64", 0x0000001b: "LC_UUID",
+            0x0000001d: "LC_CODE_SIGNATURE", 0x00000022: "LC_DYLD_INFO",
+            0x80000022: "LC_DYLD_INFO_ONLY", 0x00000024: "LC_VERSION_MIN_MACOSX",
+            0x00000025: "LC_VERSION_MIN_IPHONEOS", 0x00000026: "LC_FUNCTION_STARTS",
+            0x00000029: "LC_DATA_IN_CODE", 0x0000002a: "LC_SOURCE_VERSION",
+            0x0000002c: "LC_LINKER_OPTIMIZATION_HINT", 0x00000032: "LC_BUILD_VERSION",
+            0x8000001c: "LC_RPATH", 0x80000028: "LC_MAIN",
+            0x80000033: "LC_DYLD_EXPORTS_TRIE", 0x80000034: "LC_DYLD_CHAINED_FIXUPS"
+        ]
+
+        var cursor = headerSize
+        var commandNames: [String] = []
+        var dependencies: [String] = []
+        var runtimePaths: [String] = []
+        var symbolFacts: [String] = []
+        var seenSymtab = false
+        let maximumRenderedDependencies = 64
+        let maximumRenderedSymbols = 64
+        let maximumSymbolRecords = 100_000
+        let maximumStringTableBytes = 8 * 1024 * 1024
+
+        for index in 0..<commandCount {
+            let command = try readUInt32(b, cursor, littleEndian: littleEndian)
+            let size = Int(try readUInt32(b, cursor + 4, littleEndian: littleEndian))
+            let commandRangeEnd = try checkedEnd(cursor, size, label: "Load Command")
+            let name = dylibCommands[command] ?? simpleCommands[command] ?? String(format: "UNKNOWN(0x%08X)", command)
+            commandNames.append(name)
+
+            if let dylibName = dylibCommands[command] {
+                guard size >= 24 else {
+                    throw StaticInspectionError.malformed("\(dylibName)结构长度不足")
+                }
+                let nameOffset = Int(try readUInt32(b, cursor + 8, littleEndian: littleEndian))
+                guard nameOffset >= 24, nameOffset < size else {
+                    throw StaticInspectionError.malformed("\(dylibName)名称偏移无效")
+                }
+                let value = try readCString(b, start: cursor + nameOffset, limit: commandRangeEnd, label: dylibName)
+                if dependencies.count < maximumRenderedDependencies {
+                    dependencies.append("\(dylibName)：\(value)")
+                }
+            } else if command == 0x8000001c {
+                guard size >= 12 else { throw StaticInspectionError.malformed("LC_RPATH结构长度不足") }
+                let pathOffset = Int(try readUInt32(b, cursor + 8, littleEndian: littleEndian))
+                guard pathOffset >= 12, pathOffset < size else {
+                    throw StaticInspectionError.malformed("LC_RPATH路径偏移无效")
+                }
+                let value = try readCString(b, start: cursor + pathOffset, limit: commandRangeEnd, label: "LC_RPATH")
+                if runtimePaths.count < maximumRenderedDependencies { runtimePaths.append(value) }
+            } else if command == 0x0000000e || command == 0x0000000f {
+                guard size >= 12 else { throw StaticInspectionError.malformed("\(name)结构长度不足") }
+                let nameOffset = Int(try readUInt32(b, cursor + 8, littleEndian: littleEndian))
+                guard nameOffset >= 12, nameOffset < size else {
+                    throw StaticInspectionError.malformed("\(name)名称偏移无效")
+                }
+                let value = try readCString(b, start: cursor + nameOffset, limit: commandRangeEnd, label: name)
+                dependencies.append("\(name)：\(value)")
+            } else if command == 0x00000002 {
+                guard !seenSymtab else { throw StaticInspectionError.malformed("Mach-O包含重复LC_SYMTAB") }
+                seenSymtab = true
+                guard size == 24 else { throw StaticInspectionError.malformed("LC_SYMTAB长度必须为24字节") }
+                let symbolOffset = Int(try readUInt32(b, cursor + 8, littleEndian: littleEndian))
+                let symbolCount = Int(try readUInt32(b, cursor + 12, littleEndian: littleEndian))
+                let stringOffset = Int(try readUInt32(b, cursor + 16, littleEndian: littleEndian))
+                let stringSize = Int(try readUInt32(b, cursor + 20, littleEndian: littleEndian))
+                let entrySize = is64Bit ? 16 : 12
+                guard symbolCount <= maximumSymbolRecords, stringSize <= maximumStringTableBytes else {
+                    throw StaticInspectionError.malformed("符号表或字符串表超过静态分析资源上限")
+                }
+                let symbolBytes = symbolCount.multipliedReportingOverflow(by: entrySize)
+                guard !symbolBytes.overflow else { throw StaticInspectionError.malformed("符号表长度溢出") }
+                let symbolEnd = try checkedEnd(symbolOffset, symbolBytes.partialValue, label: "符号表")
+                let stringEnd = try checkedEnd(stringOffset, stringSize, label: "符号字符串表")
+                guard symbolOffset >= commandEnd, stringOffset >= commandEnd,
+                      symbolEnd <= b.count, stringEnd <= b.count else {
+                    throw StaticInspectionError.truncated("符号表或字符串表越过文件边界/Load Commands区域")
+                }
+                if symbolCount > 0 && stringSize > 0 {
+                    for symbolIndex in 0..<symbolCount where symbolFacts.count < maximumRenderedSymbols {
+                        let entry = symbolOffset + symbolIndex * entrySize
+                        let stringIndex = Int(try readUInt32(b, entry, littleEndian: littleEndian))
+                        let typeOffset = entry + 4
+                        let symbolType = b[typeOffset]
+                        if stringIndex == 0 || (symbolType & 0xe0) != 0 { continue }
+                        guard stringIndex < stringSize else {
+                            throw StaticInspectionError.malformed("第\(symbolIndex)个符号的字符串索引越界")
+                        }
+                        let symbolName = try readCString(
+                            b, start: stringOffset + stringIndex, limit: stringEnd, label: "符号名称"
+                        )
+                        symbolFacts.append(symbolName)
+                    }
+                }
+            }
+            cursor = commandRangeEnd
+        }
+        guard cursor == commandEnd else {
+            throw StaticInspectionError.malformed("Load Commands实际长度与头部声明不一致")
+        }
+
+        let commandSummary = commandNames.isEmpty ? "无" : commandNames.joined(separator: "、")
+        var facts = [
+            "Load Commands识别：\(commandCount)条；\(commandSummary)。"
+        ]
+        facts.append("动态库/动态链接器名称线索：\(dependencies.isEmpty ? "无" : dependencies.joined(separator: "；"))。")
+        facts.append("运行时搜索路径（LC_RPATH）：\(runtimePaths.isEmpty ? "无" : runtimePaths.joined(separator: "；"))。")
+        facts.append("符号表线索：\(symbolFacts.isEmpty ? (seenSymtab ? "存在符号表，但未提取到可显示名称" : "无LC_SYMTAB") : symbolFacts.joined(separator: "、"))。")
+        facts.append("符号名称最多展示\(maximumRenderedSymbols)项；仅读取受边界约束的符号字符串表，不执行二进制。")
+        return facts
+    }
+
     private func inspectThinMachO(_ b: [UInt8]) throws -> [String] {
         guard b.count >= 28 else { throw StaticInspectionError.truncated("Mach-O头部不足") }
         let littleEndian = b[0] == 0xce || b[0] == 0xcf
@@ -161,33 +303,20 @@ public struct StaticInspector {
             throw StaticInspectionError.truncated("Load Commands区域超出文件边界")
         }
 
-        var cursor = headerSize
-        for index in 0..<Int(commandCount) {
-            guard cursor <= commandEnd - 8 else {
-                throw StaticInspectionError.truncated("第\(index)条Load Command头部不完整")
-            }
-            let size = Int(try readUInt32(b, cursor + 4, littleEndian: littleEndian))
-            guard size >= 8, size % 4 == 0 else {
-                throw StaticInspectionError.malformed("第\(index)条Load Command长度无效")
-            }
-            cursor = try checkedEnd(cursor, size, label: "Load Command")
-            guard cursor <= commandEnd else {
-                throw StaticInspectionError.truncated("第\(index)条Load Command越过声明区域")
-            }
-        }
-        guard cursor == commandEnd else {
-            throw StaticInspectionError.malformed("Load Commands实际长度与头部声明不一致")
-        }
+        let commandFacts = try inspectMachOLoadCommands(
+            b, headerSize: headerSize, commandCount: Int(commandCount),
+            commandEnd: commandEnd, littleEndian: littleEndian, is64Bit: is64Bit
+        )
 
         return [
             "位数：\(is64Bit ? 64 : 32)-bit",
             "字节序：\(littleEndian ? "Little Endian" : "Big Endian")",
             String(format: "CPU类型：0x%08X", cpu),
             String(format: "CPU子类型：0x%08X", subtype),
-            String(format: "文件类型：0x%08X", fileType),
-            "Load Commands：\(commandCount) 条，结构边界检查通过。"
-        ]
+            String(format: "文件类型：0x%08X", fileType)
+        ] + commandFacts
     }
+
 
     private func inspectUniversalMachO(_ b: [UInt8]) throws -> [String] {
         guard b.count >= 8 else { throw StaticInspectionError.truncated("Universal Mach-O头部不足") }
