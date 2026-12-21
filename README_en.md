@@ -2,7 +2,7 @@
 
 **Chinese name: 插件生效器**
 
-[简体中文](README.md) · [English](README_en.md) · [العربية](README_ar.md)
+[简体中文](README.md) · [English](README_en.md) · [العربية](README_ar.md) · [Tiếng Việt](README_vi.md)
 
 This project is currently at an early stage. For confidentiality reasons, its direction, specific features, technical approach, and research details are not being disclosed at this time.
 
