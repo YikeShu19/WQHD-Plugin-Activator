@@ -6,6 +6,15 @@ public enum StaticInspectionError: Error, Equatable, CustomStringConvertible {
     case malformed(String)
     case unsupported(String)
 
+    public var code: String {
+        switch self {
+        case .inputTooLarge: return "input_too_large"
+        case .truncated: return "truncated"
+        case .malformed: return "malformed"
+        case .unsupported: return "unsupported"
+        }
+    }
+
     public var description: String {
         switch self {
         case .inputTooLarge(let limit): return "输入超过限制（\(limit) 字节）"
