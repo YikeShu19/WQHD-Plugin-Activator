@@ -491,4 +491,70 @@ final class StaticInspectorTests: XCTestCase {
         let report = try StaticInspector().inspect(data: Data(bytes), fileName: "many-members.a")
         XCTAssertTrue(report.facts.joined().contains("另有12项未展示"))
     }
+
+    func testStructuredReportHasVersionedStableFindingIDs() throws {
+        let first = try StaticInspector().inspect(data: makeZIP(), fileName: "fixture.zip")
+        let second = try StaticInspector().inspect(data: makeZIP(), fileName: "fixture.zip")
+        XCTAssertEqual(first.schemaVersion, InspectionReport.currentSchemaVersion)
+        XCTAssertEqual(first.findings, second.findings)
+        XCTAssertFalse(first.findings.isEmpty)
+        XCTAssertEqual(first.findings.first?.id, "zip.observation.001")
+        XCTAssertTrue(first.findings.allSatisfy { $0.category == "zip" && !$0.message.isEmpty })
+    }
+
+    func testStructuredReportJSONRoundTrip() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(), fileName: "fixture.zip")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let first = try encoder.encode(report)
+        let decoded = try JSONDecoder().decode(InspectionReport.self, from: first)
+        let second = try encoder.encode(decoded)
+        XCTAssertEqual(report, decoded)
+        XCTAssertEqual(first, second)
+    }
+
+    func testEndToEndReportsAcrossSupportedContainerFamilies() throws {
+        let zip = try StaticInspector().inspect(data: makeZIP(), fileName: "sample.zip")
+        XCTAssertEqual(zip.kind, .zipArchive)
+        XCTAssertTrue(zip.renderedText.contains("ZIP条目数量：1"))
+
+        var arBytes = Array("!<arch>\\n".utf8)
+        arBytes += makeARMember(name: "debian-binary", payload: Array("2.0\\n".utf8))
+        arBytes += makeARMember(name: "control.tar.xz", payload: [1, 2])
+        arBytes += makeARMember(name: "data.tar.xz", payload: [3, 4])
+        let ar = try StaticInspector().inspect(data: Data(arBytes), fileName: "sample.deb")
+        XCTAssertEqual(ar.kind, .arArchive)
+        XCTAssertTrue(ar.renderedText.contains("Deb结构候选：匹配"))
+
+        let thin = try StaticInspector().inspect(data: Data(minimalMachO64()), fileName: "thin")
+        XCTAssertEqual(thin.kind, .machO)
+        XCTAssertTrue(thin.renderedText.contains("位数：64-bit"))
+
+        let slice = minimalMachO64()
+        var fatBytes: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(1, into: &fatBytes)
+        put32BE(0x0100000c, into: &fatBytes)
+        put32BE(0, into: &fatBytes)
+        put32BE(28, into: &fatBytes)
+        put32BE(UInt32(slice.count), into: &fatBytes)
+        put32BE(2, into: &fatBytes)
+        fatBytes += [UInt8](repeating: 0, count: 8)
+        fatBytes += slice
+        let fat = try StaticInspector().inspect(data: Data(fatBytes), fileName: "fat")
+        XCTAssertEqual(fat.kind, .universalMachO)
+        XCTAssertTrue(fat.renderedText.contains("架构切片数量：1"))
+    }
+
+    func testStableInspectionErrorCodes() {
+        let oversized = StaticInspector(maximumInputBytes: 1)
+        XCTAssertThrowsError(try oversized.inspect(data: Data([1, 2]), fileName: "large")) { error in
+            XCTAssertEqual((error as? StaticInspectionError)?.code, "input_too_large")
+        }
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data([0xcf, 0xfa, 0xed, 0xfe]), fileName: "short")) { error in
+            XCTAssertEqual((error as? StaticInspectionError)?.code, "truncated")
+        }
+        XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "../escape"), fileName: "bad.zip")) { error in
+            XCTAssertEqual((error as? StaticInspectionError)?.code, "malformed")
+        }
+    }
 }
