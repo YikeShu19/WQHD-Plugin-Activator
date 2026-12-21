@@ -1,29 +1,86 @@
 import Foundation
 import WQHDCore
 
-func run() -> Int32 {
-    let arguments = Array(CommandLine.arguments.dropFirst())
-    guard arguments.count == 1 else {
-        print("用法：wqhd-inspect <文件路径>")
-        return 2
+private enum CLIExitCode {
+    static let success: Int32 = 0
+    static let usage: Int32 = 2
+    static let input: Int32 = 3
+    static let inspection: Int32 = 4
+    static let encoding: Int32 = 5
+}
+
+private enum OutputFormat {
+    case text
+    case json
+}
+
+private struct CLIOptions {
+    let format: OutputFormat
+    let path: String
+
+    static func parse(_ arguments: [String]) -> CLIOptions? {
+        if arguments.count == 1 {
+            return CLIOptions(format: .text, path: arguments[0])
+        }
+        if arguments.count == 2, arguments[0] == "--json" {
+            return CLIOptions(format: .json, path: arguments[1])
+        }
+        if arguments.count == 2, arguments[0] == "--text" {
+            return CLIOptions(format: .text, path: arguments[1])
+        }
+        return nil
+    }
+}
+
+func run(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int32 {
+    guard let options = CLIOptions.parse(arguments) else {
+        print("用法：wqhd-inspect [--text|--json] <文件路径>")
+        return CLIExitCode.usage
     }
 
-    let url = URL(fileURLWithPath: arguments[0])
+    let url = URL(fileURLWithPath: options.path)
+    let data: Data
     do {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let readLimit = StaticInspector.defaultMaximumInputBytes + 1
-        let data = try handle.read(upToCount: readLimit) ?? Data()
+        data = try handle.read(upToCount: readLimit) ?? Data()
         guard data.count <= StaticInspector.defaultMaximumInputBytes else {
-            throw StaticInspectionError.inputTooLarge(limit: StaticInspector.defaultMaximumInputBytes)
+            print("检查失败：输入超过限制（\(StaticInspector.defaultMaximumInputBytes) 字节）")
+            return CLIExitCode.input
         }
-        let report = try StaticInspector().inspect(data: data, fileName: url.lastPathComponent)
-        print(report.renderedText)
-        return 0
+    } catch {
+        print("读取失败：\(error)")
+        return CLIExitCode.input
+    }
+
+    let report: InspectionReport
+    do {
+        report = try StaticInspector().inspect(data: data, fileName: url.lastPathComponent)
     } catch {
         print("检查失败：\(error)")
-        return 1
+        return CLIExitCode.inspection
     }
+
+    switch options.format {
+    case .text:
+        print(report.renderedText)
+    case .json:
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        do {
+            let encoded = try encoder.encode(report)
+            guard let output = String(data: encoded, encoding: .utf8) else {
+                print("输出失败：JSON不是有效UTF-8")
+                return CLIExitCode.encoding
+            }
+            print(output)
+        } catch {
+            print("输出失败：\(error)")
+            return CLIExitCode.encoding
+        }
+    }
+    return CLIExitCode.success
 }
 
 exit(run())
