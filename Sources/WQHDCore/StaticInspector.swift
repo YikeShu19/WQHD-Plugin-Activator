@@ -222,6 +222,9 @@ public struct StaticInspector {
         guard let value = String(bytes: bytes[start..<terminator], encoding: .utf8) else {
             throw StaticInspectionError.malformed("\(label)字符串不是有效UTF-8")
         }
+        guard !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw StaticInspectionError.malformed("\(label)字符串包含控制字符")
+        }
         return value
     }
 
