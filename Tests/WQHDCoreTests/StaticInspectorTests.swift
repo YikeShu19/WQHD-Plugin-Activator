@@ -538,7 +538,6 @@ final class StaticInspectorTests: XCTestCase {
         put32BE(28, into: &fatBytes)
         put32BE(UInt32(slice.count), into: &fatBytes)
         put32BE(2, into: &fatBytes)
-        fatBytes += [UInt8](repeating: 0, count: 8)
         fatBytes += slice
         let fat = try StaticInspector().inspect(data: Data(fatBytes), fileName: "fat")
         XCTAssertEqual(fat.kind, .universalMachO)
