@@ -309,7 +309,7 @@ final class StaticInspectorTests: XCTestCase {
 
     func testRejectsZIPLocalCentralFilenameMismatch() {
         var bytes = [UInt8](makeZIP())
-        bytes[30] = Character("X").asciiValue!
+        bytes[30] = 0x58
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "mismatched-name.zip"))
     }
 
