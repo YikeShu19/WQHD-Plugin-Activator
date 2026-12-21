@@ -10,4 +10,4 @@ Những thông tin phù hợp để công khai sẽ được chia sẻ vào th�
 
 ---
 
-Dự án này được cấp phép theo **GNU General Public License phiên bản 3.0 בלבד (GPL-3.0-only)**.
+Dự án này được cấp phép theo **GNU General Public License phiên bản 3.0 (GPL-3.0-only)**.
