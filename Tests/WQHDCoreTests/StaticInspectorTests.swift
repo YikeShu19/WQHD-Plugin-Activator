@@ -319,6 +319,20 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertTrue(report.facts.joined().contains("99"))
     }
 
+    func testRejectsZIPControlCharactersInEntryPath() {
+        XCTAssertThrowsError(
+            try StaticInspector().inspect(data: makeZIP(name: "Payload/\\u{001B}escape.dylib"), fileName: "control.zip")
+        )
+    }
+
+    func testRejectsARControlCharactersInShortMemberName() {
+        var bytes = Array("!<arch>\\n".utf8)
+        bytes += makeARMember(name: "evil\\u{001B}.o", payload: [1, 2])
+        XCTAssertThrowsError(
+            try StaticInspector().inspect(data: Data(bytes), fileName: "control.a")
+        )
+    }
+
     func testRejectsAbsoluteAndBackslashZIPPaths() {
         XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "/absolute"), fileName: "absolute.zip"))
         XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "folder\\\\evil"), fileName: "backslash.zip"))
