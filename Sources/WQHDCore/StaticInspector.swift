@@ -769,18 +769,42 @@ public struct StaticInspector {
                     throw StaticInspectionError.malformed("ZIP本地头CRC/长度与中央目录不一致")
                 }
             } else if dataEnd <= centralOffset {
-                var descriptorCursor = dataEnd
-                if descriptorCursor + 4 <= centralOffset &&
-                   Array(b[descriptorCursor..<(descriptorCursor + 4)]) == [0x50, 0x4b, 0x07, 0x08] {
-                    descriptorCursor += 4
+                let descriptorStart = dataEnd
+                let remaining = centralOffset - descriptorStart
+                let hasOptionalSignature = remaining >= 4 &&
+                    Array(b[descriptorStart..<(descriptorStart + 4)]) == [0x50, 0x4b, 0x07, 0x08]
+
+                // The optional signature has the same 32-bit value space as CRC32.
+                // Validate both layouts against the central directory instead of
+                // consuming the prefix unconditionally.
+                var matchingEnds: [Int] = []
+                if remaining >= 12 {
+                    let crc = try readUInt32(b, descriptorStart, littleEndian: true)
+                    let compressedSize = try readUInt32(b, descriptorStart + 4, littleEndian: true)
+                    let uncompressedSize = try readUInt32(b, descriptorStart + 8, littleEndian: true)
+                    if crc == centralCRC && compressedSize == compressed32 &&
+                       uncompressedSize == uncompressed32 {
+                        matchingEnds.append(descriptorStart + 12)
+                    }
                 }
-                let descriptorEnd = try checkedEnd(descriptorCursor, 12, label: "ZIP数据描述符")
-                guard descriptorEnd <= centralOffset else { throw StaticInspectionError.truncated("ZIP数据描述符不完整") }
-                let descriptorCRC = try readUInt32(b, descriptorCursor, littleEndian: true)
-                let descriptorCompressed = try readUInt32(b, descriptorCursor + 4, littleEndian: true)
-                let descriptorUncompressed = try readUInt32(b, descriptorCursor + 8, littleEndian: true)
-                guard descriptorCRC == centralCRC && descriptorCompressed == compressed32 &&
-                      descriptorUncompressed == uncompressed32 else {
+                if hasOptionalSignature && remaining >= 16 {
+                    let signedStart = descriptorStart + 4
+                    let crc = try readUInt32(b, signedStart, littleEndian: true)
+                    let compressedSize = try readUInt32(b, signedStart + 4, littleEndian: true)
+                    let uncompressedSize = try readUInt32(b, signedStart + 8, littleEndian: true)
+                    if crc == centralCRC && compressedSize == compressed32 &&
+                       uncompressedSize == uncompressed32 {
+                        matchingEnds.append(signedStart + 12)
+                    }
+                }
+
+                guard matchingEnds.count == 1, let descriptorEnd = matchingEnds.first else {
+                    if remaining < 12 || (hasOptionalSignature && remaining < 16 && matchingEnds.isEmpty) {
+                        throw StaticInspectionError.truncated("ZIP数据描述符不完整")
+                    }
+                    if matchingEnds.count > 1 {
+                        throw StaticInspectionError.malformed("ZIP数据描述符签名与CRC布局存在歧义")
+                    }
                     throw StaticInspectionError.malformed("ZIP数据描述符与中央目录不一致")
                 }
                 localRanges.append((localOffset, descriptorEnd, name))
