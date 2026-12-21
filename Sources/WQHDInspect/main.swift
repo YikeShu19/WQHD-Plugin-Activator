@@ -43,12 +43,19 @@ func run(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int3
     do {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let readLimit = StaticInspector.defaultMaximumInputBytes + 1
-        data = try handle.read(upToCount: readLimit) ?? Data()
-        guard data.count <= StaticInspector.defaultMaximumInputBytes else {
-            print("检查失败：输入超过限制（\(StaticInspector.defaultMaximumInputBytes) 字节）")
+        let maximumBytes = StaticInspector.defaultMaximumInputBytes
+        var accumulated = Data()
+        while accumulated.count <= maximumBytes {
+            let remaining = maximumBytes + 1 - accumulated.count
+            let chunk = try handle.read(upToCount: min(64 * 1024, remaining)) ?? Data()
+            if chunk.isEmpty { break }
+            accumulated.append(chunk)
+        }
+        guard accumulated.count <= maximumBytes else {
+            print("检查失败：输入超过限制（\(maximumBytes) 字节）")
             return CLIExitCode.input
         }
+        data = accumulated
     } catch {
         print("读取失败：\(error)")
         return CLIExitCode.input
