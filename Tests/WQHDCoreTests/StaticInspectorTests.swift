@@ -1,0 +1,260 @@
+import Foundation
+import XCTest
+@testable import WQHDCore
+
+final class StaticInspectorTests: XCTestCase {
+    private func put16(_ value: UInt16, into bytes: inout [UInt8]) {
+        bytes += [UInt8(value & 0xff), UInt8((value >> 8) & 0xff)]
+    }
+
+    private func put32(_ value: UInt32, into bytes: inout [UInt8]) {
+        bytes += [UInt8(value & 0xff), UInt8((value >> 8) & 0xff),
+                  UInt8((value >> 16) & 0xff), UInt8((value >> 24) & 0xff)]
+    }
+
+    private func put32BE(_ value: UInt32, into bytes: inout [UInt8]) {
+        bytes += [UInt8((value >> 24) & 0xff), UInt8((value >> 16) & 0xff),
+                  UInt8((value >> 8) & 0xff), UInt8(value & 0xff)]
+    }
+
+    private func minimalMachO64(cpu: UInt32 = 0x0100000c, subtype: UInt32 = 0) -> [UInt8] {
+        var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
+        put32(cpu, into: &bytes)
+        put32(subtype, into: &bytes)
+        put32(2, into: &bytes)
+        put32(0, into: &bytes)
+        put32(0, into: &bytes)
+        put32(0, into: &bytes)
+        put32(0, into: &bytes)
+        return bytes
+    }
+
+    private func makeZIP(name: String = "Payload/Test.dylib") -> Data {
+        let nameBytes = Array(name.utf8)
+        var local: [UInt8] = [0x50, 0x4b, 0x03, 0x04]
+        put16(20, into: &local); put16(0, into: &local); put16(0, into: &local)
+        put16(0, into: &local); put16(0, into: &local)
+        put32(0, into: &local); put32(0, into: &local); put32(0, into: &local)
+        put16(UInt16(nameBytes.count), into: &local); put16(0, into: &local)
+        local += nameBytes
+
+        let centralOffset = UInt32(local.count)
+        var central: [UInt8] = [0x50, 0x4b, 0x01, 0x02]
+        put16(20, into: &central); put16(20, into: &central)
+        put16(0, into: &central); put16(0, into: &central)
+        put16(0, into: &central); put16(0, into: &central)
+        put32(0, into: &central); put32(0, into: &central); put32(0, into: &central)
+        put16(UInt16(nameBytes.count), into: &central)
+        put16(0, into: &central); put16(0, into: &central); put16(0, into: &central)
+        put16(0, into: &central); put32(0, into: &central); put32(0, into: &central)
+        central += nameBytes
+
+        var eocd: [UInt8] = [0x50, 0x4b, 0x05, 0x06]
+        put16(0, into: &eocd); put16(0, into: &eocd)
+        put16(1, into: &eocd); put16(1, into: &eocd)
+        put32(UInt32(central.count), into: &eocd)
+        put32(centralOffset, into: &eocd)
+        put16(0, into: &eocd)
+        return Data(local + central + eocd)
+    }
+
+    private func makeARMember(name: String, payload: [UInt8]) -> [UInt8] {
+        var header = Array(repeating: UInt8(ascii: " "), count: 60)
+        let encodedName = Array((name + "/").utf8)
+        header.replaceSubrange(0..<encodedName.count, with: encodedName)
+        let size = Array(String(payload.count).utf8)
+        header.replaceSubrange(48..<(48 + size.count), with: size)
+        header[58] = 0x60
+        header[59] = 0x0a
+        return header + payload + (payload.count % 2 == 1 ? [0x0a] : [])
+    }
+
+
+    private func put64BE(_ value: UInt64, into bytes: inout [UInt8]) {
+        for shift in stride(from: 56, through: 0, by: -8) {
+            bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+        }
+    }
+
+    private func makeARRawMember(nameField: String, payload: [UInt8]) -> [UInt8] {
+        var header = Array(repeating: UInt8(ascii: " "), count: 60)
+        let name = Array(nameField.utf8)
+        header.replaceSubrange(0..<name.count, with: name)
+        let size = Array(String(payload.count).utf8)
+        header.replaceSubrange(48..<(48 + size.count), with: size)
+        header[58] = 0x60
+        header[59] = 0x0a
+        return header + payload + (payload.count % 2 == 1 ? [0x0a] : [])
+    }
+
+    func testDetectsZIPWithoutExecutingContents() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(), fileName: "sample.zip")
+        XCTAssertEqual(report.kind, .zipArchive)
+        XCTAssertTrue(report.facts.joined().contains("Payload/Test.dylib"))
+        XCTAssertTrue(report.renderedText.contains("未解压"))
+    }
+
+    func testRejectsZIPPathTraversal() {
+        XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "../evil"), fileName: "bad.zip"))
+    }
+
+    func testRejectsTruncatedZIPCentralDirectory() {
+        var data = makeZIP()
+        data.removeLast(8)
+        XCTAssertThrowsError(try StaticInspector().inspect(data: data, fileName: "truncated.zip"))
+    }
+
+    func testDetectsUniversalMachOAndListsSlices() throws {
+        var fat: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(1, into: &fat)
+        put32BE(0x0100000c, into: &fat)
+        put32BE(0, into: &fat)
+        put32BE(32, into: &fat)
+        put32BE(32, into: &fat)
+        put32BE(2, into: &fat)
+        fat += [UInt8](repeating: 0, count: 4)
+        fat += minimalMachO64()
+        let report = try StaticInspector().inspect(data: Data(fat), fileName: "universal")
+        XCTAssertEqual(report.kind, .universalMachO)
+        XCTAssertTrue(report.facts.joined().contains("架构切片数量：1"))
+    }
+
+    func testRejectsUniversalMachOOverlappingSlices() {
+        var fat: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(2, into: &fat)
+        for _ in 0..<2 {
+            put32BE(0x0100000c, into: &fat); put32BE(0, into: &fat)
+            put32BE(48, into: &fat); put32BE(32, into: &fat); put32BE(2, into: &fat)
+        }
+        fat += [UInt8](repeating: 0, count: 8)
+        fat += minimalMachO64()
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(fat), fileName: "overlap"))
+    }
+
+    func testDetectsDebArMembers() throws {
+        var bytes = Array("!<arch>\n".utf8)
+        bytes += makeARMember(name: "debian-binary", payload: Array("2.0\n".utf8))
+        bytes += makeARMember(name: "control.tar.xz", payload: [1, 2])
+        bytes += makeARMember(name: "data.tar.xz", payload: [3, 4])
+        let report = try StaticInspector().inspect(data: Data(bytes), fileName: "sample.deb")
+        XCTAssertEqual(report.kind, .arArchive)
+        XCTAssertTrue(report.facts.joined().contains("Deb结构候选：匹配"))
+    }
+
+    func testDetectsUniversalMachO() throws {
+        let data = Data([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 1])
+        XCTAssertThrowsError(try StaticInspector().inspect(data: data, fileName: "short-fat"))
+    }
+
+    func testRejectsOversizedInput() {
+        let inspector = StaticInspector(maximumInputBytes: 4)
+        XCTAssertThrowsError(try inspector.inspect(data: Data(repeating: 0, count: 5), fileName: "large"))
+    }
+
+    func testRejectsTruncatedMachO() {
+        let data = Data([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0])
+        XCTAssertThrowsError(try StaticInspector().inspect(data: data, fileName: "short"))
+    }
+
+    func testParsesMinimalValidMachO64() throws {
+        let report = try StaticInspector().inspect(data: Data(minimalMachO64()), fileName: "sample")
+        XCTAssertEqual(report.kind, .machO)
+        XCTAssertTrue(report.facts.contains("位数：64-bit"))
+    }
+
+    func testRejectsMalformedLoadCommandSize() {
+        var bytes = [UInt8](repeating: 0, count: 40)
+        bytes[0...3] = [0xcf, 0xfa, 0xed, 0xfe]
+        bytes[16...19] = [1, 0, 0, 0]
+        bytes[20...23] = [8, 0, 0, 0]
+        bytes[32...35] = [1, 0, 0, 0]
+        bytes[36...39] = [4, 0, 0, 0]
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "bad"))
+    }
+
+    func testMarksEncryptedZIPEntryWithoutDecrypting() throws {
+        var bytes = [UInt8](makeZIP())
+        let centralOffset = 30 + "Payload/Test.dylib".utf8.count
+        bytes[6] = 1
+        bytes[centralOffset + 8] = 1
+        let report = try StaticInspector().inspect(data: Data(bytes), fileName: "encrypted.zip")
+        XCTAssertTrue(report.facts.joined().contains("加密条目：1"))
+        XCTAssertTrue(report.facts.joined().contains("（加密）"))
+    }
+
+    func testRejectsZIP64SizeSentinel() {
+        var bytes = [UInt8](makeZIP())
+        let centralOffset = 30 + "Payload/Test.dylib".utf8.count
+        bytes[centralOffset + 20] = 0xff
+        bytes[centralOffset + 21] = 0xff
+        bytes[centralOffset + 22] = 0xff
+        bytes[centralOffset + 23] = 0xff
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "zip64.zip"))
+    }
+
+    func testParsesUniversalMachO64ArchitectureTable() throws {
+        let slice = minimalMachO64()
+        var fat: [UInt8] = [0xca, 0xfe, 0xba, 0xbf]
+        put32BE(1, into: &fat)
+        put32BE(0x0100000c, into: &fat)
+        put32BE(0, into: &fat)
+        put64BE(40, into: &fat)
+        put64BE(UInt64(slice.count), into: &fat)
+        put32BE(3, into: &fat)
+        put32BE(0, into: &fat)
+        fat += slice
+        let report = try StaticInspector().inspect(data: Data(fat), fileName: "fat64")
+        XCTAssertTrue(report.facts.joined().contains("架构切片数量：1"))
+    }
+
+    func testRejectsUniversalMachOSliceOutsideFile() {
+        var fat: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(1, into: &fat)
+        put32BE(0x0100000c, into: &fat)
+        put32BE(0, into: &fat)
+        put32BE(32, into: &fat)
+        put32BE(0xffff_ffff, into: &fat)
+        put32BE(2, into: &fat)
+        fat += [UInt8](repeating: 0, count: 4)
+        fat += minimalMachO64()
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(fat), fileName: "bad-slice"))
+    }
+
+    func testParsesGNUAndBSDLongARNames() throws {
+        var bytes = Array("!<arch>\\n".utf8)
+        let nameTable = Array("control.tar.xz/\\ndata.tar.xz/\\n".utf8)
+        bytes += makeARRawMember(nameField: "//", payload: nameTable)
+        bytes += makeARRawMember(nameField: "/0", payload: [1, 2])
+        let bsdName = Array("debian-binary".utf8)
+        bytes += makeARRawMember(nameField: "#1/13", payload: bsdName + Array("2.0\\n".utf8))
+        let report = try StaticInspector().inspect(data: Data(bytes), fileName: "long-names.deb")
+        XCTAssertTrue(report.facts.joined().contains("control.tar.xz"))
+        XCTAssertTrue(report.facts.joined().contains("debian-binary"))
+    }
+
+    func testRejectsDuplicateARMemberNames() {
+        var bytes = Array("!<arch>\\n".utf8)
+        bytes += makeARMember(name: "control.tar", payload: [1, 2])
+        bytes += makeARMember(name: "control.tar", payload: [3, 4])
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "duplicate.deb"))
+    }
+
+
+    func testEncryptedUnknownCompressionMethodRemainsMetadataOnly() throws {
+        var bytes = [UInt8](makeZIP())
+        let centralOffset = 30 + "Payload/Test.dylib".utf8.count
+        bytes[6] = 1
+        bytes[8] = 99
+        bytes[centralOffset + 8] = 1
+        bytes[centralOffset + 10] = 99
+        let report = try StaticInspector().inspect(data: Data(bytes), fileName: "encrypted-aes.zip")
+        XCTAssertTrue(report.facts.joined().contains("加密条目：1"))
+        XCTAssertTrue(report.facts.joined().contains("99"))
+    }
+
+    func testRejectsAbsoluteAndBackslashZIPPaths() {
+        XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "/absolute"), fileName: "absolute.zip"))
+        XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "folder\\\\evil"), fileName: "backslash.zip"))
+    }
+
+}

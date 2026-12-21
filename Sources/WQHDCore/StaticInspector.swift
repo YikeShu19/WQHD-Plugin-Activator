@@ -1,0 +1,575 @@
+import Foundation
+
+public enum StaticInspectionError: Error, Equatable, CustomStringConvertible {
+    case inputTooLarge(limit: Int)
+    case truncated(String)
+    case malformed(String)
+    case unsupported(String)
+
+    public var description: String {
+        switch self {
+        case .inputTooLarge(let limit): return "输入超过限制（\(limit) 字节）"
+        case .truncated(let reason): return "文件被截断：\(reason)"
+        case .malformed(let reason): return "文件结构异常：\(reason)"
+        case .unsupported(let reason): return "暂不支持：\(reason)"
+        }
+    }
+}
+
+public struct InspectionReport: Equatable {
+    public enum Kind: String {
+        case machO = "Mach-O"
+        case universalMachO = "Universal Mach-O"
+        case arArchive = "ar归档（Deb容器候选）"
+        case zipArchive = "ZIP归档"
+        case unknown = "未知格式"
+    }
+
+    public let fileName: String
+    public let byteCount: Int
+    public let kind: Kind
+    public let facts: [String]
+    public let evidenceLevel: String
+
+    public var renderedText: String {
+        var lines = [
+            "WQHD离线静态检查报告",
+            "文件：\(fileName)",
+            "大小：\(byteCount) 字节",
+            "格式：\(kind.rawValue)",
+            "证据等级：\(evidenceLevel)",
+            "",
+            "观察结果："
+        ]
+        lines += facts.map { "• \($0)" }
+        lines += ["", "说明：本报告仅记录静态字节与结构线索；未执行、加载或安装输入内容，不能证明目标App会接受或启用该插件。"]
+        return lines.joined(separator: "\n")
+    }
+}
+
+public struct StaticInspector {
+    public static let defaultMaximumInputBytes = 64 * 1024 * 1024
+    private let maximumInputBytes: Int
+    private let maximumArchiveEntries = 4096
+    private let maximumPathBytes = 4096
+
+    public init(maximumInputBytes: Int = StaticInspector.defaultMaximumInputBytes) {
+        self.maximumInputBytes = max(0, min(maximumInputBytes, 256 * 1024 * 1024))
+    }
+
+    public func inspect(data: Data, fileName: String) throws -> InspectionReport {
+        guard data.count <= maximumInputBytes else {
+            throw StaticInspectionError.inputTooLarge(limit: maximumInputBytes)
+        }
+
+        let bytes = [UInt8](data)
+        let kind = Self.detectKind(bytes)
+        let facts: [String]
+
+        switch kind {
+        case .machO:
+            facts = try inspectThinMachO(bytes)
+        case .universalMachO:
+            facts = try inspectUniversalMachO(bytes)
+        case .arArchive:
+            facts = try inspectAR(bytes)
+        case .zipArchive:
+            facts = try inspectZIP(bytes)
+        case .unknown:
+            facts = ["未匹配当前支持的Mach-O、ar/Deb或ZIP签名。"]
+        }
+
+        return InspectionReport(
+            fileName: fileName,
+            byteCount: data.count,
+            kind: kind,
+            facts: facts,
+            evidenceLevel: "E0"
+        )
+    }
+
+    private static func detectKind(_ b: [UInt8]) -> InspectionReport.Kind {
+        guard b.count >= 4 else { return .unknown }
+        if b.starts(with: [0x7f, 0x45, 0x4c, 0x46]) { return .unknown }
+        if b.starts(with: Array("!<arch>\n".utf8)) { return .arArchive }
+        if b.starts(with: [0x50, 0x4b, 0x03, 0x04]) ||
+            b.starts(with: [0x50, 0x4b, 0x05, 0x06]) ||
+            b.starts(with: [0x50, 0x4b, 0x07, 0x08]) { return .zipArchive }
+
+        let magic = Array(b.prefix(4))
+        if magic == [0xce, 0xfa, 0xed, 0xfe] ||
+            magic == [0xcf, 0xfa, 0xed, 0xfe] ||
+            magic == [0xfe, 0xed, 0xfa, 0xce] ||
+            magic == [0xfe, 0xed, 0xfa, 0xcf] { return .machO }
+
+        if magic == [0xca, 0xfe, 0xba, 0xbe] ||
+            magic == [0xbe, 0xba, 0xfe, 0xca] ||
+            magic == [0xca, 0xfe, 0xba, 0xbf] ||
+            magic == [0xbf, 0xba, 0xfe, 0xca] { return .universalMachO }
+
+        return .unknown
+    }
+
+    private func readUInt32(_ b: [UInt8], _ offset: Int, littleEndian: Bool) throws -> UInt32 {
+        guard offset >= 0, offset <= b.count - 4 else {
+            throw StaticInspectionError.truncated("32位字段越过文件边界")
+        }
+        let value = UInt32(b[offset]) | (UInt32(b[offset + 1]) << 8) |
+            (UInt32(b[offset + 2]) << 16) | (UInt32(b[offset + 3]) << 24)
+        return littleEndian ? value : value.byteSwapped
+    }
+
+    private func readUInt64(_ b: [UInt8], _ offset: Int, littleEndian: Bool) throws -> UInt64 {
+        guard offset >= 0, offset <= b.count - 8 else {
+            throw StaticInspectionError.truncated("64位字段越过文件边界")
+        }
+        var value: UInt64 = 0
+        for index in 0..<8 {
+            let shift = littleEndian ? index * 8 : (7 - index) * 8
+            value |= UInt64(b[offset + index]) << UInt64(shift)
+        }
+        return value
+    }
+
+    private func checkedEnd(_ start: Int, _ length: Int, label: String) throws -> Int {
+        guard start >= 0, length >= 0 else {
+            throw StaticInspectionError.malformed("\(label)出现负偏移或长度")
+        }
+        let end = start.addingReportingOverflow(length)
+        guard !end.overflow else { throw StaticInspectionError.malformed("\(label)整数溢出") }
+        return end.partialValue
+    }
+
+    private func inspectThinMachO(_ b: [UInt8]) throws -> [String] {
+        guard b.count >= 28 else { throw StaticInspectionError.truncated("Mach-O头部不足") }
+        let littleEndian = b[0] == 0xce || b[0] == 0xcf
+        let is64Bit = b[0] == 0xcf || b[3] == 0xcf
+        let headerSize = is64Bit ? 32 : 28
+        guard b.count >= headerSize else { throw StaticInspectionError.truncated("Mach-O头部字段不足") }
+
+        let cpu = try readUInt32(b, 4, littleEndian: littleEndian)
+        let subtype = try readUInt32(b, 8, littleEndian: littleEndian)
+        let fileType = try readUInt32(b, 12, littleEndian: littleEndian)
+        let commandCount = try readUInt32(b, 16, littleEndian: littleEndian)
+        let commandBytes = try readUInt32(b, 20, littleEndian: littleEndian)
+
+        guard commandCount <= 100_000, Int(commandBytes) <= maximumInputBytes else {
+            throw StaticInspectionError.malformed("Load Commands数量或总长度超出安全限制")
+        }
+        let commandEnd = try checkedEnd(headerSize, Int(commandBytes), label: "Load Commands")
+        guard commandEnd <= b.count else {
+            throw StaticInspectionError.truncated("Load Commands区域超出文件边界")
+        }
+
+        var cursor = headerSize
+        for index in 0..<Int(commandCount) {
+            guard cursor <= commandEnd - 8 else {
+                throw StaticInspectionError.truncated("第\(index)条Load Command头部不完整")
+            }
+            let size = Int(try readUInt32(b, cursor + 4, littleEndian: littleEndian))
+            guard size >= 8, size % 4 == 0 else {
+                throw StaticInspectionError.malformed("第\(index)条Load Command长度无效")
+            }
+            cursor = try checkedEnd(cursor, size, label: "Load Command")
+            guard cursor <= commandEnd else {
+                throw StaticInspectionError.truncated("第\(index)条Load Command越过声明区域")
+            }
+        }
+        guard cursor == commandEnd else {
+            throw StaticInspectionError.malformed("Load Commands实际长度与头部声明不一致")
+        }
+
+        return [
+            "位数：\(is64Bit ? 64 : 32)-bit",
+            "字节序：\(littleEndian ? "Little Endian" : "Big Endian")",
+            String(format: "CPU类型：0x%08X", cpu),
+            String(format: "CPU子类型：0x%08X", subtype),
+            String(format: "文件类型：0x%08X", fileType),
+            "Load Commands：\(commandCount) 条，结构边界检查通过。"
+        ]
+    }
+
+    private func inspectUniversalMachO(_ b: [UInt8]) throws -> [String] {
+        guard b.count >= 8 else { throw StaticInspectionError.truncated("Universal Mach-O头部不足") }
+        let magic = Array(b.prefix(4))
+        let isLittle = magic == [0xbe, 0xba, 0xfe, 0xca] || magic == [0xbf, 0xba, 0xfe, 0xca]
+        let is64 = magic == [0xca, 0xfe, 0xba, 0xbf] || magic == [0xbf, 0xba, 0xfe, 0xca]
+        guard magic == [0xca, 0xfe, 0xba, 0xbe] || magic == [0xbe, 0xba, 0xfe, 0xca] ||
+              magic == [0xca, 0xfe, 0xba, 0xbf] || magic == [0xbf, 0xba, 0xfe, 0xca] else {
+            throw StaticInspectionError.malformed("Universal Mach-O magic无效")
+        }
+        let count = Int(try readUInt32(b, 4, littleEndian: isLittle))
+        guard count > 0, count <= 64 else {
+            throw StaticInspectionError.malformed("Universal Mach-O架构数量无效或超过64")
+        }
+        let entrySize = is64 ? 32 : 20
+        let tableBytes = count.multipliedReportingOverflow(by: entrySize)
+        guard !tableBytes.overflow else { throw StaticInspectionError.malformed("架构表长度溢出") }
+        let tableEnd = try checkedEnd(8, tableBytes.partialValue, label: "架构表")
+        guard tableEnd <= b.count else { throw StaticInspectionError.truncated("Universal Mach-O架构表不完整") }
+
+        var slices: [(start: Int, end: Int, cpu: UInt32, subtype: UInt32, align: UInt32, name: String)] = []
+        for index in 0..<count {
+            let base = 8 + index * entrySize
+            let cpu = try readUInt32(b, base, littleEndian: isLittle)
+            let subtype = try readUInt32(b, base + 4, littleEndian: isLittle)
+            let offset: UInt64
+            let size: UInt64
+            let align: UInt32
+            if is64 {
+                offset = try readUInt64(b, base + 8, littleEndian: isLittle)
+                size = try readUInt64(b, base + 16, littleEndian: isLittle)
+                align = try readUInt32(b, base + 24, littleEndian: isLittle)
+                let reserved = try readUInt32(b, base + 28, littleEndian: isLittle)
+                guard reserved == 0 else { throw StaticInspectionError.malformed("第\(index)个fat_arch_64保留字段非零") }
+            } else {
+                offset = UInt64(try readUInt32(b, base + 8, littleEndian: isLittle))
+                size = UInt64(try readUInt32(b, base + 12, littleEndian: isLittle))
+                align = try readUInt32(b, base + 16, littleEndian: isLittle)
+            }
+            guard offset <= UInt64(Int.max), size > 0, size <= UInt64(Int.max) else {
+                throw StaticInspectionError.malformed("第\(index)个架构切片偏移或长度无效")
+            }
+            guard align <= 31 else { throw StaticInspectionError.malformed("第\(index)个架构切片对齐指数超过安全上限") }
+            let start = Int(offset), length = Int(size)
+            let end = try checkedEnd(start, length, label: "架构切片")
+            guard start >= tableEnd, end <= b.count else {
+                throw StaticInspectionError.truncated("第\(index)个架构切片越过文件边界或架构表")
+            }
+            let alignment = UInt64(1) << UInt64(align)
+            guard offset % alignment == 0 else {
+                throw StaticInspectionError.malformed("第\(index)个架构切片未满足声明对齐")
+            }
+            guard length >= 28 else { throw StaticInspectionError.malformed("第\(index)个架构切片长度不足以容纳Mach-O头部") }
+            let sliceMagic = Array(b[start..<(start + 4)])
+            let isThin = [[0xce, 0xfa, 0xed, 0xfe], [0xcf, 0xfa, 0xed, 0xfe],
+                          [0xfe, 0xed, 0xfa, 0xce], [0xfe, 0xed, 0xfa, 0xcf]].contains(sliceMagic)
+            let sliceIs64 = sliceMagic[0] == 0xcf || sliceMagic[3] == 0xcf
+            guard length >= (sliceIs64 ? 32 : 28), isThin else {
+                throw StaticInspectionError.malformed("第\(index)个切片不是完整可识别的thin Mach-O")
+            }
+            let sliceLittle = sliceMagic[0] == 0xce || sliceMagic[0] == 0xcf
+            let innerCPU = try readUInt32(b, start + 4, littleEndian: sliceLittle)
+            let innerSubtype = try readUInt32(b, start + 8, littleEndian: sliceLittle)
+            guard innerCPU == cpu && innerSubtype == subtype else {
+                throw StaticInspectionError.malformed("第\(index)个切片CPU信息与fat架构表不一致")
+            }
+            _ = try inspectThinMachO(Array(b[start..<end]))
+            slices.append((start, end, cpu, subtype, align, "切片\(index + 1)"))
+        }
+        let sorted = slices.sorted { $0.start < $1.start }
+        for pair in zip(sorted, sorted.dropFirst()) where pair.0.end > pair.1.start {
+            throw StaticInspectionError.malformed("Universal Mach-O架构切片存在重叠")
+        }
+        return ["架构切片数量：\(count)"] + slices.map {
+            "\($0.name)：CPU \(String(format: "0x%08X", $0.cpu))，子类型\(String(format: "0x%08X", $0.subtype))，偏移\($0.start)，长度\($0.end - $0.start)，对齐指数\($0.align)"
+        } + ["已验证架构表、切片范围、CPU一致性、对齐与非重叠；未加载或执行切片。"]
+    }
+
+    
+
+    private func inspectAR(_ b: [UInt8]) throws -> [String] {
+        guard b.count >= 8, Array(b[0..<8]) == Array("!<arch>\n".utf8) else {
+            throw StaticInspectionError.truncated("ar全局头部不完整")
+        }
+        var offset = 8
+        var rawMembers: [(name: String, payloadStart: Int, payloadSize: Int)] = []
+        var gnuNameTable: [UInt8] = []
+        var memberCount = 0
+        while offset < b.count {
+            guard memberCount < maximumArchiveEntries else {
+                throw StaticInspectionError.malformed("ar成员数量超过\(maximumArchiveEntries)")
+            }
+            guard b.count - offset >= 60 else { throw StaticInspectionError.truncated("ar成员头部不完整") }
+            memberCount += 1
+            let header = Array(b[offset..<(offset + 60)])
+            guard header[58] == 0x60 && header[59] == 0x0a else {
+                throw StaticInspectionError.malformed("ar成员结束标记无效")
+            }
+            let sizeText = String(decoding: header[48..<58], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            guard !sizeText.isEmpty, sizeText.allSatisfy({ $0.isNumber }), let storedSize = Int(sizeText) else {
+                throw StaticInspectionError.malformed("ar成员长度字段无效")
+            }
+            let nameField = String(decoding: header[0..<16], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            let dataStart = try checkedEnd(offset, 60, label: "ar成员头部")
+            let dataEnd = try checkedEnd(dataStart, storedSize, label: "ar成员数据")
+            guard dataEnd <= b.count else { throw StaticInspectionError.truncated("ar成员数据超出文件边界") }
+
+            var name = nameField
+            var payloadStart = dataStart
+            var payloadSize = storedSize
+            if nameField == "//" {
+                gnuNameTable = Array(b[dataStart..<dataEnd])
+                name = "//"
+            } else if nameField.hasPrefix("#1/") {
+                let lengthText = String(nameField.dropFirst(3))
+                guard let nameLength = Int(lengthText), nameLength > 0, nameLength <= storedSize else {
+                    throw StaticInspectionError.malformed("BSD扩展ar文件名长度无效")
+                }
+                let nameEnd = try checkedEnd(dataStart, nameLength, label: "BSD ar文件名")
+                name = String(decoding: b[dataStart..<nameEnd], as: UTF8.self).trimmingCharacters(in: .controlCharacters)
+                payloadStart = nameEnd
+                payloadSize = storedSize - nameLength
+            } else if nameField == "/SYM64/" {
+                name = "/SYM64/"
+            } else if nameField.hasPrefix("/"), nameField != "/" && nameField != "//" {
+                let number = String(nameField.dropFirst()).trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                guard let nameOffset = Int(number), nameOffset >= 0, nameOffset < gnuNameTable.count else {
+                    throw StaticInspectionError.malformed("GNU ar长文件名偏移无效")
+                }
+                var end = nameOffset
+                while end < gnuNameTable.count && gnuNameTable[end] != 0x0a && gnuNameTable[end] != 0 { end += 1 }
+                guard end > nameOffset else { throw StaticInspectionError.malformed("GNU ar长文件名为空") }
+                name = String(decoding: gnuNameTable[nameOffset..<end], as: UTF8.self)
+                if name.hasSuffix("/") { name.removeLast() }
+            } else if name.hasSuffix("/") {
+                name.removeLast()
+            }
+            if nameField != "/" && nameField != "//" && nameField != "/SYM64/" && !name.isEmpty {
+                rawMembers.append((name, payloadStart, payloadSize))
+            }
+            let paddedEnd = try checkedEnd(dataEnd, storedSize % 2, label: "ar成员填充")
+            guard paddedEnd <= b.count else { throw StaticInspectionError.truncated("ar成员偶数字节填充缺失") }
+            if storedSize % 2 == 1 && b[dataEnd] != 0x0a {
+                throw StaticInspectionError.malformed("ar成员奇数字节填充标记异常")
+            }
+            offset = paddedEnd
+        }
+        var seen = Set<String>()
+        for member in rawMembers {
+            guard seen.insert(member.name).inserted else {
+                throw StaticInspectionError.malformed("ar存在重复成员名称：\(member.name)")
+            }
+        }
+        let names = rawMembers.map(\.name)
+        let hasDebianBinary = names.contains("debian-binary")
+        let hasControl = names.contains(where: { $0.hasPrefix("control.tar") })
+        let hasData = names.contains(where: { $0.hasPrefix("data.tar") })
+        return [
+            "ar成员数量：\(memberCount)（含GNU符号表/名称表）",
+            "可见成员名称：\(names.isEmpty ? "无" : names.joined(separator: "、"))",
+            "Deb结构候选：\(hasDebianBinary && hasControl && hasData ? "匹配（debian-binary + control.tar + data.tar）" : "未完整匹配")",
+            "已识别GNU名称表与BSD内嵌长文件名；只读取成员头部和边界，未解压control/data内容。"
+        ]
+    }
+
+    
+
+    private func inspectZIP(_ b: [UInt8]) throws -> [String] {
+        guard b.count >= 22 else { throw StaticInspectionError.truncated("ZIP文件过短，缺少EOCD") }
+        let lowerBound = max(0, b.count - 22 - 65_535)
+        var eocd: Int?
+        if b.count >= 22 {
+            for candidate in stride(from: b.count - 22, through: lowerBound, by: -1) {
+                if b[candidate] == 0x50 && b[candidate + 1] == 0x4b &&
+                   b[candidate + 2] == 0x05 && b[candidate + 3] == 0x06 {
+                    let comment = Int(try readUInt16(b, candidate + 20, littleEndian: true))
+                    if candidate + 22 + comment == b.count { eocd = candidate; break }
+                }
+            }
+        }
+        guard let endRecord = eocd else { throw StaticInspectionError.malformed("找不到与文件尾部注释长度一致的ZIP EOCD") }
+        if endRecord >= 20 && Array(b[(endRecord - 20)..<(endRecord - 16)]) == [0x50, 0x4b, 0x06, 0x07] {
+            throw StaticInspectionError.unsupported("检测到ZIP64结束定位记录，当前版本安全拒绝")
+        }
+        let disk = Int(try readUInt16(b, endRecord + 4, littleEndian: true))
+        let centralDisk = Int(try readUInt16(b, endRecord + 6, littleEndian: true))
+        let diskEntries = Int(try readUInt16(b, endRecord + 8, littleEndian: true))
+        let totalEntries = Int(try readUInt16(b, endRecord + 10, littleEndian: true))
+        let centralSize32 = try readUInt32(b, endRecord + 12, littleEndian: true)
+        let centralOffset32 = try readUInt32(b, endRecord + 16, littleEndian: true)
+        guard disk == 0 && centralDisk == 0 && diskEntries == totalEntries else {
+            throw StaticInspectionError.unsupported("不支持分卷ZIP")
+        }
+        guard totalEntries != 0xffff && centralSize32 != UInt32.max && centralOffset32 != UInt32.max else {
+            throw StaticInspectionError.unsupported("ZIP64尚未实现，已安全拒绝")
+        }
+        guard totalEntries <= maximumArchiveEntries else {
+            throw StaticInspectionError.malformed("ZIP条目数量超过\(maximumArchiveEntries)")
+        }
+        let centralOffset = Int(centralOffset32), centralSize = Int(centralSize32)
+        let centralEnd = try checkedEnd(centralOffset, centralSize, label: "ZIP中央目录")
+        guard centralOffset >= 0, centralEnd == endRecord else {
+            throw StaticInspectionError.malformed("ZIP中央目录范围与EOCD不连续或越界")
+        }
+
+        var cursor = centralOffset
+        var names: [String] = []
+        var seen = Set<String>()
+        var compressedTotal = 0
+        var uncompressedTotal = 0
+        var localRanges: [(start: Int, end: Int, name: String)] = []
+        var encryptedCount = 0
+        var compressionMethods = Set<Int>()
+        for index in 0..<totalEntries {
+            guard cursor <= centralEnd - 46 else { throw StaticInspectionError.truncated("ZIP第\(index)条中央目录头部不完整") }
+            guard Array(b[cursor..<(cursor + 4)]) == [0x50, 0x4b, 0x01, 0x02] else {
+                throw StaticInspectionError.malformed("ZIP中央目录签名无效")
+            }
+            let flags = Int(try readUInt16(b, cursor + 8, littleEndian: true))
+            let method = Int(try readUInt16(b, cursor + 10, littleEndian: true))
+            compressionMethods.insert(method)
+            let centralCRC = try readUInt32(b, cursor + 16, littleEndian: true)
+            let compressed32 = try readUInt32(b, cursor + 20, littleEndian: true)
+            let uncompressed32 = try readUInt32(b, cursor + 24, littleEndian: true)
+            let nameLength = Int(try readUInt16(b, cursor + 28, littleEndian: true))
+            let extraLength = Int(try readUInt16(b, cursor + 30, littleEndian: true))
+            let commentLength = Int(try readUInt16(b, cursor + 32, littleEndian: true))
+            let diskStart = Int(try readUInt16(b, cursor + 34, littleEndian: true))
+            let localOffset32 = try readUInt32(b, cursor + 42, littleEndian: true)
+            guard diskStart == 0 else { throw StaticInspectionError.unsupported("ZIP条目引用其他磁盘") }
+            guard nameLength > 0 && nameLength <= maximumPathBytes else {
+                throw StaticInspectionError.malformed("ZIP条目文件名为空或超长")
+            }
+            let variable1 = nameLength.addingReportingOverflow(extraLength)
+            guard !variable1.overflow else { throw StaticInspectionError.malformed("ZIP文件名与扩展区长度溢出") }
+            let variable2 = variable1.partialValue.addingReportingOverflow(commentLength)
+            guard !variable2.overflow else { throw StaticInspectionError.malformed("ZIP条目注释长度溢出") }
+            let entryEnd = try checkedEnd(cursor + 46, variable2.partialValue, label: "ZIP中央目录条目")
+            guard entryEnd <= centralEnd else { throw StaticInspectionError.truncated("ZIP中央目录条目越界") }
+            let extraStart = cursor + 46 + nameLength
+            var extraCursor = extraStart
+            let extraEnd = extraStart + extraLength
+            while extraCursor < extraEnd {
+                guard extraEnd - extraCursor >= 4 else { throw StaticInspectionError.malformed("ZIP扩展字段头部不完整") }
+                let fieldID = Int(try readUInt16(b, extraCursor, littleEndian: true))
+                let fieldSize = Int(try readUInt16(b, extraCursor + 2, littleEndian: true))
+                let fieldEnd = try checkedEnd(extraCursor + 4, fieldSize, label: "ZIP扩展字段")
+                guard fieldEnd <= extraEnd else { throw StaticInspectionError.malformed("ZIP扩展字段越界") }
+                if fieldID == 0x0001 { throw StaticInspectionError.unsupported("检测到ZIP64扩展字段，当前版本安全拒绝") }
+                extraCursor = fieldEnd
+            }
+            guard compressed32 != UInt32.max && uncompressed32 != UInt32.max && localOffset32 != UInt32.max else {
+                throw StaticInspectionError.unsupported("ZIP64条目尚未实现，已安全拒绝")
+            }
+            let compressed = Int(compressed32), uncompressed = Int(uncompressed32)
+            compressedTotal = try checkedEnd(compressedTotal, compressed, label: "ZIP压缩数据总量")
+            uncompressedTotal = try checkedEnd(uncompressedTotal, uncompressed, label: "ZIP声明解压总量")
+            let expandedLimitResult = maximumInputBytes.multipliedReportingOverflow(by: 4)
+            let expandedLimit = expandedLimitResult.overflow ? Int.max : expandedLimitResult.partialValue
+            guard uncompressedTotal <= expandedLimit else {
+                throw StaticInspectionError.malformed("ZIP声明解压总量超过安全预算")
+            }
+            let nameBytes = Array(b[(cursor + 46)..<(cursor + 46 + nameLength)])
+            guard !nameBytes.contains(0), let name = String(bytes: nameBytes, encoding: .utf8) else {
+                throw StaticInspectionError.malformed("ZIP条目文件名包含NUL或不是有效UTF-8")
+            }
+            try validateArchivePath(name)
+            guard seen.insert(name).inserted else { throw StaticInspectionError.malformed("ZIP存在重复条目路径：\(name)") }
+            for previous in seen where previous != name {
+                let currentFileIsParent = !name.hasSuffix("/") && previous.hasPrefix(name + "/")
+                let previousFileIsParent = !previous.hasSuffix("/") && name.hasPrefix(previous + "/")
+                if currentFileIsParent || previousFileIsParent {
+                    throw StaticInspectionError.malformed("ZIP条目存在文件/目录前缀冲突：\(previous) 与 \(name)")
+                }
+            }
+
+            let localOffset = Int(localOffset32)
+            guard localOffset >= 0, localOffset <= centralOffset - 30 else {
+                throw StaticInspectionError.truncated("ZIP本地文件头偏移越界")
+            }
+            guard Array(b[localOffset..<(localOffset + 4)]) == [0x50, 0x4b, 0x03, 0x04] else {
+                throw StaticInspectionError.malformed("ZIP本地文件头签名无效")
+            }
+            let localFlags = Int(try readUInt16(b, localOffset + 6, littleEndian: true))
+            let localMethod = Int(try readUInt16(b, localOffset + 8, littleEndian: true))
+            let localCRC = try readUInt32(b, localOffset + 14, littleEndian: true)
+            let localCompressed = try readUInt32(b, localOffset + 18, littleEndian: true)
+            let localUncompressed = try readUInt32(b, localOffset + 22, littleEndian: true)
+            let localNameLength = Int(try readUInt16(b, localOffset + 26, littleEndian: true))
+            let localExtraLength = Int(try readUInt16(b, localOffset + 28, littleEndian: true))
+            guard localFlags == flags && localMethod == method && localNameLength == nameLength else {
+                throw StaticInspectionError.malformed("ZIP本地头与中央目录标志、方法或文件名长度不一致")
+            }
+            let localNameStart = localOffset + 30
+            let localNameEnd = try checkedEnd(localNameStart, localNameLength, label: "ZIP本地文件名")
+            let dataStart = try checkedEnd(localNameEnd, localExtraLength, label: "ZIP本地扩展区")
+            let localExtraEnd = dataStart
+            var localExtraCursor = localNameEnd
+            while localExtraCursor < localExtraEnd {
+                guard localExtraEnd - localExtraCursor >= 4 else { throw StaticInspectionError.malformed("ZIP本地扩展字段头部不完整") }
+                let fieldID = Int(try readUInt16(b, localExtraCursor, littleEndian: true))
+                let fieldSize = Int(try readUInt16(b, localExtraCursor + 2, littleEndian: true))
+                let fieldEnd = try checkedEnd(localExtraCursor + 4, fieldSize, label: "ZIP本地扩展字段")
+                guard fieldEnd <= localExtraEnd else { throw StaticInspectionError.malformed("ZIP本地扩展字段越界") }
+                if fieldID == 0x0001 { throw StaticInspectionError.unsupported("检测到ZIP本地ZIP64扩展字段，当前版本安全拒绝") }
+                localExtraCursor = fieldEnd
+            }
+            let dataEnd = try checkedEnd(dataStart, compressed, label: "ZIP压缩数据")
+            guard localNameEnd <= centralOffset && dataStart <= centralOffset && dataEnd <= centralOffset else {
+                throw StaticInspectionError.truncated("ZIP本地条目数据越过中央目录")
+            }
+            guard Array(b[localNameStart..<localNameEnd]) == nameBytes else {
+                throw StaticInspectionError.malformed("ZIP本地与中央目录文件名不一致")
+            }
+            let usesDescriptor = flags & 0x0008 != 0
+            if !usesDescriptor {
+                guard localCRC == centralCRC && localCompressed == compressed32 && localUncompressed == uncompressed32 else {
+                    throw StaticInspectionError.malformed("ZIP本地头CRC/长度与中央目录不一致")
+                }
+            } else if dataEnd <= centralOffset {
+                var descriptorCursor = dataEnd
+                if descriptorCursor + 4 <= centralOffset &&
+                   Array(b[descriptorCursor..<(descriptorCursor + 4)]) == [0x50, 0x4b, 0x07, 0x08] {
+                    descriptorCursor += 4
+                }
+                let descriptorEnd = try checkedEnd(descriptorCursor, 12, label: "ZIP数据描述符")
+                guard descriptorEnd <= centralOffset else { throw StaticInspectionError.truncated("ZIP数据描述符不完整") }
+                let descriptorCRC = try readUInt32(b, descriptorCursor, littleEndian: true)
+                let descriptorCompressed = try readUInt32(b, descriptorCursor + 4, littleEndian: true)
+                let descriptorUncompressed = try readUInt32(b, descriptorCursor + 8, littleEndian: true)
+                guard descriptorCRC == centralCRC && descriptorCompressed == compressed32 &&
+                      descriptorUncompressed == uncompressed32 else {
+                    throw StaticInspectionError.malformed("ZIP数据描述符与中央目录不一致")
+                }
+                localRanges.append((localOffset, descriptorEnd, name))
+            }
+            if !usesDescriptor { localRanges.append((localOffset, dataEnd, name)) }
+            let encrypted = flags & 0x0001 != 0 || flags & 0x0040 != 0
+            if encrypted { encryptedCount += 1 }
+            names.append(name + (encrypted ? "（加密）" : ""))
+            cursor = entryEnd
+        }
+        guard cursor == centralEnd else { throw StaticInspectionError.malformed("ZIP中央目录存在未解析的尾随数据") }
+        let sortedRanges = localRanges.sorted { $0.start < $1.start }
+        for pair in zip(sortedRanges, sortedRanges.dropFirst()) where pair.0.end > pair.1.start {
+            throw StaticInspectionError.malformed("ZIP本地条目范围重叠：\(pair.0.name) 与 \(pair.1.name)")
+        }
+        return [
+            "ZIP条目数量：\(totalEntries)",
+            "条目名称：\(names.isEmpty ? "无" : names.joined(separator: "、"))",
+            "加密条目：\(encryptedCount)（仅标记，不解密）",
+            "压缩方法编号：\(compressionMethods.sorted().map(String.init).joined(separator: "、"))",
+            "声明压缩数据总量：\(compressedTotal) 字节",
+            "声明解压总量：\(uncompressedTotal) 字节",
+            "中央目录、本地文件头、路径与数据边界检查通过；未解压、未执行任何条目。"
+        ]
+    }
+
+    
+
+    private func readUInt16(_ b: [UInt8], _ offset: Int, littleEndian: Bool) throws -> UInt16 {
+        guard offset >= 0, offset <= b.count - 2 else {
+            throw StaticInspectionError.truncated("16位字段越过文件边界")
+        }
+        let value = UInt16(b[offset]) | (UInt16(b[offset + 1]) << 8)
+        return littleEndian ? value : value.byteSwapped
+    }
+
+    private func validateArchivePath(_ path: String) throws {
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.hasPrefix("\\"),
+              !path.contains("\\") else {
+            throw StaticInspectionError.malformed("ZIP条目路径为空、绝对路径或包含反斜杠")
+        }
+        if path.count >= 2, path[path.index(after: path.startIndex)] == ":" {
+            throw StaticInspectionError.malformed("ZIP条目包含磁盘绝对路径")
+        }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.contains(where: { $0 == "." || $0 == ".." }) else {
+            throw StaticInspectionError.malformed("ZIP条目包含路径穿越组件")
+        }
+        guard path.utf8.count <= maximumPathBytes else {
+            throw StaticInspectionError.malformed("ZIP条目路径超长")
+        }
+    }
+}
