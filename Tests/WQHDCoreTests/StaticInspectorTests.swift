@@ -29,19 +29,20 @@ final class StaticInspectorTests: XCTestCase {
         return bytes
     }
 
-    private func makeZIP(name: String = "Payload/Test.dylib") -> Data {
+    private func makeZIP(name: String = "Payload/Test.dylib", descriptor: [UInt8]? = nil) -> Data {
         let nameBytes = Array(name.utf8)
         var local: [UInt8] = [0x50, 0x4b, 0x03, 0x04]
-        put16(20, into: &local); put16(0, into: &local); put16(0, into: &local)
+        put16(20, into: &local); put16(descriptor == nil ? 0 : 8, into: &local); put16(0, into: &local)
         put16(0, into: &local); put16(0, into: &local)
         put32(0, into: &local); put32(0, into: &local); put32(0, into: &local)
         put16(UInt16(nameBytes.count), into: &local); put16(0, into: &local)
         local += nameBytes
+        if let descriptor { local += descriptor }
 
         let centralOffset = UInt32(local.count)
         var central: [UInt8] = [0x50, 0x4b, 0x01, 0x02]
         put16(20, into: &central); put16(20, into: &central)
-        put16(0, into: &central); put16(0, into: &central)
+        put16(descriptor == nil ? 0 : 8, into: &central); put16(0, into: &central)
         put16(0, into: &central); put16(0, into: &central)
         put32(0, into: &central); put32(0, into: &central); put32(0, into: &central)
         put16(UInt16(nameBytes.count), into: &central)
@@ -56,6 +57,20 @@ final class StaticInspectorTests: XCTestCase {
         put32(centralOffset, into: &eocd)
         put16(0, into: &eocd)
         return Data(local + central + eocd)
+    }
+
+    private func makeZIPDescriptor(
+        signature: Bool,
+        crc: UInt32 = 0,
+        compressedSize: UInt32 = 0,
+        uncompressedSize: UInt32 = 0
+    ) -> [UInt8] {
+        var bytes: [UInt8] = []
+        if signature { bytes += [0x50, 0x4b, 0x07, 0x08] }
+        put32(crc, into: &bytes)
+        put32(compressedSize, into: &bytes)
+        put32(uncompressedSize, into: &bytes)
+        return bytes
     }
 
     private func makeARMember(name: String, payload: [UInt8]) -> [UInt8] {
@@ -239,6 +254,26 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "bad"))
     }
 
+    func testAcceptsZIPDataDescriptorWithSignature() throws {
+        let data = makeZIP(descriptor: makeZIPDescriptor(signature: true))
+        XCTAssertNoThrow(try StaticInspector().inspect(data: data, fileName: "signed-descriptor.zip"))
+    }
+
+    func testAcceptsZIPDataDescriptorWithoutSignature() throws {
+        let data = makeZIP(descriptor: makeZIPDescriptor(signature: false))
+        XCTAssertNoThrow(try StaticInspector().inspect(data: data, fileName: "unsigned-descriptor.zip"))
+    }
+
+    func testRejectsTruncatedZIPDataDescriptor() {
+        let data = makeZIP(descriptor: [0x50, 0x4b, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00])
+        XCTAssertThrowsError(try StaticInspector().inspect(data: data, fileName: "truncated-descriptor.zip"))
+    }
+
+    func testRejectsZIPDataDescriptorFieldMismatch() {
+        let data = makeZIP(descriptor: makeZIPDescriptor(signature: true, crc: 1))
+        XCTAssertThrowsError(try StaticInspector().inspect(data: data, fileName: "mismatched-descriptor.zip"))
+    }
+
     func testMarksEncryptedZIPEntryWithoutDecrypting() throws {
         var bytes = [UInt8](makeZIP())
         let centralOffset = 30 + "Payload/Test.dylib".utf8.count
@@ -297,6 +332,29 @@ final class StaticInspectorTests: XCTestCase {
         let report = try StaticInspector().inspect(data: Data(bytes), fileName: "long-names.deb")
         XCTAssertTrue(report.facts.joined().contains("control.tar.xz"))
         XCTAssertTrue(report.facts.joined().contains("debian-binary"))
+    }
+
+    func testAcceptsARMemberWithOddPayloadAndCorrectPadding() throws {
+        var bytes = Array("!<arch>\n".utf8)
+        bytes += makeARMember(name: "odd-member.o", payload: [0x01])
+        let report = try StaticInspector().inspect(data: Data(bytes), fileName: "odd-padding.a")
+        XCTAssertTrue(report.facts.joined().contains("odd-member.o"))
+    }
+
+    func testRejectsARMemberWithMissingOddBytePadding() {
+        var bytes = Array("!<arch>\n".utf8)
+        var member = makeARMember(name: "missing-pad.o", payload: [0x01])
+        member.removeLast()
+        bytes += member
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "missing-padding.a"))
+    }
+
+    func testRejectsARMemberWithInvalidOddBytePadding() {
+        var bytes = Array("!<arch>\n".utf8)
+        var member = makeARMember(name: "wrong-pad.o", payload: [0x01])
+        member[member.count - 1] = 0x00
+        bytes += member
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "wrong-padding.a"))
     }
 
     func testRejectsDuplicateARMemberNames() {
