@@ -9,6 +9,10 @@ private enum CLIExitCode {
     static let encoding: Int32 = 5
 }
 
+private func writeError(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+}
+
 private enum OutputFormat {
     case text
     case json
@@ -34,7 +38,7 @@ private struct CLIOptions {
 
 func run(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int32 {
     guard let options = CLIOptions.parse(arguments) else {
-        print("用法：wqhd-inspect [--text|--json] <文件路径>")
+        writeError("用法：wqhd-inspect [--text|--json] <文件路径>")
         return CLIExitCode.usage
     }
 
@@ -52,12 +56,12 @@ func run(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int3
             accumulated.append(chunk)
         }
         guard accumulated.count <= maximumBytes else {
-            print("检查失败：输入超过限制（\(maximumBytes) 字节）")
+            writeError("检查失败：输入超过限制（\(maximumBytes) 字节）")
             return CLIExitCode.input
         }
         data = accumulated
     } catch {
-        print("读取失败：\(error)")
+        writeError("读取失败：\(error)")
         return CLIExitCode.input
     }
 
@@ -65,7 +69,7 @@ func run(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int3
     do {
         report = try StaticInspector().inspect(data: data, fileName: url.lastPathComponent)
     } catch {
-        print("检查失败：\(error)")
+        writeError("检查失败：\(error)")
         return CLIExitCode.inspection
     }
 
@@ -78,12 +82,12 @@ func run(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int3
         do {
             let encoded = try encoder.encode(report)
             guard let output = String(data: encoded, encoding: .utf8) else {
-                print("输出失败：JSON不是有效UTF-8")
+                writeError("输出失败：JSON不是有效UTF-8")
                 return CLIExitCode.encoding
             }
             print(output)
         } catch {
-            print("输出失败：\(error)")
+            writeError("输出失败：\(error)")
             return CLIExitCode.encoding
         }
     }
