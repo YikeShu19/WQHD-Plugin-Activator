@@ -544,6 +544,21 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertTrue(fat.renderedText.contains("架构切片数量：1"))
     }
 
+    func testRejectsUnknownReportSchemaVersions() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(), fileName: "schema.json")
+        let original = try JSONEncoder().encode(report)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+
+        for version in [0, InspectionReport.currentSchemaVersion + 1] {
+            var changed = object
+            changed["schemaVersion"] = version
+            let data = try JSONSerialization.data(withJSONObject: changed, options: [.sortedKeys])
+            XCTAssertThrowsError(try InspectionReport.decodeValidatedJSON(data)) { error in
+                XCTAssertEqual((error as? StaticInspectionError)?.code, "unsupported")
+            }
+        }
+    }
+
     func testStableInspectionErrorCodes() {
         let oversized = StaticInspector(maximumInputBytes: 1)
         XCTAssertThrowsError(try oversized.inspect(data: Data([1, 2]), fileName: "large")) { error in
