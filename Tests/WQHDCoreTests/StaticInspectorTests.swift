@@ -257,4 +257,67 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "folder\\\\evil"), fileName: "backslash.zip"))
     }
 
+
+    private func put64LE(_ value: UInt64, into bytes: inout [UInt8]) {
+        for shift in stride(from: 0, through: 56, by: 8) {
+            bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+        }
+    }
+
+    func testRejectsDuplicateUniversalMachOCPUDeclarations() {
+        var fat: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(2, into: &fat)
+        for offset in [48, 80] {
+            put32BE(0x0100000c, into: &fat)
+            put32BE(0, into: &fat)
+            put32BE(UInt32(offset), into: &fat)
+            put32BE(32, into: &fat)
+            put32BE(2, into: &fat)
+        }
+        fat += minimalMachO64()
+        fat += minimalMachO64()
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(fat), fileName: "duplicate-arch"))
+    }
+
+    func testRejectsMisalignedUniversalMachOSlice() {
+        var fat: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(1, into: &fat)
+        put32BE(0x0100000c, into: &fat)
+        put32BE(0, into: &fat)
+        put32BE(34, into: &fat)
+        put32BE(32, into: &fat)
+        put32BE(2, into: &fat)
+        fat += [UInt8](repeating: 0, count: 6)
+        fat += minimalMachO64()
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(fat), fileName: "misaligned"))
+    }
+
+    func testParsesLittleEndianUniversalMachO64() throws {
+        let slice = minimalMachO64()
+        var fat: [UInt8] = [0xbf, 0xba, 0xfe, 0xca]
+        put32(1, into: &fat)
+        put32(0x0100000c, into: &fat)
+        put32(0, into: &fat)
+        put64LE(40, into: &fat)
+        put64LE(UInt64(slice.count), into: &fat)
+        put32(3, into: &fat)
+        put32(0, into: &fat)
+        fat += slice
+        let report = try StaticInspector().inspect(data: Data(fat), fileName: "fat64-little")
+        XCTAssertTrue(report.facts.joined().contains("架构切片数量：1"))
+    }
+
+    func testRejectsZIPLocalCentralFilenameMismatch() {
+        var bytes = [UInt8](makeZIP())
+        bytes[30] = Character("X").asciiValue!
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "mismatched-name.zip"))
+    }
+
+    func testRejectsGNUARNameOffsetOutsideNameTable() {
+        var bytes = Array("!<arch>\\n".utf8)
+        bytes += makeARRawMember(nameField: "//", payload: Array("control.tar/\\n".utf8))
+        bytes += makeARRawMember(nameField: "/999", payload: [1, 2])
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "bad-name-offset.deb"))
+    }
+
 }
