@@ -140,7 +140,7 @@ public struct StaticInspector {
         return end.partialValue
     }
 
-    private func readCString(_ bytes: [UInt8], start: Int, limit: Int, label: String) throws -> String {
+    private func readCString(_ bytes: [UInt8], start: Int, limit: Int, label: String, maximumBytes: Int = 4096) throws -> String {
         guard start >= 0, limit >= start, limit <= bytes.count else {
             throw StaticInspectionError.malformed("\(label)字符串范围无效")
         }
@@ -149,6 +149,9 @@ public struct StaticInspector {
         }
         guard terminator > start else {
             throw StaticInspectionError.malformed("\(label)字符串为空")
+        }
+        guard terminator - start <= maximumBytes else {
+            throw StaticInspectionError.malformed("\(label)字符串超过\(maximumBytes)字节上限")
         }
         guard let value = String(bytes: bytes[start..<terminator], encoding: .utf8) else {
             throw StaticInspectionError.malformed("\(label)字符串不是有效UTF-8")
@@ -184,10 +187,12 @@ public struct StaticInspector {
 
         var cursor = headerSize
         var commandNames: [String] = []
+        var omittedCommandCount = 0
         var dependencies: [String] = []
         var runtimePaths: [String] = []
         var symbolFacts: [String] = []
         var seenSymtab = false
+        let maximumRenderedCommands = 128
         let maximumRenderedDependencies = 64
         let maximumRenderedSymbols = 64
         let maximumSymbolRecords = 100_000
@@ -208,7 +213,11 @@ public struct StaticInspector {
                 throw StaticInspectionError.truncated("第\(index)条Load Command越过声明区域")
             }
             let name = dylibCommands[command] ?? simpleCommands[command] ?? String(format: "UNKNOWN(0x%08X)", command)
-            commandNames.append(name)
+            if commandNames.count < maximumRenderedCommands {
+                commandNames.append(name)
+            } else {
+                omittedCommandCount += 1
+            }
 
             if let dylibName = dylibCommands[command] {
                 guard size >= 24 else {
@@ -237,7 +246,9 @@ public struct StaticInspector {
                     throw StaticInspectionError.malformed("\(name)名称偏移无效")
                 }
                 let value = try readCString(b, start: cursor + nameOffset, limit: commandRangeEnd, label: name)
-                dependencies.append("\(name)：\(value)")
+                if dependencies.count < maximumRenderedDependencies {
+                    dependencies.append("\(name)：\(value)")
+                }
             } else if command == 0x00000002 {
                 guard !seenSymtab else { throw StaticInspectionError.malformed("Mach-O包含重复LC_SYMTAB") }
                 seenSymtab = true
@@ -286,7 +297,10 @@ public struct StaticInspector {
             throw StaticInspectionError.malformed("Load Commands实际长度与头部声明不一致")
         }
 
-        let commandSummary = commandNames.isEmpty ? "无" : commandNames.joined(separator: "、")
+        var commandSummary = commandNames.isEmpty ? "无" : commandNames.joined(separator: "、")
+        if omittedCommandCount > 0 {
+            commandSummary += "（另有\(omittedCommandCount)条命令未展示）"
+        }
         var facts = [
             "Load Commands识别：\(commandCount)条；\(commandSummary)。"
         ]
