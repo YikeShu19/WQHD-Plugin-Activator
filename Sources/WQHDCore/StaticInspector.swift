@@ -34,7 +34,7 @@ public struct InspectionReport: Equatable {
     public var renderedText: String {
         var lines = [
             "WQHD离线静态检查报告",
-            "文件：\(fileName)",
+            "文件：\(String(fileName.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(256)))",
             "大小：\(byteCount) 字节",
             "格式：\(kind.rawValue)",
             "证据等级：\(evidenceLevel)",
@@ -442,6 +442,8 @@ public struct StaticInspector {
         var offset = 8
         var rawMembers: [(name: String, payloadStart: Int, payloadSize: Int)] = []
         var gnuNameTable: [UInt8] = []
+        let maximumGNUNameTableBytes = 1 * 1024 * 1024
+        let maximumARNameBytes = 4096
         var memberCount = 0
         while offset < b.count {
             guard memberCount < maximumArchiveEntries else {
@@ -466,6 +468,9 @@ public struct StaticInspector {
             var payloadStart = dataStart
             var payloadSize = storedSize
             if nameField == "//" {
+                guard gnuNameTable.isEmpty, storedSize <= maximumGNUNameTableBytes else {
+                    throw StaticInspectionError.malformed("GNU ar名称表重复或超过1MiB安全上限")
+                }
                 gnuNameTable = Array(b[dataStart..<dataEnd])
                 name = "//"
             } else if nameField.hasPrefix("#1/") {
@@ -474,7 +479,13 @@ public struct StaticInspector {
                     throw StaticInspectionError.malformed("BSD扩展ar文件名长度无效")
                 }
                 let nameEnd = try checkedEnd(dataStart, nameLength, label: "BSD ar文件名")
-                name = String(decoding: b[dataStart..<nameEnd], as: UTF8.self).trimmingCharacters(in: .controlCharacters)
+                let nameBytes = b[dataStart..<nameEnd]
+                guard nameBytes.count <= maximumARNameBytes,
+                      let decodedName = String(bytes: nameBytes, encoding: .utf8),
+                      !decodedName.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                    throw StaticInspectionError.malformed("BSD ar成员名称超长、无效UTF-8或含控制字符")
+                }
+                name = decodedName
                 payloadStart = nameEnd
                 payloadSize = storedSize - nameLength
             } else if nameField == "/SYM64/" {
@@ -487,10 +498,19 @@ public struct StaticInspector {
                 var end = nameOffset
                 while end < gnuNameTable.count && gnuNameTable[end] != 0x0a && gnuNameTable[end] != 0 { end += 1 }
                 guard end > nameOffset else { throw StaticInspectionError.malformed("GNU ar长文件名为空") }
-                name = String(decoding: gnuNameTable[nameOffset..<end], as: UTF8.self)
+                let nameBytes = gnuNameTable[nameOffset..<end]
+                guard nameBytes.count <= maximumARNameBytes,
+                      let decodedName = String(bytes: nameBytes, encoding: .utf8),
+                      !decodedName.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                    throw StaticInspectionError.malformed("GNU ar成员名称超长、无效UTF-8或含控制字符")
+                }
+                name = decodedName
                 if name.hasSuffix("/") { name.removeLast() }
             } else if name.hasSuffix("/") {
                 name.removeLast()
+            }
+            guard name.utf8.count <= maximumARNameBytes else {
+                throw StaticInspectionError.malformed("ar成员名称超过4096字节")
             }
             if nameField != "/" && nameField != "//" && nameField != "/SYM64/" && !name.isEmpty {
                 rawMembers.append((name, payloadStart, payloadSize))
@@ -514,7 +534,7 @@ public struct StaticInspector {
         let hasData = names.contains(where: { $0.hasPrefix("data.tar") })
         return [
             "ar成员数量：\(memberCount)（含GNU符号表/名称表）",
-            "可见成员名称：\(names.isEmpty ? "无" : names.joined(separator: "、"))",
+            "可见成员名称：\(names.isEmpty ? "无" : names.prefix(128).joined(separator: "、"))\(names.count > 128 ? "（另有\(names.count - 128)项未展示）" : "")",
             "Deb结构候选：\(hasDebianBinary && hasControl && hasData ? "匹配（debian-binary + control.tar + data.tar）" : "未完整匹配")",
             "已识别GNU名称表与BSD内嵌长文件名；只读取成员头部和边界，未解压control/data内容。"
         ]
@@ -694,7 +714,7 @@ public struct StaticInspector {
             if !usesDescriptor { localRanges.append((localOffset, dataEnd, name)) }
             let encrypted = flags & 0x0001 != 0 || flags & 0x0040 != 0
             if encrypted { encryptedCount += 1 }
-            names.append(name + (encrypted ? "（加密）" : ""))
+            if names.count < 128 { names.append(name + (encrypted ? "（加密）" : "")) }
             cursor = entryEnd
         }
         guard cursor == centralEnd else { throw StaticInspectionError.malformed("ZIP中央目录存在未解析的尾随数据") }
@@ -704,7 +724,7 @@ public struct StaticInspector {
         }
         return [
             "ZIP条目数量：\(totalEntries)",
-            "条目名称：\(names.isEmpty ? "无" : names.joined(separator: "、"))",
+            "条目名称：\(names.isEmpty ? "无" : names.joined(separator: "、"))\(totalEntries > names.count ? "（另有\(totalEntries - names.count)项未展示）" : "")",
             "加密条目：\(encryptedCount)（仅标记，不解密）",
             "压缩方法编号：\(compressionMethods.sorted().map(String.init).joined(separator: "、"))",
             "声明压缩数据总量：\(compressedTotal) 字节",
