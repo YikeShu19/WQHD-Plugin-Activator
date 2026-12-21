@@ -476,6 +476,13 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertTrue(report.facts.joined().contains("另有12条命令未展示"))
     }
 
+    func testRejectsControlCharactersInMachOLoadCommandString() {
+        let command = makeDylibCommand(0x0000000c, path: "@rpath/evil\u{001B}name.dylib")
+        XCTAssertThrowsError(
+            try StaticInspector().inspect(data: Data(makeMachO64(commands: [command])), fileName: "control.dylib")
+        )
+    }
+
     func testRejectsOversizedLoadCommandString() {
         let command = makeDylibCommand(0x0000000c, path: String(repeating: "A", count: 4097))
         XCTAssertThrowsError(try StaticInspector().inspect(
