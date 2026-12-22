@@ -95,7 +95,7 @@ run_case 0 default-text "$TMP/valid-macho.bin"
 [[ ! -s "$TMP/default-text.stderr" ]] || fail "默认文本路径stderr应为空"
 
 cp "$TMP/valid-macho.bin" "$TMP/-filename"
-run_case 0 dash-path -- "-filename"
+(cd "$TMP" && run_case 0 dash-path -- "-filename")
 [[ -s "$TMP/dash-path.stdout" ]] || fail "--后路径stdout为空"
 
 # Unknown and duplicate format options are usage errors.
