@@ -89,6 +89,23 @@ run_case 2 usage-error
 [[ ! -s "$TMP/usage-error.stdout" ]] || fail "参数错误污染stdout"
 [[ -s "$TMP/usage-error.stderr" ]] || fail "参数错误缺少stderr诊断"
 
+# Default format and explicit option terminator accept a path beginning with '-'.
+run_case 0 default-text "$TMP/valid-macho.bin"
+[[ -s "$TMP/default-text.stdout" ]] || fail "默认文本路径stdout为空"
+[[ ! -s "$TMP/default-text.stderr" ]] || fail "默认文本路径stderr应为空"
+
+cp "$TMP/valid-macho.bin" "$TMP/-filename"
+run_case 0 dash-path -- "-filename"
+[[ -s "$TMP/dash-path.stdout" ]] || fail "--后路径stdout为空"
+
+# Unknown and duplicate format options are usage errors.
+run_case 2 unknown-flag --unknown
+[[ ! -s "$TMP/unknown-flag.stdout" ]] || fail "未知参数污染stdout"
+[[ -s "$TMP/unknown-flag.stderr" ]] || fail "未知参数缺少stderr诊断"
+run_case 2 duplicate-format --text --json "$TMP/valid-macho.bin"
+[[ ! -s "$TMP/duplicate-format.stdout" ]] || fail "重复格式参数污染stdout"
+[[ -s "$TMP/duplicate-format.stderr" ]] || fail "重复格式参数缺少stderr诊断"
+
 # File-open error: diagnostics only on stderr.
 run_case 3 read-error "$TMP/does-not-exist.bin"
 [[ ! -s "$TMP/read-error.stdout" ]] || fail "读取错误污染stdout"

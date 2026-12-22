@@ -61,6 +61,38 @@ public struct InspectionReport: Codable, Equatable {
     /// Decodes a machine-readable report only when its schema is explicitly supported.
     /// Unknown older or newer versions are rejected rather than silently interpreted lossily.
     public static func decodeValidatedJSON(_ data: Data) throws -> InspectionReport {
+        guard data.count <= 8 * 1024 * 1024 else {
+            throw StaticInspectionError.inputTooLarge(limit: 8 * 1024 * 1024)
+        }
+
+        var depth = 0
+        var maximumDepth = 0
+        var insideString = false
+        var escaped = false
+        for byte in data {
+            if insideString {
+                if escaped {
+                    escaped = false
+                } else if byte == 0x5c {
+                    escaped = true
+                } else if byte == 0x22 {
+                    insideString = false
+                }
+                continue
+            }
+            if byte == 0x22 {
+                insideString = true
+            } else if byte == 0x7b || byte == 0x5b {
+                depth += 1
+                maximumDepth = max(maximumDepth, depth)
+                guard maximumDepth <= 32 else {
+                    throw StaticInspectionError.malformed("报告JSON嵌套深度超过32层")
+                }
+            } else if byte == 0x7d || byte == 0x5d {
+                depth = max(0, depth - 1)
+            }
+        }
+
         let report: InspectionReport
         do {
             report = try JSONDecoder().decode(InspectionReport.self, from: data)
@@ -70,7 +102,31 @@ public struct InspectionReport: Codable, Equatable {
         guard report.schemaVersion == currentSchemaVersion else {
             throw StaticInspectionError.unsupported("不支持的报告Schema版本：\(report.schemaVersion)")
         }
+        try report.validateResourceLimits()
         return report
+    }
+
+    private func validateResourceLimits() throws {
+        guard byteCount >= 0,
+              fileName.unicodeScalars.count <= 256,
+              evidenceLevel.unicodeScalars.count <= 16,
+              facts.count <= 256,
+              findings.count <= 256,
+              facts.allSatisfy({ $0.unicodeScalars.count <= 4096 }),
+              findings.allSatisfy({
+                  !$0.id.isEmpty && $0.id.unicodeScalars.count <= 128 &&
+                  !$0.category.isEmpty && $0.category.unicodeScalars.count <= 64 &&
+                  !$0.message.isEmpty && $0.message.unicodeScalars.count <= 4096
+              }) else {
+            throw StaticInspectionError.malformed("报告字段超过资源限制或包含无效值")
+        }
+        guard Set(findings.map(\.id)).count == findings.count,
+              findings.count == facts.count,
+              zip(findings, facts).allSatisfy({ pair in
+                  pair.0.category == kind.code && pair.0.message == pair.1
+              }) else {
+            throw StaticInspectionError.malformed("报告facts与findings不一致或Finding ID重复")
+        }
     }
 
     public let schemaVersion: Int
@@ -110,6 +166,52 @@ public struct InspectionReport: Codable, Equatable {
         lines += facts.map { "• \($0)" }
         lines += ["", "说明：本报告仅记录静态字节与结构线索；未执行、加载或安装输入内容，不能证明目标App会接受或启用该插件。"]
         return lines.joined(separator: "\n")
+    }
+}
+
+private struct ZIPPathTrie {
+    private enum EntryKind: Equatable { case file, directory }
+    private struct Node {
+        var children: [String: Int] = [:]
+        var kind: EntryKind?
+    }
+
+    private var nodes: [Node] = [Node()]
+
+    mutating func insert(_ path: String) throws {
+        let isDirectory = path.hasSuffix("/")
+        let normalized = isDirectory ? String(path.dropLast()) : path
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        var current = 0
+
+        for componentSlice in components {
+            let component = String(componentSlice)
+            guard !component.isEmpty else {
+                throw StaticInspectionError.malformed("ZIP条目路径包含空组件")
+            }
+            guard nodes[current].kind != .file else {
+                throw StaticInspectionError.malformed("ZIP文件路径不能作为其他条目的目录")
+            }
+            if let existing = nodes[current].children[component] {
+                current = existing
+            } else {
+                guard nodes.count < 65_536 else {
+                    throw StaticInspectionError.malformed("ZIP路径Trie节点超过65536个")
+                }
+                let next = nodes.count
+                nodes.append(Node())
+                nodes[current].children[component] = next
+                current = next
+            }
+        }
+
+        guard nodes[current].kind == nil else {
+            throw StaticInspectionError.malformed("ZIP存在重复路径或文件/目录类型冲突：\(path)")
+        }
+        if !isDirectory && !nodes[current].children.isEmpty {
+            throw StaticInspectionError.malformed("ZIP文件路径不能包含子条目：\(path)")
+        }
+        nodes[current].kind = isDirectory ? .directory : .file
     }
 }
 
@@ -207,17 +309,20 @@ public struct StaticInspector {
     }
 
     private func readCString(_ bytes: [UInt8], start: Int, limit: Int, label: String, maximumBytes: Int = 4096) throws -> String {
-        guard start >= 0, limit >= start, limit <= bytes.count else {
+        guard start >= 0, limit >= start, limit <= bytes.count, maximumBytes >= 0 else {
             throw StaticInspectionError.malformed("\(label)字符串范围无效")
         }
-        guard let terminator = bytes[start..<limit].firstIndex(of: 0) else {
+        let available = limit - start
+        let scanCount = maximumBytes == Int.max ? available : min(available, maximumBytes + 1)
+        let scanEnd = start + scanCount
+        guard let terminator = bytes[start..<scanEnd].firstIndex(of: 0) else {
+            if available > maximumBytes {
+                throw StaticInspectionError.malformed("\(label)字符串超过\(maximumBytes)字节上限")
+            }
             throw StaticInspectionError.malformed("\(label)字符串缺少NUL终止符")
         }
         guard terminator > start else {
             throw StaticInspectionError.malformed("\(label)字符串为空")
-        }
-        guard terminator - start <= maximumBytes else {
-            throw StaticInspectionError.malformed("\(label)字符串超过\(maximumBytes)字节上限")
         }
         guard let value = String(bytes: bytes[start..<terminator], encoding: .utf8) else {
             throw StaticInspectionError.malformed("\(label)字符串不是有效UTF-8")
@@ -511,6 +616,7 @@ public struct StaticInspector {
         var offset = 8
         var rawMembers: [(name: String, payloadStart: Int, payloadSize: Int)] = []
         var gnuNameTable: [UInt8] = []
+        var gnuNameTableSeen = false
         let maximumGNUNameTableBytes = 1 * 1024 * 1024
         let maximumARNameBytes = 4096
         var memberCount = 0
@@ -542,9 +648,10 @@ public struct StaticInspector {
             var payloadStart = dataStart
             var payloadSize = storedSize
             if nameField == "//" {
-                guard gnuNameTable.isEmpty, storedSize <= maximumGNUNameTableBytes else {
+                guard !gnuNameTableSeen, storedSize <= maximumGNUNameTableBytes else {
                     throw StaticInspectionError.malformed("GNU ar名称表重复或超过1MiB安全上限")
                 }
+                gnuNameTableSeen = true
                 gnuNameTable = Array(b[dataStart..<dataEnd])
                 name = "//"
             } else if nameField.hasPrefix("#1/") {
@@ -571,6 +678,9 @@ public struct StaticInspector {
                 }
                 var end = nameOffset
                 while end < gnuNameTable.count && gnuNameTable[end] != 0x0a && gnuNameTable[end] != 0 { end += 1 }
+                guard end < gnuNameTable.count else {
+                    throw StaticInspectionError.malformed("GNU ar长文件名缺少终止符")
+                }
                 guard end > nameOffset else { throw StaticInspectionError.malformed("GNU ar长文件名为空") }
                 let nameBytes = gnuNameTable[nameOffset..<end]
                 guard nameBytes.count <= maximumARNameBytes,
@@ -656,7 +766,7 @@ public struct StaticInspector {
 
         var cursor = centralOffset
         var names: [String] = []
-        var seen = Set<String>()
+        var pathTrie = ZIPPathTrie()
         var compressedTotal = 0
         var uncompressedTotal = 0
         var localRanges: [(start: Int, end: Int, name: String)] = []
@@ -716,14 +826,7 @@ public struct StaticInspector {
                 throw StaticInspectionError.malformed("ZIP条目文件名包含NUL或不是有效UTF-8")
             }
             try validateArchivePath(name)
-            guard seen.insert(name).inserted else { throw StaticInspectionError.malformed("ZIP存在重复条目路径：\(name)") }
-            for previous in seen where previous != name {
-                let currentFileIsParent = !name.hasSuffix("/") && previous.hasPrefix(name + "/")
-                let previousFileIsParent = !previous.hasSuffix("/") && name.hasPrefix(previous + "/")
-                if currentFileIsParent || previousFileIsParent {
-                    throw StaticInspectionError.malformed("ZIP条目存在文件/目录前缀冲突：\(previous) 与 \(name)")
-                }
-            }
+            try pathTrie.insert(name)
 
             let localOffset = Int(localOffset32)
             guard localOffset >= 0, localOffset <= centralOffset - 30 else {
@@ -769,6 +872,9 @@ public struct StaticInspector {
                     throw StaticInspectionError.malformed("ZIP本地头CRC/长度与中央目录不一致")
                 }
             } else if dataEnd <= centralOffset {
+                guard localCRC == 0 && localCompressed == 0 && localUncompressed == 0 else {
+                    throw StaticInspectionError.malformed("ZIP bit3置位时本地CRC和压缩/解压长度必须全为0")
+                }
                 let descriptorStart = dataEnd
                 let remaining = centralOffset - descriptorStart
                 let hasOptionalSignature = remaining >= 4 &&
@@ -849,15 +955,22 @@ public struct StaticInspector {
         if path.count >= 2, path[path.index(after: path.startIndex)] == ":" {
             throw StaticInspectionError.malformed("ZIP条目包含磁盘绝对路径")
         }
-        let components = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard !components.contains(where: { $0 == "." || $0 == ".." }) else {
-            throw StaticInspectionError.malformed("ZIP条目包含路径穿越组件")
+        let normalized = path.hasSuffix("/") ? String(path.dropLast()) : path
+        guard !normalized.isEmpty, !normalized.hasSuffix("/") else {
+            throw StaticInspectionError.malformed("ZIP条目路径包含空组件或多个尾斜杠")
+        }
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw StaticInspectionError.malformed("ZIP条目包含空组件或路径穿越组件")
         }
         guard !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw StaticInspectionError.malformed("ZIP条目路径包含控制字符")
         }
         guard path.utf8.count <= maximumPathBytes else {
             throw StaticInspectionError.malformed("ZIP条目路径超长")
+        }
+        guard components.count <= 256 else {
+            throw StaticInspectionError.malformed("ZIP条目路径深度超过256层")
         }
     }
 }

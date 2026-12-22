@@ -59,6 +59,47 @@ final class StaticInspectorTests: XCTestCase {
         return Data(local + central + eocd)
     }
 
+    private func makeMultiEntryZIP(_ names: [String]) -> Data {
+        precondition(names.count <= Int(UInt16.max))
+        var local = [UInt8]()
+        var central = [UInt8]()
+        var offsets: [UInt32] = []
+
+        for name in names {
+            let nameBytes = Array(name.utf8)
+            precondition(nameBytes.count <= Int(UInt16.max))
+            offsets.append(UInt32(local.count))
+            local += [0x50, 0x4b, 0x03, 0x04]
+            put16(20, into: &local); put16(0, into: &local); put16(0, into: &local)
+            put16(0, into: &local); put16(0, into: &local)
+            put32(0, into: &local); put32(0, into: &local); put32(0, into: &local)
+            put16(UInt16(nameBytes.count), into: &local); put16(0, into: &local)
+            local += nameBytes
+        }
+
+        let centralOffset = UInt32(local.count)
+        for (index, name) in names.enumerated() {
+            let nameBytes = Array(name.utf8)
+            central += [0x50, 0x4b, 0x01, 0x02]
+            put16(20, into: &central); put16(20, into: &central)
+            put16(0, into: &central); put16(0, into: &central)
+            put16(0, into: &central); put16(0, into: &central)
+            put32(0, into: &central); put32(0, into: &central); put32(0, into: &central)
+            put16(UInt16(nameBytes.count), into: &central)
+            put16(0, into: &central); put16(0, into: &central); put16(0, into: &central)
+            put16(0, into: &central); put32(0, into: &central); put32(offsets[index], into: &central)
+            central += nameBytes
+        }
+
+        var eocd: [UInt8] = [0x50, 0x4b, 0x05, 0x06]
+        put16(0, into: &eocd); put16(0, into: &eocd)
+        put16(UInt16(names.count), into: &eocd); put16(UInt16(names.count), into: &eocd)
+        put32(UInt32(central.count), into: &eocd)
+        put32(centralOffset, into: &eocd)
+        put16(0, into: &eocd)
+        return Data(local + central + eocd)
+    }
+
     private func makeZIPDescriptor(
         signature: Bool,
         crc: UInt32 = 0,
@@ -271,6 +312,24 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertNoThrow(try StaticInspector().inspect(data: data, fileName: "crc-equals-descriptor-signature.zip"))
     }
 
+    func testRejectsNonzeroLocalZIPDescriptorCRC() {
+        var bytes = [UInt8](makeZIP(descriptor: makeZIPDescriptor(signature: false)))
+        bytes[14] = 1
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "local-crc-nonzero.zip"))
+    }
+
+    func testRejectsNonzeroLocalZIPDescriptorCompressedSize() {
+        var bytes = [UInt8](makeZIP(descriptor: makeZIPDescriptor(signature: false)))
+        bytes[18] = 1
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "local-compressed-nonzero.zip"))
+    }
+
+    func testRejectsNonzeroLocalZIPDescriptorUncompressedSize() {
+        var bytes = [UInt8](makeZIP(descriptor: makeZIPDescriptor(signature: false)))
+        bytes[22] = 1
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "local-uncompressed-nonzero.zip"))
+    }
+
     func testRejectsTruncatedZIPDataDescriptor() {
         let data = makeZIP(descriptor: [0x50, 0x4b, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00])
         XCTAssertThrowsError(try StaticInspector().inspect(data: data, fileName: "truncated-descriptor.zip"))
@@ -384,6 +443,37 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertTrue(report.facts.joined().contains("99"))
     }
 
+    func testRejectsZIPEmptyPathComponentsAndMultipleTrailingSlashes() {
+        XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "a//b"), fileName: "empty-component.zip"))
+        XCTAssertThrowsError(try StaticInspector().inspect(data: makeZIP(name: "a//"), fileName: "multiple-trailing-slashes.zip"))
+    }
+
+    func testAcceptsExplicitZIPDirectoryPath() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(name: "Payload/"), fileName: "directory.zip")
+        XCTAssertEqual(report.kind, .zipArchive)
+    }
+
+    func testRejectsZIPFileUsedAsParentRegardlessOfEntryOrder() {
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: makeMultiEntryZIP(["a", "a/b"]), fileName: "file-parent-first.zip"
+        ))
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: makeMultiEntryZIP(["a/b", "a"]), fileName: "file-parent-last.zip"
+        ))
+    }
+
+    func testAcceptsZIPExplicitDirectoryAndChild() throws {
+        XCTAssertNoThrow(try StaticInspector().inspect(
+            data: makeMultiEntryZIP(["a/", "a/b"]), fileName: "directory-parent.zip"
+        ))
+    }
+
+    func testRejectsZIPFileDirectorySamePathConflict() {
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: makeMultiEntryZIP(["a", "a/"]), fileName: "file-directory-conflict.zip"
+        ))
+    }
+
     func testRejectsZIPControlCharactersInEntryPath() {
         XCTAssertThrowsError(
             try StaticInspector().inspect(data: makeZIP(name: "Payload/\u{001B}escape.dylib"), fileName: "control.zip")
@@ -464,6 +554,20 @@ final class StaticInspectorTests: XCTestCase {
         bytes += makeARRawMember(nameField: "//", payload: Array("control.tar/\n".utf8))
         bytes += makeARRawMember(nameField: "/999", payload: [1, 2])
         XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "bad-name-offset.deb"))
+    }
+
+    func testRejectsGNUARNameWithoutTerminator() {
+        var bytes = Array("!<arch>\n".utf8)
+        bytes += makeARRawMember(nameField: "//", payload: Array("control.tar".utf8))
+        bytes += makeARRawMember(nameField: "/0", payload: [1, 2])
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "unterminated-name.deb"))
+    }
+
+    func testRejectsDuplicateEmptyGNUARNameTables() {
+        var bytes = Array("!<arch>\n".utf8)
+        bytes += makeARRawMember(nameField: "//", payload: [])
+        bytes += makeARRawMember(nameField: "//", payload: [])
+        XCTAssertThrowsError(try StaticInspector().inspect(data: Data(bytes), fileName: "duplicate-empty-table.deb"))
     }
 
     func testRecognizesDylibDependenciesAndRPaths() throws {
@@ -628,6 +732,27 @@ final class StaticInspectorTests: XCTestCase {
         let fat = try StaticInspector().inspect(data: Data(fatBytes), fileName: "fat")
         XCTAssertEqual(fat.kind, .universalMachO)
         XCTAssertTrue(fat.renderedText.contains("架构切片数量：1"))
+    }
+
+    func testRejectsOversizedReportJSONBeforeDecoding() {
+        let data = Data(repeating: 0x20, count: 8 * 1024 * 1024 + 1)
+        XCTAssertThrowsError(try InspectionReport.decodeValidatedJSON(data)) { error in
+            XCTAssertEqual((error as? StaticInspectionError)?.code, "input_too_large")
+        }
+    }
+
+    func testRejectsReportJSONWithExcessiveNesting() {
+        let nested = String(repeating: "[", count: 33) + "0" + String(repeating: "]", count: 33)
+        XCTAssertThrowsError(try InspectionReport.decodeValidatedJSON(Data(nested.utf8)))
+    }
+
+    func testRejectsReportJSONWithInconsistentFactsAndFindings() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(), fileName: "schema.json")
+        let original = try JSONEncoder().encode(report)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        object["facts"] = ["tampered observation"]
+        let changed = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        XCTAssertThrowsError(try InspectionReport.decodeValidatedJSON(changed))
     }
 
     func testRejectsUnknownReportSchemaVersions() throws {

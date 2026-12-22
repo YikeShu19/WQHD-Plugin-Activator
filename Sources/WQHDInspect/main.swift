@@ -23,16 +23,34 @@ private struct CLIOptions {
     let path: String
 
     static func parse(_ arguments: [String]) -> CLIOptions? {
-        if arguments.count == 1 {
-            return CLIOptions(format: .text, path: arguments[0])
+        guard !arguments.isEmpty else { return nil }
+        var format = OutputFormat.text
+        var formatWasSet = false
+        var path: String?
+        var index = 0
+        var optionsEnded = false
+
+        while index < arguments.count {
+            let argument = arguments[index]
+            if optionsEnded {
+                guard path == nil, !argument.isEmpty else { return nil }
+                path = argument
+            } else if argument == "--" {
+                optionsEnded = true
+            } else if argument == "--text" || argument == "--json" {
+                guard !formatWasSet, path == nil else { return nil }
+                format = argument == "--json" ? .json : .text
+                formatWasSet = true
+            } else if argument.hasPrefix("-") {
+                return nil
+            } else {
+                guard path == nil, !argument.isEmpty else { return nil }
+                path = argument
+            }
+            index += 1
         }
-        if arguments.count == 2, arguments[0] == "--json" {
-            return CLIOptions(format: .json, path: arguments[1])
-        }
-        if arguments.count == 2, arguments[0] == "--text" {
-            return CLIOptions(format: .text, path: arguments[1])
-        }
-        return nil
+        guard let path, !path.isEmpty else { return nil }
+        return CLIOptions(format: format, path: path)
     }
 }
 
