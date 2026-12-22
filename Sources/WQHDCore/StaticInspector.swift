@@ -108,6 +108,9 @@ public struct InspectionReport: Codable, Equatable {
 
     private func validateResourceLimits() throws {
         guard byteCount >= 0,
+              !fileName.isEmpty,
+              !fileName.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              !evidenceLevel.isEmpty,
               fileName.unicodeScalars.count <= 256,
               evidenceLevel.unicodeScalars.count <= 16,
               facts.count <= 256,
