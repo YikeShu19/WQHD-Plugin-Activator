@@ -134,4 +134,4 @@ run_case 3 oversized-input "$TMP/oversized.bin"
 [[ ! -s "$TMP/oversized-input.stdout" ]] || fail "超限错误污染stdout"
 [[ -s "$TMP/oversized-input.stderr" ]] || fail "超限错误缺少stderr诊断"
 
-echo "CLI进程级验收脚本已覆盖14组场景；本脚本尚未运行。"
+echo "CLI进程级验收脚本：14组场景全部通过。"

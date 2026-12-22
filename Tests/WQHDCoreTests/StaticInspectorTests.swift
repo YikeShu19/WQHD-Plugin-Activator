@@ -767,7 +767,7 @@ final class StaticInspectorTests: XCTestCase {
         let report = try StaticInspector().inspect(data: makeZIP(), fileName: "safe.zip")
         let original = try JSONEncoder().encode(report)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
-        object["fileName"] = "unsafe\\nname"
+        object["fileName"] = "unsafe\nname"
         let changed = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         XCTAssertThrowsError(try InspectionReport.decodeValidatedJSON(changed))
     }
