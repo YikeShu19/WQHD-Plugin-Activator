@@ -662,8 +662,27 @@ final class StaticInspectorTests: XCTestCase {
 
     func testSanitizesControlCharactersInRenderedFilename() throws {
         let report = try StaticInspector().inspect(data: Data([0, 1, 2]), fileName: "safe\nINJECTED\u{001B}[31m")
+        XCTAssertEqual(report.fileName, "safeINJECTED[31m")
         XCTAssertFalse(report.renderedText.contains("\nINJECTED"))
         XCTAssertFalse(report.renderedText.contains("\u{001B}"))
+    }
+
+    func testReportFilenameIsTruncatedByUnicodeScalarCount() throws {
+        let report = try StaticInspector().inspect(
+            data: Data([0, 1, 2]), fileName: String(repeating: "a", count: 257)
+        )
+        XCTAssertEqual(report.fileName.unicodeScalars.count, 256)
+    }
+
+    func testReportEncodingRejectsResourceLimitViolations() {
+        let report = InspectionReport(
+            fileName: "oversized.json",
+            byteCount: 0,
+            kind: .unknown,
+            facts: Array(repeating: "fact", count: 257),
+            evidenceLevel: "E0"
+        )
+        XCTAssertThrowsError(try JSONEncoder().encode(report))
     }
 
     func testRejectsOversizedBSDArchiveMemberName() {

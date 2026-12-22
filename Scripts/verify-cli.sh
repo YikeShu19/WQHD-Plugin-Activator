@@ -106,6 +106,19 @@ run_case 2 duplicate-format --text --json "$TMP/valid-macho.bin"
 [[ ! -s "$TMP/duplicate-format.stdout" ]] || fail "重复格式参数污染stdout"
 [[ -s "$TMP/duplicate-format.stderr" ]] || fail "重复格式参数缺少stderr诊断"
 
+# Missing, empty and multiple paths are usage errors.
+run_case 2 missing-path --text
+run_case 2 empty-path ""
+run_case 2 multiple-path "$TMP/valid-macho.bin" "$TMP/valid-macho.bin"
+[[ ! -s "$TMP/missing-path.stdout" && -s "$TMP/missing-path.stderr" ]] || fail "缺少路径的输出通道错误"
+[[ ! -s "$TMP/empty-path.stdout" && -s "$TMP/empty-path.stderr" ]] || fail "空路径的输出通道错误"
+[[ ! -s "$TMP/multiple-path.stdout" && -s "$TMP/multiple-path.stderr" ]] || fail "多路径的输出通道错误"
+
+# Unicode and spaces in file paths remain valid.
+cp "$TMP/valid-macho.bin" "$TMP/路径 with spaces.bin"
+run_case 0 unicode-space-path "$TMP/路径 with spaces.bin"
+[[ -s "$TMP/unicode-space-path.stdout" && ! -s "$TMP/unicode-space-path.stderr" ]] || fail "Unicode/空格路径输出通道错误"
+
 # File-open error: diagnostics only on stderr.
 run_case 3 read-error "$TMP/does-not-exist.bin"
 [[ ! -s "$TMP/read-error.stdout" ]] || fail "读取错误污染stdout"
@@ -121,4 +134,4 @@ run_case 3 oversized-input "$TMP/oversized.bin"
 [[ ! -s "$TMP/oversized-input.stdout" ]] || fail "超限错误污染stdout"
 [[ -s "$TMP/oversized-input.stderr" ]] || fail "超限错误缺少stderr诊断"
 
-echo "CLI进程级验收通过：6组场景（JSON、文本、参数错误、读取失败、畸形输入、超限输入）。"
+echo "CLI进程级验收脚本已覆盖14组场景；本脚本尚未运行。"

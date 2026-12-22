@@ -137,9 +137,15 @@ public struct InspectionReport: Codable, Equatable {
     public let findings: [InspectionFinding]
     public let evidenceLevel: String
 
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, fileName, byteCount, kind, facts, findings, evidenceLevel
+    }
+
     public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String) {
         self.schemaVersion = Self.currentSchemaVersion
-        self.fileName = fileName
+        self.fileName = String(fileName.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        }.prefix(256))
         self.byteCount = byteCount
         self.kind = kind
         self.facts = facts
@@ -153,10 +159,22 @@ public struct InspectionReport: Codable, Equatable {
         }
     }
 
+    public func encode(to encoder: Encoder) throws {
+        try validateResourceLimits()
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(fileName, forKey: .fileName)
+        try container.encode(byteCount, forKey: .byteCount)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(facts, forKey: .facts)
+        try container.encode(findings, forKey: .findings)
+        try container.encode(evidenceLevel, forKey: .evidenceLevel)
+    }
+
     public var renderedText: String {
         var lines = [
             "WQHD离线静态检查报告",
-            "文件：\(String(fileName.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(256)))",
+            "文件：\(fileName)",
             "大小：\(byteCount) 字节",
             "格式：\(kind.rawValue)",
             "证据等级：\(evidenceLevel)",
