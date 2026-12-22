@@ -100,6 +100,70 @@ final class StaticInspectorTests: XCTestCase {
         return Data(local + central + eocd)
     }
 
+    private func makeOverlappingLocalRangesZIP() -> Data {
+        func localHeader(name: String, dataSize: UInt32) -> [UInt8] {
+            let nameBytes = Array(name.utf8)
+            precondition(nameBytes.count <= Int(UInt16.max))
+            var header: [UInt8] = [0x50, 0x4b, 0x03, 0x04]
+            put16(20, into: &header)
+            put16(0, into: &header)
+            put16(0, into: &header)
+            put16(0, into: &header)
+            put16(0, into: &header)
+            put32(0, into: &header)
+            put32(dataSize, into: &header)
+            put32(dataSize, into: &header)
+            put16(UInt16(nameBytes.count), into: &header)
+            put16(0, into: &header)
+            header += nameBytes
+            return header
+        }
+
+        // Entry "b" is deliberately embedded in entry "a"'s declared data.
+        // Both local headers remain individually valid, but their byte ranges overlap.
+        let secondLocal = localHeader(name: "b", dataSize: 0)
+        var local = localHeader(name: "a", dataSize: UInt32(secondLocal.count))
+        let secondOffset = UInt32(local.count)
+        local += secondLocal
+        let centralOffset = UInt32(local.count)
+
+        func centralRecord(name: String, dataSize: UInt32, localOffset: UInt32) -> [UInt8] {
+            let nameBytes = Array(name.utf8)
+            var record: [UInt8] = [0x50, 0x4b, 0x01, 0x02]
+            put16(20, into: &record)
+            put16(20, into: &record)
+            put16(0, into: &record)
+            put16(0, into: &record)
+            put16(0, into: &record)
+            put16(0, into: &record)
+            put32(0, into: &record)
+            put32(dataSize, into: &record)
+            put32(dataSize, into: &record)
+            put16(UInt16(nameBytes.count), into: &record)
+            put16(0, into: &record)
+            put16(0, into: &record)
+            put16(0, into: &record)
+            put16(0, into: &record)
+            put32(0, into: &record)
+            put32(localOffset, into: &record)
+            record += nameBytes
+            return record
+        }
+
+        var central = centralRecord(name: "a", dataSize: UInt32(secondLocal.count), localOffset: 0)
+        central += centralRecord(name: "b", dataSize: 0, localOffset: secondOffset)
+
+        var eocd: [UInt8] = [0x50, 0x4b, 0x05, 0x06]
+        put16(0, into: &eocd)
+        put16(0, into: &eocd)
+        put16(2, into: &eocd)
+        put16(2, into: &eocd)
+        put32(UInt32(central.count), into: &eocd)
+        put32(centralOffset, into: &eocd)
+        put16(0, into: &eocd)
+        return Data(local + central + eocd)
+    }
+
     private func makeZIPDescriptor(
         signature: Bool,
         crc: UInt32 = 0,
@@ -472,6 +536,20 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertThrowsError(try StaticInspector().inspect(
             data: makeMultiEntryZIP(["a", "a/"]), fileName: "file-directory-conflict.zip"
         ))
+    }
+
+    func testRejectsOverlappingZIPLocalRanges() {
+        XCTAssertThrowsError(
+            try StaticInspector().inspect(
+                data: makeOverlappingLocalRangesZIP(),
+                fileName: "overlapping-local-ranges.zip"
+            )
+        ) { error in
+            XCTAssertTrue(
+                String(describing: error).contains("ZIP本地条目范围重叠"),
+                "Expected the dedicated local-range overlap rejection, got: \(error)"
+            )
+        }
     }
 
     func testRejectsZIPControlCharactersInEntryPath() {
