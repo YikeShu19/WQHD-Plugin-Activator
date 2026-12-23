@@ -81,7 +81,7 @@ public enum SafeDisplayName {
     public static func normalize(_ raw: String, maximumScalars: Int = 256) -> String {
         let normalized = raw.precomposedStringWithCanonicalMapping
         let filtered = normalized.unicodeScalars.filter { scalar in
-            !CharacterSet.controlCharacters.contains(scalar) &&
+            (!CharacterSet.controlCharacters.contains(scalar) || scalar.value == 0x200D) &&
             !bidiControls.contains(scalar.value) &&
             scalar != "/" && scalar != "\\"
         }
