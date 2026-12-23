@@ -180,7 +180,7 @@ private struct OutcomeTestDigestFactory: DigestFactory {
     func makeSession() -> any DigestSession { OutcomeTestDigestSession() }
 }
 
-private struct OutcomeTestDigestSession: DigestSession {
+private final class OutcomeTestDigestSession: DigestSession {
     func update(_ data: Data) throws {}
     func finalizeHexDigest() throws -> String { String(repeating: "d", count: 64) }
 }

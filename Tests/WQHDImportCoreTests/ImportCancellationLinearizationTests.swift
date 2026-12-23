@@ -7,7 +7,7 @@ final class ImportCancellationLinearizationTests: XCTestCase {
         cancellation.cancel()
         var published = false
 
-        let committed = try cancellation.performIfNotCancelled {
+        let committed = cancellation.performIfNotCancelled {
             published = true
         }
 

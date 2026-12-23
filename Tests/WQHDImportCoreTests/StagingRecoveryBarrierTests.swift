@@ -24,11 +24,6 @@ final class StagingRecoveryBarrierTests: XCTestCase {
             copyChunkBytes: 4096,
             maxConcurrentCopies: 1
         )
-        let selection = DocumentSelection(
-            displayName: "barrier.bin",
-            declaredExtension: "bin",
-            reportedSize: 4
-        )
         let transaction = try store.beginImportTransaction()
         defer { transaction.release() }
 
