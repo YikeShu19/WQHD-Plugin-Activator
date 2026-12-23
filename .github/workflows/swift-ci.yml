@@ -43,7 +43,7 @@ jobs:
   validate-darwin:
     name: Darwin Debug and Release validation
     # Standard GitHub-hosted macOS runner; no Larger Runner.
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - name: Check out source
