@@ -20,6 +20,7 @@ concurrency:
 jobs:
   validate:
     name: Debug and Release validation
+    # Keep the hosted image on an LTS release supported by setup-swift.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
