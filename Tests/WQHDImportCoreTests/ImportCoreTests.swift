@@ -695,7 +695,7 @@ extension ImportCoreTests {
             selections: [selection], policy: testPolicy(single: 100, batch: 100)
         )
 
-        XCTAssertEqual(result.batch.status, .completedWithIssues)
+        XCTAssertEqual(result.batch.status, .failed)
         XCTAssertEqual(result.materials.first?.transferStatus, .failed)
         XCTAssertEqual(adapter.events, ["scope.begin", "coordination.throw", "scope.end"])
     }
@@ -716,7 +716,7 @@ extension ImportCoreTests {
             selections: [selection], policy: testPolicy(single: 100, batch: 100)
         )
 
-        XCTAssertEqual(result.batch.status, .completedWithIssues)
+        XCTAssertEqual(result.batch.status, .failed)
         XCTAssertEqual(result.materials.first?.transferStatus, .failed)
         XCTAssertEqual(adapter.events, ["scope.begin", "body.enter", "reader.read", "scope.end"])
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(
