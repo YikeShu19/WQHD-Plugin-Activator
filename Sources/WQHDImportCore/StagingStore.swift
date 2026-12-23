@@ -261,7 +261,15 @@ public final class LocalStagingStore: @unchecked Sendable {
     public func recoverOrphanedObjects(referencedIDs: Set<UUID>) throws -> RecoverySummary {
         let partials = try fileManager.contentsOfDirectory(at: temporaryURL, includingPropertiesForKeys: nil)
         var removedPartial = 0
-        for url in partials where url.lastPathComponent.hasSuffix(".partial") {
+        for url in partials {
+            let name = url.lastPathComponent
+            guard name.hasSuffix(".partial") else { continue }
+            let identifier = String(name.dropLast(".partial".count))
+            guard let id = UUID(uuidString: identifier),
+                  id.uuidString.lowercased() == identifier else {
+                // Only remove partials created by this store's UUID naming scheme.
+                continue
+            }
             try fileManager.removeItem(at: url)
             removedPartial += 1
         }
@@ -269,8 +277,10 @@ public final class LocalStagingStore: @unchecked Sendable {
         let objects = try fileManager.contentsOfDirectory(at: objectsURL, includingPropertiesForKeys: nil)
         var removedOrphans = 0
         for url in objects {
-            guard let id = UUID(uuidString: url.lastPathComponent) else {
-                // Unknown filenames are not imported as objects; quarantine by deleting from this private store.
+            let name = url.lastPathComponent
+            guard let id = UUID(uuidString: name),
+                  id.uuidString.lowercased() == name else {
+                // Non-canonical names cannot be addressed by objectURL(_:); remove them as invalid store entries.
                 try fileManager.removeItem(at: url)
                 removedOrphans += 1
                 continue

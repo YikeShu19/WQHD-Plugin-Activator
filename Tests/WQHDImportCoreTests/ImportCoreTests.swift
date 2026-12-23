@@ -506,7 +506,8 @@ extension ImportCoreTests {
             from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
             policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
         )
-        let temp = root.appendingPathComponent("tmp").appendingPathComponent("crash.partial")
+        let tempID = UUID()
+        let temp = root.appendingPathComponent("tmp").appendingPathComponent(tempID.uuidString.lowercased() + ".partial")
         XCTAssertTrue(FileManager.default.createFile(atPath: temp.path, contents: Data([1])))
         let orphanID = UUID()
         let orphan = root.appendingPathComponent("objects").appendingPathComponent(orphanID.uuidString.lowercased())
@@ -1667,7 +1668,8 @@ extension ImportCoreTests {
         // Crash point A: partial exists before object publication; next process removes it.
         try fm.createDirectory(at: stagingRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
         try fm.createDirectory(at: stagingRoot.appendingPathComponent("objects"), withIntermediateDirectories: true)
-        let partial = stagingRoot.appendingPathComponent("tmp/crash-before-move.partial")
+        let partialID = UUID()
+        let partial = stagingRoot.appendingPathComponent("tmp").appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
         XCTAssertTrue(fm.createFile(atPath: partial.path, contents: Data([1, 2, 3])))
         let firstRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
         let firstStore = try makeStore(at: stagingRoot)
@@ -1860,5 +1862,68 @@ extension ImportCoreTests {
         XCTAssertFalse(encoded.contains("token"))
         XCTAssertFalse(encoded.contains("path"))
         XCTAssertFalse(encoded.contains("message"))
+    }
+}
+
+
+extension ImportCoreTests {
+    func testStagingRecoveryIsIdempotentAcrossRepeatedRuns() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let bytes = Data([0xcf, 0xfa, 0xed, 0xfe])
+        var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
+        let receipt = try store.stage(
+            from: ChunkReader(data: bytes, chunkSize: 4096),
+            expectedSourceBytes: Int64(bytes.count),
+            policy: testPolicy(single: 100, batch: 100),
+            budget: &budget
+        )
+
+        let orphanID = UUID()
+        let orphanURL = root.appendingPathComponent("objects")
+            .appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([9])))
+
+        let partialID = UUID()
+        let partialURL = root.appendingPathComponent("tmp")
+            .appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
+        XCTAssertTrue(FileManager.default.createFile(atPath: partialURL.path, contents: Data([8])))
+
+        let first = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID])
+        XCTAssertEqual(first.removedPartialCount, 1)
+        XCTAssertEqual(first.removedOrphanCount, 1)
+
+        let second = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID])
+        XCTAssertEqual(second.removedPartialCount, 0)
+        XCTAssertEqual(second.removedOrphanCount, 0)
+        XCTAssertEqual(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }, bytes)
+    }
+
+    func testStagingRecoveryPreservesUnknownPartialNamesAndRemovesNonCanonicalUUIDObjects() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+
+        let unknownPartial = root.appendingPathComponent("tmp/crash.partial")
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: unknownPartial.path,
+            contents: Data([1])
+        ))
+
+        let referencedID = UUID()
+        let nonCanonicalObject = root.appendingPathComponent("objects")
+            .appendingPathComponent(referencedID.uuidString)
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: nonCanonicalObject.path,
+            contents: Data([2])
+        ))
+
+        let summary = try store.recoverOrphanedObjects(referencedIDs: [referencedID])
+        XCTAssertEqual(summary.removedPartialCount, 0)
+        XCTAssertEqual(summary.removedOrphanCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unknownPartial.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nonCanonicalObject.path))
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: referencedID) { $0 })
     }
 }
