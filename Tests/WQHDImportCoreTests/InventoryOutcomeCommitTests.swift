@@ -85,7 +85,7 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         XCTAssertEqual(try repository.referencedStagedObjectIDs().count, 1)
     }
 
-    func testRepeatedFinalBatchManifestFailureLeavesConsistentRecoverableImportingSnapshot() async throws {
+    func testRepeatedFinalBatchManifestFailureLeavesConsistentImportingSnapshot() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -126,6 +126,45 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         XCTAssertEqual(referenced.count, 1)
         XCTAssertEqual(referenced.first, snapshot.materials.first?.stagedObjectID)
         XCTAssertNoThrow(try store.withReadOnlyData(objectID: referenced.first!) { $0 })
+    }
+
+    func testCancelBatchIDAtYieldStopsRemainingSelections() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let first = DocumentSelection(displayName: "first.bin", declaredExtension: "bin", reportedSize: 4)
+        let second = DocumentSelection(displayName: "second.bin", declaredExtension: "bin", reportedSize: 4)
+        let batchID = UUID()
+        let managerReference = OutcomeTestManagerReference()
+        let adapter = OutcomeTestTrackingSourceAdapter(sources: [
+            first.id: Data([1, 2, 3, 4]),
+            second.id: Data([5, 6, 7, 8])
+        ])
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: root.appendingPathComponent("staging")),
+            repository: try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory")),
+            inspector: OutcomeTestCancelOnInspectionInspector {
+                managerReference.requestCancel(batchID: batchID)
+            }
+        )
+        managerReference.install(manager)
+
+        let result = try await manager.importBatch(
+            selections: [first, second],
+            policy: outcomeTestPolicy,
+            batchID: batchID
+        )
+
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.map(\.selectionIndex), [0])
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged])
+        XCTAssertEqual(adapter.startedSelectionIDs, [first.id])
+        let snapshot = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+            .loadSnapshot()
+        XCTAssertEqual(snapshot.batches.first?.status, .cancelled)
+        XCTAssertEqual(snapshot.materials.map(\.selectionIndex), [0])
     }
 
     private var outcomeTestPolicy: ImportPolicy {
@@ -226,5 +265,73 @@ private struct OutcomeTestReadyInspector: StagedMaterialInspector {
         expectedSHA256: String
     ) throws -> InspectionStatus {
         .ready
+    }
+}
+
+private final class OutcomeTestManagerReference: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedManager: ImportManager?
+
+    func install(_ manager: ImportManager) {
+        lock.lock()
+        storedManager = manager
+        lock.unlock()
+    }
+
+    func requestCancel(batchID: UUID) {
+        lock.lock()
+        let manager = storedManager
+        lock.unlock()
+        guard let manager else { return }
+
+        let scheduled = DispatchSemaphore(value: 0)
+        Task.detached(priority: .high) {
+            scheduled.signal()
+            await manager.cancel(batchID: batchID)
+        }
+        _ = scheduled.wait(timeout: .now() + 2)
+    }
+}
+
+private struct OutcomeTestCancelOnInspectionInspector: StagedMaterialInspector {
+    let onInspection: @Sendable () -> Void
+
+    func inspect(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) throws -> InspectionStatus {
+        onInspection()
+        return .ready
+    }
+}
+
+private final class OutcomeTestTrackingSourceAdapter: DocumentSourceAdapter, @unchecked Sendable {
+    private let sources: [UUID: Data]
+    private let lock = NSLock()
+    private var started: [UUID] = []
+
+    init(sources: [UUID: Data]) {
+        self.sources = sources
+    }
+
+    var startedSelectionIDs: [UUID] {
+        lock.lock()
+        defer { lock.unlock() }
+        return started
+    }
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        lock.lock()
+        started.append(selection.id)
+        lock.unlock()
+        guard let data = sources[selection.id] else {
+            throw DocumentSourceAccessError.selectionUnavailable
+        }
+        return try body(OutcomeTestByteReader(data: data))
     }
 }

@@ -233,24 +233,18 @@ public protocol InventoryRepository: Sendable {
     func loadSnapshot() throws -> InventorySnapshot
     /// Atomically inserts a new batch and rejects an ID already present in the inventory.
     func beginBatch(_ batch: ImportBatchRecord) throws
+    /// Inserts or replaces by batch ID. Repeating the same value after a failed atomic write is safe.
     func upsertBatch(_ batch: ImportBatchRecord) throws
     func commitMaterial(_ material: ImportedMaterialRecord) throws
     func commitIssue(_ issue: ImportIssueRecord) throws
-    /// Atomically persists a material outcome and its optional issue in one inventory snapshot.
+    /// Must atomically persist the material outcome and optional matching issue in one snapshot.
+    /// Implementations that cannot provide this guarantee must fail before changing persistent state.
     func commitOutcome(_ material: ImportedMaterialRecord, issue: ImportIssueRecord?) throws
     func removeMaterial(id: UUID) throws -> RemovalResult
     func referencedStagedObjectIDs() throws -> Set<UUID>
 }
 
 /// Synchronous JSON repository. Its persistent inventory-root lock serializes mutations across cooperating instances.
-public extension InventoryRepository {
-    /// Compatibility fallback; JSONInventoryRepository overrides this with one atomic snapshot commit.
-    func commitOutcome(_ material: ImportedMaterialRecord, issue: ImportIssueRecord?) throws {
-        if let issue { try commitIssue(issue) }
-        try commitMaterial(material)
-    }
-}
-
 public final class JSONInventoryRepository: InventoryRepository, @unchecked Sendable {
     private let directoryURL: URL
     private let manifestURL: URL
