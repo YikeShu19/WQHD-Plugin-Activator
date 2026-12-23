@@ -1549,7 +1549,7 @@ private struct FailingStagingObjectCommitter: StagingObjectCommitter {
     }
 }
 
-private enum SnapshotCommitFailurePoint {
+private enum SnapshotCommitFailurePoint: Equatable {
     case none
     case attributes
     case replace
