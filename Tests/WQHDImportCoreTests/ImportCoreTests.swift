@@ -556,6 +556,77 @@ extension ImportCoreTests {
 }
 
 
+private final class CoordinatedReadLifecycleAdapter: DocumentSourceAdapter, @unchecked Sendable {
+    enum Behavior {
+        case coordinationFailure
+        case readerFailure
+        case taskCancellation
+    }
+
+    private let behavior: Behavior
+    private let lock = NSLock()
+    private var trace: [String] = []
+
+    init(behavior: Behavior) { self.behavior = behavior }
+
+    var events: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return trace
+    }
+
+    private func record(_ event: String) {
+        lock.lock(); trace.append(event); lock.unlock()
+    }
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        record("scope.begin")
+        defer { record("scope.end") }
+
+        if behavior == .coordinationFailure {
+            record("coordination.throw")
+            throw DocumentSourceAccessError.coordinationFailed
+        }
+
+        record("body.enter")
+        let reader = LifecycleTracingReader(behavior: behavior) { [weak self] event in
+            self?.record(event)
+        }
+        return try body(reader)
+    }
+}
+
+private final class LifecycleTracingReader: CoordinatedByteReader {
+    private let behavior: CoordinatedReadLifecycleAdapter.Behavior
+    private let record: (String) -> Void
+    private var emitted = false
+
+    init(
+        behavior: CoordinatedReadLifecycleAdapter.Behavior,
+        record: @escaping (String) -> Void
+    ) {
+        self.behavior = behavior
+        self.record = record
+    }
+
+    func read(maxBytes: Int) throws -> Data? {
+        record("reader.read")
+        guard !emitted else { return nil }
+        emitted = true
+        switch behavior {
+        case .coordinationFailure:
+            return nil
+        case .readerFailure:
+            throw TestFailure.injectedReadFailure
+        case .taskCancellation:
+            withUnsafeCurrentTask { $0?.cancel() }
+            return Data([0x41, 0x42, 0x43, 0x44])
+        }
+    }
+}
+
 private final class FakeDocumentSourceAdapter: DocumentSourceAdapter, @unchecked Sendable {
     private let sources: [UUID: Data]
     private let accessAllowed: Bool
@@ -606,6 +677,78 @@ extension ImportCoreTests {
         })
         XCTAssertEqual(adapter.startCount, 1)
         XCTAssertEqual(adapter.stopCount, 1)
+    }
+
+    func testImportManagerClosesCoordinatedReadScopeAfterCoordinationFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "coordination-failure.bin", declaredExtension: "bin", reportedSize: nil)
+        let adapter = CoordinatedReadLifecycleAdapter(behavior: .coordinationFailure)
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: root.appendingPathComponent("staging")),
+            repository: try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory")),
+            inspector: ReadyInspector()
+        )
+
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .completedWithIssues)
+        XCTAssertEqual(result.materials.first?.transferStatus, .failed)
+        XCTAssertEqual(adapter.events, ["scope.begin", "coordination.throw", "scope.end"])
+    }
+
+    func testImportManagerClosesCoordinatedReadScopeAfterReaderThrows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "reader-failure.bin", declaredExtension: "bin", reportedSize: nil)
+        let adapter = CoordinatedReadLifecycleAdapter(behavior: .readerFailure)
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: root.appendingPathComponent("staging")),
+            repository: try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory")),
+            inspector: ReadyInspector()
+        )
+
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .completedWithIssues)
+        XCTAssertEqual(result.materials.first?.transferStatus, .failed)
+        XCTAssertEqual(adapter.events, ["scope.begin", "body.enter", "reader.read", "scope.end"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/tmp").path
+        ).isEmpty)
+    }
+
+    func testImportManagerClosesCoordinatedReadScopeAfterTaskCancellation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "cancelled.bin", declaredExtension: "bin", reportedSize: nil)
+        let adapter = CoordinatedReadLifecycleAdapter(behavior: .taskCancellation)
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: root.appendingPathComponent("staging")),
+            repository: try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory")),
+            inspector: ReadyInspector()
+        )
+
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.first?.transferStatus, .cancelled)
+        XCTAssertEqual(adapter.events, ["scope.begin", "body.enter", "reader.read", "scope.end"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/tmp").path
+        ).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/objects").path
+        ).isEmpty)
     }
 
     func testDocumentSourceAdapterDenialDoesNotOpenScope() {
@@ -1778,9 +1921,18 @@ extension ImportCoreTests {
             at: sourceRoot, includingPropertiesForKeys: nil
         )!
         let forbidden = [
-            "Process()", "URLSession", "NWConnection", "UIApplication.shared",
-            "UIDevice.current", "WQAccess", "HotdogAccess", "WorseQuery", "Hotdog",
-            "targetApp.write", "targetApp.apply"
+            // Network, process launch, and arbitrary code loading.
+            "URLSession", "NWConnection", "Process()", "posix_spawn(", "execve(", "dlopen(", "dlsym(",
+            // App/device automation and cross-process notification.
+            "UIApplication.shared", "UIApplication.open(", "UIDevice.current", "NSWorkspace.shared",
+            "NotificationCenter.default.post", "DistributedNotificationCenter",
+            // Preferences/keychain mutation and external sandbox/token routes.
+            "UserDefaults.standard.set(", "CFPreferencesSetAppValue", "SecItemAdd(", "SecItemUpdate(",
+            "sandbox_extension_consume", "WQAccess", "HotdogAccess", "WorseQuery", "Hotdog",
+            "MobileGestalt", "GestaltX", "targetApp.write", "targetApp.apply",
+            // Dynamic runtime mutation / injection entry points.
+            "method_exchangeImplementations(", "class_replaceMethod(", "MSHookFunction(",
+            "MSHookMessageEx(", "substrate.h", "fishhook"
         ]
         var scannedFiles = 0
         for case let url as URL in enumerator where url.pathExtension == "swift" {
