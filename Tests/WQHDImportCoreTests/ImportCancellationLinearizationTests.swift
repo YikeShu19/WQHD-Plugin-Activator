@@ -15,6 +15,35 @@ final class ImportCancellationLinearizationTests: XCTestCase {
         XCTAssertFalse(published)
     }
 
+    func testCancellationWaitsForPublicationAlreadyInsideGate() {
+        let cancellation = ImportCancellation()
+        let publicationEntered = DispatchSemaphore(value: 0)
+        let allowPublicationToFinish = DispatchSemaphore(value: 0)
+        let cancellationFinished = DispatchSemaphore(value: 0)
+        let result = GatePublicationResult()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let committed = cancellation.performIfNotCancelled {
+                publicationEntered.signal()
+                _ = allowPublicationToFinish.wait(timeout: .now() + 3)
+            }
+            result.set(committed)
+        }
+
+        XCTAssertEqual(publicationEntered.wait(timeout: .now() + 3), .success)
+        DispatchQueue.global(qos: .userInitiated).async {
+            cancellation.cancel()
+            cancellationFinished.signal()
+        }
+
+        // Cancellation cannot pass the gate while publication is in progress.
+        XCTAssertEqual(cancellationFinished.wait(timeout: .now() + 0.1), .timedOut)
+        allowPublicationToFinish.signal()
+        XCTAssertEqual(cancellationFinished.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(result.committed, true)
+        XCTAssertTrue(cancellation.isCancelled)
+    }
+
     func testImportCancellationDuringInspectionRemovesUnreferencedObject() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -150,5 +179,22 @@ private struct CancellingInspector: StagedMaterialInspector {
     ) throws -> InspectionStatus {
         onInspect()
         return .ready
+    }
+}
+
+private final class GatePublicationResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedValue: Bool?
+
+    var committed: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedValue
+    }
+
+    func set(_ value: Bool) {
+        lock.lock()
+        storedValue = value
+        lock.unlock()
     }
 }
