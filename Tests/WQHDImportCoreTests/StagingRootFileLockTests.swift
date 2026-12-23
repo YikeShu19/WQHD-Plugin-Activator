@@ -47,6 +47,42 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
 
 
     #if os(Linux)
+    func testActiveImportTransactionBlocksIndependentRecoveryProcess() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let flockPath = "/usr/bin/flock"
+        guard FileManager.default.isExecutableFile(atPath: flockPath) else {
+            throw XCTSkip("The Linux flock utility is unavailable in this runner.")
+        }
+
+        let store = try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: RecoveryBarrierTestCapacityProvider(),
+            digestFactory: RecoveryBarrierTestDigestFactory()
+        )
+        let transaction = try store.beginImportTransaction()
+        let lockPath = root.appendingPathComponent(".wqhd-recovery-barrier.lock").path
+
+        let blockedProcess = Process()
+        blockedProcess.executableURL = URL(fileURLWithPath: flockPath)
+        blockedProcess.arguments = ["-n", lockPath, "true"]
+        try blockedProcess.run()
+        blockedProcess.waitUntilExit()
+        XCTAssertNotEqual(blockedProcess.terminationStatus, 0)
+
+        transaction.release()
+
+        let availableProcess = Process()
+        availableProcess.executableURL = URL(fileURLWithPath: flockPath)
+        availableProcess.arguments = ["-n", lockPath, "true"]
+        try availableProcess.run()
+        availableProcess.waitUntilExit()
+        XCTAssertEqual(availableProcess.terminationStatus, 0)
+    }
+
     func testIndependentProcessObservesExclusiveDirectoryLock() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -107,4 +143,17 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         readerB.release()
         XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
     }
+}
+
+private struct RecoveryBarrierTestCapacityProvider: StorageCapacityProvider {
+    func availableBytes() throws -> Int64? { 1_000_000 }
+}
+
+private struct RecoveryBarrierTestDigestFactory: DigestFactory {
+    func makeSession() -> any DigestSession { RecoveryBarrierTestDigestSession() }
+}
+
+private final class RecoveryBarrierTestDigestSession: DigestSession {
+    func update(_ data: Data) throws {}
+    func finalizeHexDigest() throws -> String { String(repeating: "c", count: 64) }
 }
