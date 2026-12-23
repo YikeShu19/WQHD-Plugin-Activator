@@ -1549,6 +1549,82 @@ private struct FailingStagingObjectCommitter: StagingObjectCommitter {
     }
 }
 
+private enum SnapshotCommitFailurePoint {
+    case none
+    case attributes
+    case replace
+}
+
+private final class RecordingSnapshotCommitOperations: InventorySnapshotCommitOperations, @unchecked Sendable {
+    private let failurePoint: SnapshotCommitFailurePoint
+    private let base: FileManagerInventorySnapshotCommitOperations
+    private let lock = NSLock()
+    private var attributeCount = 0
+    private var replaceCount = 0
+    private var eventStorage: [String] = []
+    private var attributeURLStorage: [URL] = []
+    private var replacementStorage: [(URL, URL)] = []
+
+    init(
+        failurePoint: SnapshotCommitFailurePoint = .none,
+        fileManager: FileManager = .default
+    ) {
+        self.failurePoint = failurePoint
+        self.base = FileManagerInventorySnapshotCommitOperations(fileManager: fileManager)
+    }
+
+    var events: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return eventStorage
+    }
+
+    var attributeURLs: [URL] {
+        lock.lock(); defer { lock.unlock() }
+        return attributeURLStorage
+    }
+
+    var replacements: [(URL, URL)] {
+        lock.lock(); defer { lock.unlock() }
+        return replacementStorage
+    }
+
+    func resetEvents() {
+        lock.lock()
+        eventStorage.removeAll()
+        attributeURLStorage.removeAll()
+        replacementStorage.removeAll()
+        lock.unlock()
+    }
+
+    func applyRequiredAttributes(to stagedURL: URL) throws {
+        lock.lock()
+        attributeCount += 1
+        let current = attributeCount
+        eventStorage.append("attributes")
+        attributeURLStorage.append(stagedURL)
+        lock.unlock()
+
+        if failurePoint == .attributes && current == 2 {
+            throw TestFailure.injectedCommitFailure
+        }
+        try base.applyRequiredAttributes(to: stagedURL)
+    }
+
+    func atomicallyReplace(stagedURL: URL, destinationURL: URL) throws {
+        lock.lock()
+        replaceCount += 1
+        let current = replaceCount
+        eventStorage.append("replace")
+        replacementStorage.append((stagedURL, destinationURL))
+        lock.unlock()
+
+        if failurePoint == .replace && current == 2 {
+            throw TestFailure.injectedCommitFailure
+        }
+        try base.atomicallyReplace(stagedURL: stagedURL, destinationURL: destinationURL)
+    }
+}
+
 private final class FailingAfterInitialSnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
     private let lock = NSLock()
     private var commitCount = 0
@@ -1560,6 +1636,80 @@ private final class FailingAfterInitialSnapshotCommitter: InventorySnapshotCommi
         lock.unlock()
         guard current == 1 else { throw TestFailure.injectedCommitFailure }
         try data.write(to: destinationURL, options: [.atomic])
+    }
+}
+
+extension ImportCoreTests {
+    private func assertSnapshotCommitFailurePreservesOldManifest(
+        at root: URL,
+        failurePoint: SnapshotCommitFailurePoint
+    ) throws {
+        let operations = RecordingSnapshotCommitOperations(failurePoint: failurePoint)
+        let repository = try JSONInventoryRepository(
+            directoryURL: root,
+            snapshotCommitter: AtomicInventorySnapshotCommitter(
+                fileManager: .default,
+                operations: operations
+            )
+        )
+        let manifestURL = root.appendingPathComponent("inventory-v1.json")
+        let oldBytes = try Data(contentsOf: manifestURL)
+
+        XCTAssertThrowsError(try repository.upsertBatch(
+            ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 1)
+        ))
+        XCTAssertEqual(try Data(contentsOf: manifestURL), oldBytes)
+
+        let reopened = try JSONInventoryRepository(directoryURL: root)
+        let snapshot = try reopened.loadSnapshot()
+        XCTAssertTrue(snapshot.batches.isEmpty)
+        XCTAssertTrue(snapshot.materials.isEmpty)
+        XCTAssertTrue(snapshot.issues.isEmpty)
+
+        let leftovers = try FileManager.default.contentsOfDirectory(
+            atPath: root.path
+        ).filter { $0.hasSuffix(".partial") }
+        XCTAssertTrue(leftovers.isEmpty)
+    }
+
+    func testAtomicSnapshotCommitAttributeFailurePreservesPreviousManifest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try assertSnapshotCommitFailurePreservesOldManifest(at: root, failurePoint: .attributes)
+    }
+
+    func testAtomicSnapshotCommitReplaceFailurePreservesPreviousManifest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try assertSnapshotCommitFailurePreservesOldManifest(at: root, failurePoint: .replace)
+    }
+
+    func testAtomicSnapshotCommitAppliesAttributesBeforeAtomicReplaceWithoutPostPublishWork() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let operations = RecordingSnapshotCommitOperations()
+        let repository = try JSONInventoryRepository(
+            directoryURL: root,
+            snapshotCommitter: AtomicInventorySnapshotCommitter(
+                fileManager: .default,
+                operations: operations
+            )
+        )
+        operations.resetEvents()
+
+        let batch = ImportBatchRecord(createdAtMilliseconds: 20, requestedItemCount: 1)
+        try repository.upsertBatch(batch)
+
+        XCTAssertEqual(operations.events, ["attributes", "replace"])
+        let attributeURL = try XCTUnwrap(operations.attributeURLs.last)
+        let replacement = try XCTUnwrap(operations.replacements.last)
+        let manifestURL = root.appendingPathComponent("inventory-v1.json")
+        XCTAssertNotEqual(attributeURL, manifestURL)
+        XCTAssertEqual(attributeURL.deletingLastPathComponent(), manifestURL.deletingLastPathComponent())
+        XCTAssertEqual(replacement.0, attributeURL)
+        XCTAssertEqual(replacement.1, manifestURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: attributeURL.path))
+        XCTAssertEqual(try repository.loadSnapshot().batches.map(\.id), [batch.id])
     }
 }
 

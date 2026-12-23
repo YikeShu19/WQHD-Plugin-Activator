@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public struct ImportBatchRecord: Sendable, Equatable, Codable, Identifiable {
     public let id: UUID
@@ -135,18 +140,92 @@ public protocol InventorySnapshotCommitter: Sendable {
     func commit(_ data: Data, to destinationURL: URL) throws
 }
 
-private struct AtomicInventorySnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
+enum InventorySnapshotCommitError: Error, Equatable {
+    case atomicReplaceFailed(Int32)
+    case differentParentDirectory
+}
+
+/// Internal two-phase boundary: all fallible preparation happens before publication.
+protocol InventorySnapshotCommitOperations: Sendable {
+    func applyRequiredAttributes(to stagedURL: URL) throws
+    func atomicallyReplace(stagedURL: URL, destinationURL: URL) throws
+}
+
+struct FileManagerInventorySnapshotCommitOperations: InventorySnapshotCommitOperations, @unchecked Sendable {
     let fileManager: FileManager
-    func commit(_ data: Data, to destinationURL: URL) throws {
-        try data.write(to: destinationURL, options: [.atomic])
+
+    func applyRequiredAttributes(to stagedURL: URL) throws {
         #if os(iOS)
         try fileManager.setAttributes(
             [.protectionKey: FileProtectionType.complete, .posixPermissions: 0o600],
-            ofItemAtPath: destinationURL.path
+            ofItemAtPath: stagedURL.path
         )
         #else
-        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stagedURL.path)
         #endif
+    }
+
+    func atomicallyReplace(stagedURL: URL, destinationURL: URL) throws {
+        guard stagedURL.deletingLastPathComponent().standardizedFileURL ==
+                destinationURL.deletingLastPathComponent().standardizedFileURL else {
+            throw InventorySnapshotCommitError.differentParentDirectory
+        }
+
+        let result: Int32 = stagedURL.path.withCString { sourcePath in
+            destinationURL.path.withCString { destinationPath in
+                #if canImport(Darwin)
+                return Darwin.rename(sourcePath, destinationPath)
+                #elseif canImport(Glibc)
+                return Glibc.rename(sourcePath, destinationPath)
+                #else
+                return -1
+                #endif
+            }
+        }
+        guard result == 0 else {
+            #if canImport(Darwin) || canImport(Glibc)
+            throw InventorySnapshotCommitError.atomicReplaceFailed(errno)
+            #else
+            throw InventorySnapshotCommitError.atomicReplaceFailed(-1)
+            #endif
+        }
+    }
+}
+
+/// Publishes a fully written and protected sibling file with one atomic POSIX rename.
+/// A thrown error before rename leaves the previous destination bytes untouched.
+struct AtomicInventorySnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
+    let fileManager: FileManager
+    let operations: any InventorySnapshotCommitOperations
+
+    init(
+        fileManager: FileManager,
+        operations: (any InventorySnapshotCommitOperations)? = nil
+    ) {
+        self.fileManager = fileManager
+        self.operations = operations ?? FileManagerInventorySnapshotCommitOperations(fileManager: fileManager)
+    }
+
+    func commit(_ data: Data, to destinationURL: URL) throws {
+        let stagedURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                ".\(destinationURL.lastPathComponent).\(UUID().uuidString.lowercased()).partial"
+            )
+        var published = false
+        defer {
+            if !published {
+                // Cleanup is best-effort and must never replace the original commit error.
+                try? fileManager.removeItem(at: stagedURL)
+            }
+        }
+
+        // This is a new sibling path; do not atomically write over the live manifest.
+        try data.write(to: stagedURL, options: [])
+        try operations.applyRequiredAttributes(to: stagedURL)
+        try operations.atomicallyReplace(stagedURL: stagedURL, destinationURL: destinationURL)
+        // No throwing filesystem work is performed after publication.
+        published = true
     }
 }
 
