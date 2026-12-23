@@ -65,6 +65,20 @@ public struct RecoverySummary: Sendable, Equatable {
     public let removedOrphanCount: Int
 }
 
+/// Holds the staging recovery barrier from object creation through manifest publication.
+/// Do not suspend or await while this transaction is held.
+public final class StagingImportTransaction: @unchecked Sendable {
+    private let lease: POSIXFileLockLease
+
+    fileprivate init(lease: POSIXFileLockLease) {
+        self.lease = lease
+    }
+
+    public func release() {
+        lease.release()
+    }
+}
+
 #if canImport(CryptoKit)
 import CryptoKit
 
@@ -95,6 +109,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     private let fileManager: FileManager
     private let objectCommitter: any StagingObjectCommitter
     private let rootLock: POSIXDirectoryFileLock
+    private let recoveryBarrierLock: POSIXDirectoryFileLock
 
     public init(
         rootURL: URL,
@@ -113,6 +128,11 @@ public final class LocalStagingStore: @unchecked Sendable {
         try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: objectsURL, withIntermediateDirectories: true)
         self.rootLock = try POSIXDirectoryFileLock(rootURL: rootURL, fileManager: fileManager)
+        self.recoveryBarrierLock = try POSIXDirectoryFileLock(
+            rootURL: rootURL,
+            lockFileName: ".wqhd-recovery-barrier.lock",
+            fileManager: fileManager
+        )
     }
 
     public func stage(
@@ -123,6 +143,8 @@ public final class LocalStagingStore: @unchecked Sendable {
         cancellation: ImportCancellation? = nil
     ) throws -> StagingReceipt {
         try policy.validate()
+        let recoveryLease = try acquireRecoveryBarrier(exclusive: false)
+        defer { recoveryLease.release() }
         let rootLease = try acquireRootLock(exclusive: true)
         defer { rootLease.release() }
         var handle: FileHandle?
@@ -270,17 +292,39 @@ public final class LocalStagingStore: @unchecked Sendable {
         }
     }
 
-    /// Removes active-name partials while holding the root's exclusive advisory lock.
-    /// Unreferenced completed objects are retained for a grace period to cover the
-    /// stage-to-manifest-commit window across independent ImportManager instances.
+    /// Acquires a shared recovery barrier for one stage/inspect/manifest-commit transaction.
+    /// The caller must release it after the manifest reference is durable.
+    public func beginImportTransaction() throws -> StagingImportTransaction {
+        StagingImportTransaction(lease: try acquireRecoveryBarrier(exclusive: false))
+    }
+
+    /// Compatibility entry point for callers that already captured the reference set.
+    /// ImportManager and repository recovery should use the provider overload so the
+    /// manifest is read only after the exclusive recovery barrier has been acquired.
     public func recoverOrphanedObjects(
         referencedIDs: Set<UUID>,
+        minimumOrphanAge: TimeInterval = 24 * 60 * 60
+    ) throws -> RecoverySummary {
+        try recoverOrphanedObjects(
+            referencedIDsProvider: { referencedIDs },
+            minimumOrphanAge: minimumOrphanAge
+        )
+    }
+
+    /// Serializes recovery against every active import transaction. The reference set
+    /// is deliberately loaded after acquiring the exclusive barrier, preventing a stale
+    /// pre-transaction manifest read from deleting an object committed while recovery waited.
+    public func recoverOrphanedObjects(
+        referencedIDsProvider: () throws -> Set<UUID>,
         minimumOrphanAge: TimeInterval = 24 * 60 * 60
     ) throws -> RecoverySummary {
         guard minimumOrphanAge.isFinite, minimumOrphanAge >= 0 else {
             throw StagingStoreError.invalidOrphanGracePeriod
         }
-        let rootLease = try rootLock.acquire(exclusive: true)
+        let recoveryLease = try acquireRecoveryBarrier(exclusive: true)
+        defer { recoveryLease.release() }
+        let referencedIDs = try referencedIDsProvider()
+        let rootLease = try acquireRootLock(exclusive: true)
         defer { rootLease.release() }
         let partials = try fileManager.contentsOfDirectory(at: temporaryURL, includingPropertiesForKeys: nil)
         var removedPartial = 0
@@ -323,6 +367,16 @@ public final class LocalStagingStore: @unchecked Sendable {
             }
         }
         return RecoverySummary(removedPartialCount: removedPartial, removedOrphanCount: removedOrphans)
+    }
+
+    private func acquireRecoveryBarrier(exclusive: Bool) throws -> POSIXFileLockLease {
+        do {
+            return try recoveryBarrierLock.acquire(exclusive: exclusive)
+        } catch POSIXDirectoryLockError.openFailed(let code) {
+            throw StagingStoreError.coordinationFailed(code)
+        } catch POSIXDirectoryLockError.lockFailed(let code) {
+            throw StagingStoreError.coordinationFailed(code)
+        }
     }
 
     private func acquireRootLock(exclusive: Bool) throws -> POSIXFileLockLease {

@@ -104,6 +104,11 @@ public actor ImportManager {
             var unreferencedStagedObjectID: UUID?
 
             do {
+                // Hold a shared recovery barrier from staging through inspection and
+                // manifest publication. Recovery cannot observe an in-flight orphan.
+                let importTransaction = try stagingStore.beginImportTransaction()
+                defer { importTransaction.release() }
+
                 let receipt = try sourceAdapter.withCoordinatedRead(selection: selection) { reader in
                     try stagingStore.stage(
                         from: reader,
@@ -296,8 +301,9 @@ public actor ImportManager {
 
     private func ensureStagingRecoveryCompleted() throws {
         guard !hasCompletedStagingRecovery else { return }
-        let referencedIDs = try repository.referencedStagedObjectIDs()
-        _ = try stagingStore.recoverOrphanedObjects(referencedIDs: referencedIDs)
+        _ = try stagingStore.recoverOrphanedObjects(
+            referencedIDsProvider: { try repository.referencedStagedObjectIDs() }
+        )
         // Set the gate only after the complete recovery pass returns successfully.
         // If a removal or repository read fails, the next import retries the idempotent pass.
         hasCompletedStagingRecovery = true

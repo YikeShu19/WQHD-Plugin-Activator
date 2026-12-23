@@ -384,7 +384,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         minimumOrphanAge: TimeInterval = 24 * 60 * 60
     ) throws -> RecoverySummary {
         try store.recoverOrphanedObjects(
-            referencedIDs: referencedStagedObjectIDs(),
+            referencedIDsProvider: { try referencedStagedObjectIDs() },
             minimumOrphanAge: minimumOrphanAge
         )
     }
