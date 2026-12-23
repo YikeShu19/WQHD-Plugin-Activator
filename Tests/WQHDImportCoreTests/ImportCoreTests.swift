@@ -328,11 +328,12 @@ private final class ConcurrencyTrackingDocumentSourceAdapter: DocumentSourceAdap
     }
 }
 
-private enum TestFailure: Error {
+private enum TestFailure: Error, Equatable {
     case injectedDigestFailure
     case injectedReadFailure
     case injectedCommitFailure
     case injectedRecoveryFailure
+    case injectedCleanupFailure
 }
 
 private final class OversizedChunkReader: CoordinatedByteReader {
@@ -1753,6 +1754,19 @@ private final class RecordingSnapshotCommitOperations: InventorySnapshotCommitOp
     }
 }
 
+private final class FailingPartialCleanupFileManager: FileManager, @unchecked Sendable {
+    override init() {
+        super.init()
+    }
+
+    override func removeItem(at URL: URL) throws {
+        if URL.lastPathComponent.hasSuffix(".partial") {
+            throw TestFailure.injectedCleanupFailure
+        }
+        try super.removeItem(at: URL)
+    }
+}
+
 private final class FailingAfterInitialSnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
     private let lock = NSLock()
     private var commitCount = 0
@@ -1804,6 +1818,37 @@ extension ImportCoreTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try assertSnapshotCommitFailurePreservesOldManifest(at: root, failurePoint: .attributes)
+    }
+
+    func testAtomicSnapshotCommitCleanupFailureDoesNotReplaceOriginalCommitError() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let operations = RecordingSnapshotCommitOperations(failurePoint: .attributes)
+        let committer = AtomicInventorySnapshotCommitter(
+            fileManager: FailingPartialCleanupFileManager(),
+            operations: operations
+        )
+        let repository = try JSONInventoryRepository(
+            directoryURL: root,
+            snapshotCommitter: committer
+        )
+        let manifestURL = root.appendingPathComponent("inventory-v1.json")
+        let oldBytes = try Data(contentsOf: manifestURL)
+
+        do {
+            try repository.upsertBatch(
+                ImportBatchRecord(createdAtMilliseconds: 30, requestedItemCount: 1)
+            )
+            XCTFail("Expected injected attribute failure")
+        } catch {
+            XCTAssertEqual(error as? TestFailure, .injectedCommitFailure)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: manifestURL), oldBytes)
+        let leftovers = try FileManager.default.contentsOfDirectory(
+            atPath: root.path
+        ).filter { $0.hasSuffix(".partial") }
+        XCTAssertEqual(leftovers.count, 1)
     }
 
     func testAtomicSnapshotCommitReplaceFailurePreservesPreviousManifest() throws {
