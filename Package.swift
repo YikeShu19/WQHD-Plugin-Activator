@@ -6,10 +6,12 @@ let package = Package(
     name: "WQHDImportCorePrototype",
     platforms: [.iOS(.v16), .macOS(.v13)],
     products: [
-        .library(name: "WQHDImportCore", targets: ["WQHDImportCore"])
+        .library(name: "WQHDImportCore", targets: ["WQHDImportCore"]),
+        .executable(name: "WQHDLockProbe", targets: ["WQHDLockProbe"])
     ],
     targets: [
         .target(name: "WQHDImportCore", dependencies: ["WQHDCoreByteViewPrototype"]),
+        .executableTarget(name: "WQHDLockProbe"),
         .testTarget(name: "WQHDImportCoreTests", dependencies: ["WQHDImportCore"]),
         .target(name: "WQHDCoreByteViewPrototype"),
         .testTarget(name: "WQHDCoreByteViewPrototypeTests", dependencies: ["WQHDCoreByteViewPrototype"])

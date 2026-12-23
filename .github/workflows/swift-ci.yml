@@ -32,14 +32,17 @@ jobs:
         with:
           swift-version: "6.2.1"
 
+      - name: Build lock probe helper (Debug)
+        run: swift build --product WQHDLockProbe
+
       - name: Run Debug XCTest suite
-        run: swift test -c debug
+        run: WQHD_LOCK_PROBE_PATH="$(swift build --show-bin-path)/WQHDLockProbe" swift test -c debug
 
       - name: Build Release
         run: swift build -c release
 
       - name: Run Release XCTest suite
-        run: swift test -c release
+        run: WQHD_LOCK_PROBE_PATH="$(swift build -c release --show-bin-path)/WQHDLockProbe" swift test -c release
 
   validate-darwin:
     name: Darwin Debug and Release validation
@@ -58,11 +61,14 @@ jobs:
       - name: Report platform
         run: swift --version && uname -a
 
+      - name: Build lock probe helper (Debug)
+        run: swift build --product WQHDLockProbe
+
       - name: Run Debug XCTest suite
-        run: swift test -c debug
+        run: WQHD_LOCK_PROBE_PATH="$(swift build --show-bin-path)/WQHDLockProbe" swift test -c debug
 
       - name: Build Release
         run: swift build -c release
 
       - name: Run Release XCTest suite
-        run: swift test -c release
+        run: WQHD_LOCK_PROBE_PATH="$(swift build -c release --show-bin-path)/WQHDLockProbe" swift test -c release

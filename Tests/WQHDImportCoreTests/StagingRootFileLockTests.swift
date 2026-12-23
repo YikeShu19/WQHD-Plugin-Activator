@@ -20,6 +20,50 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         reacquired?.release()
     }
 
+
+    func testIndependentProcessObservesExclusiveDirectoryLockUsingSwiftProbe() throws {
+        guard let helperPath = ProcessInfo.processInfo.environment["WQHD_LOCK_PROBE_PATH"],
+              !helperPath.isEmpty else {
+            throw XCTSkip("WQHD_LOCK_PROBE_PATH is not configured; build WQHDLockProbe before running this test.")
+        }
+        guard FileManager.default.isExecutableFile(atPath: helperPath) else {
+            throw LockProbeExecutionError.helperNotExecutable
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let coordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let lockPath = root.appendingPathComponent(".wqhd-staging.lock").path
+        let lease = try coordinator.acquire(exclusive: true)
+
+        let blockedStatus = try runLockProbe(helperPath: helperPath, lockPath: lockPath)
+        XCTAssertEqual(blockedStatus, 10, "The child process must report lock contention.")
+
+        lease.release()
+
+        let availableStatus = try runLockProbe(helperPath: helperPath, lockPath: lockPath)
+        XCTAssertEqual(availableStatus, 0, "The child process must acquire the lock after release.")
+    }
+
+    private func runLockProbe(helperPath: String, lockPath: String) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: helperPath)
+        process.arguments = [lockPath]
+        let terminated = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in terminated.signal() }
+        try process.run()
+
+        guard terminated.wait(timeout: .now() + 5) == .success else {
+            process.terminate()
+            process.waitUntilExit()
+            throw LockProbeExecutionError.timedOut
+        }
+        return process.terminationStatus
+    }
+
     func testIndependentStoreLocksSerializeExclusiveAccessToSameRoot() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -186,6 +230,11 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         readerB.release()
         XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
     }
+}
+
+private enum LockProbeExecutionError: Error {
+    case helperNotExecutable
+    case timedOut
 }
 
 private struct RecoveryBarrierTestCapacityProvider: StorageCapacityProvider {
