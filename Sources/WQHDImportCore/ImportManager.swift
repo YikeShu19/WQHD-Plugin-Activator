@@ -54,7 +54,7 @@ public actor ImportManager {
         }
 
         // Reconcile only batches whose process-visible activity lease has been released.
-        try repository.reconcileInterruptedBatches()
+        _ = try repository.reconcileInterruptedBatches()
         // ImportManager actor isolation serializes this one-time staging recovery before any new copy starts.
         try ensureStagingRecoveryCompleted()
 

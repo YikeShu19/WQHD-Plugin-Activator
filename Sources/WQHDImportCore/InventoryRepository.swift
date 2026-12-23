@@ -245,7 +245,7 @@ struct AtomicInventorySnapshotCommitter: InventorySnapshotCommitter, @unchecked 
 
 public protocol InventoryRepository: Sendable {
     func loadSnapshot() throws -> InventorySnapshot
-    /// Atomically inserts a new batch and rejects an ID already present in the inventory.
+    /// Inserts a batch record without a live activity lease; use beginBatchAndAcquireActivity for active imports.
     func beginBatch(_ batch: ImportBatchRecord) throws
     /// Inserts a batch while acquiring a process-visible activity lease held for its full async lifetime.
     func beginBatchAndAcquireActivity(_ batch: ImportBatchRecord) throws -> InventoryBatchActivityLease

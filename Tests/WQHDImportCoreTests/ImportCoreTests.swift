@@ -938,21 +938,30 @@ private struct ReadyInspector: StagedMaterialInspector, Sendable {
 }
 
 private final class SlowChunkReader: CoordinatedByteReader {
+    private let onFirstRead: @Sendable () -> Void
     private var emitted = false
+
+    init(onFirstRead: @escaping @Sendable () -> Void) {
+        self.onFirstRead = onFirstRead
+    }
+
     func read(maxBytes: Int) throws -> Data? {
         guard !emitted else { return nil }
         emitted = true
+        onFirstRead()
         Thread.sleep(forTimeInterval: 0.15)
         return Data(repeating: 3, count: min(maxBytes, 1024))
     }
 }
 
-private final class SlowDocumentSourceAdapter: DocumentSourceAdapter, Sendable {
+private struct SlowDocumentSourceAdapter: DocumentSourceAdapter {
+    let onFirstRead: @Sendable () -> Void
+
     func withCoordinatedRead<Result>(
         selection: DocumentSelection,
         body: (any CoordinatedByteReader) throws -> Result
     ) throws -> Result {
-        try body(SlowChunkReader())
+        try body(SlowChunkReader(onFirstRead: onFirstRead))
     }
 }
 
@@ -1172,15 +1181,18 @@ extension ImportCoreTests {
         let selection = DocumentSelection(displayName: "slow.dylib", declaredExtension: "dylib", reportedSize: nil)
         let store = try makeStore(at: root.appendingPathComponent("staging"))
         let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let firstReadStarted = DispatchSemaphore(value: 0)
         let manager = ImportManager(
-            sourceAdapter: SlowDocumentSourceAdapter(), stagingStore: store,
-            repository: repository, inspector: ReadyInspector()
+            sourceAdapter: SlowDocumentSourceAdapter(onFirstRead: { firstReadStarted.signal() }),
+            stagingStore: store,
+            repository: repository,
+            inspector: ReadyInspector()
         )
         let policy = testPolicy(single: 10_000, batch: 10_000)
         let task = Task {
             try await manager.importBatch(selections: [selection], policy: policy)
         }
-        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(firstReadStarted.wait(timeout: .now() + 3), .success)
         task.cancel()
         let result = try await task.value
         XCTAssertEqual(result.batch.status, .cancelled)
