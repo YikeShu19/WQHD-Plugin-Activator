@@ -102,6 +102,7 @@ public actor ImportManager {
 
             let materialID = UUID()
             var unreferencedStagedObjectID: UUID?
+            var pendingIssue: ImportIssueRecord?
 
             do {
                 // Hold a shared recovery barrier from staging through inspection and
@@ -151,9 +152,7 @@ public actor ImportManager {
                         message: "材料已暂存，但静态检查失败。",
                         retryable: true
                     )
-                    try repository.commitIssue(issue)
-                    committedIssues.append(issue)
-                    batch.issueIDs.append(issue.id)
+                    pendingIssue = issue
                 }
 
                 let material = ImportedMaterialRecord(
@@ -173,7 +172,7 @@ public actor ImportManager {
                 // Cancellation and manifest reference publication are serialized by
                 // ImportCancellation's gate. If cancellation wins, remove the object.
                 let published = try cancellation.performIfNotCancelled {
-                    try repository.commitMaterial(material)
+                    try repository.commitOutcome(material, issue: pendingIssue)
                 }
                 guard published else {
                     try? stagingStore.remove(objectID: receipt.stagedObjectID)
@@ -182,6 +181,10 @@ public actor ImportManager {
                 }
 
                 unreferencedStagedObjectID = nil
+                if let pendingIssue {
+                    committedIssues.append(pendingIssue)
+                    batch.issueIDs.append(pendingIssue.id)
+                }
                 committedMaterials.append(material)
                 batch.materialIDs.append(material.id)
                 outcomes.append(MaterialOutcome(transfer: .staged, inspection: inspection))
@@ -194,7 +197,7 @@ public actor ImportManager {
                     createdAtMilliseconds: batch.createdAtMilliseconds,
                     selection: selection
                 )
-                try repository.commitMaterial(material)
+                try repository.commitOutcome(material, issue: nil)
                 committedMaterials.append(material)
                 batch.materialIDs.append(material.id)
                 outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
@@ -211,7 +214,7 @@ public actor ImportManager {
                         createdAtMilliseconds: batch.createdAtMilliseconds,
                         selection: selection
                     )
-                    try repository.commitMaterial(material)
+                    try repository.commitOutcome(material, issue: nil)
                     committedMaterials.append(material)
                     batch.materialIDs.append(material.id)
                     outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
@@ -226,10 +229,6 @@ public actor ImportManager {
                     message: "该材料未能完成导入；已清理未完成的暂存文件。",
                     retryable: true
                 )
-                try repository.commitIssue(issue)
-                committedIssues.append(issue)
-                batch.issueIDs.append(issue.id)
-
                 let material = ImportedMaterialRecord(
                     id: materialID,
                     batchID: batch.id,
@@ -243,7 +242,9 @@ public actor ImportManager {
                     transferStatus: .failed,
                     inspectionStatus: .notStarted
                 )
-                try repository.commitMaterial(material)
+                try repository.commitOutcome(material, issue: issue)
+                committedIssues.append(issue)
+                batch.issueIDs.append(issue.id)
                 committedMaterials.append(material)
                 batch.materialIDs.append(material.id)
                 outcomes.append(MaterialOutcome(transfer: .failed, inspection: .notStarted))
@@ -263,11 +264,11 @@ public actor ImportManager {
                 isCancelled: false,
                 isImporting: false
             )
-            try repository.upsertBatch(batch)
+            try Self.upsertTerminalBatchWithSingleRetry(batch, repository: repository)
         }
         if !completed {
             batch.status = ImportBatchStatus.cancelled
-            try repository.upsertBatch(batch)
+            try Self.upsertTerminalBatchWithSingleRetry(batch, repository: repository)
         }
 
         return ImportBatchResult(
@@ -275,6 +276,23 @@ public actor ImportManager {
             materials: committedMaterials,
             issues: committedIssues
         )
+    }
+
+    private static func upsertTerminalBatchWithSingleRetry(
+        _ batch: ImportBatchRecord,
+        repository: any InventoryRepository
+    ) throws {
+        do {
+            try repository.upsertBatch(batch)
+        } catch {
+            let firstError = error
+            do {
+                // upsertBatch replaces by batch ID and is safe to retry after an atomic manifest failure.
+                try repository.upsertBatch(batch)
+            } catch {
+                throw firstError
+            }
+        }
     }
 
     private func cancelledMaterial(
@@ -334,13 +352,13 @@ public actor ImportManager {
             default: return "staging_write_failed"
             }
         }
-        return "read_failed"
+        return "persistence_failed"
     }
 
     private static func issueStage(for error: Error) -> String {
         if error is DocumentSourceAccessError { return "ACCESS" }
         if error is ImportBudgetError { return "PREFLIGHT" }
         if error is StagingStoreError { return "STAGING" }
-        return "COPY"
+        return "PERSISTENCE"
     }
 }

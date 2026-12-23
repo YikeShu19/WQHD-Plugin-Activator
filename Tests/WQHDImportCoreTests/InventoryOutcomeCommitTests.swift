@@ -1,0 +1,230 @@
+import XCTest
+@testable import WQHDImportCore
+
+final class InventoryOutcomeCommitTests: XCTestCase {
+    func testCommitOutcomeLeavesNoPartialIssueOrMaterialWhenManifestCommitFails() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let committer = FailingCommitNumbersSnapshotCommitter(failingCommitNumbers: [3])
+        let repository = try JSONInventoryRepository(directoryURL: root, snapshotCommitter: committer)
+        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        try repository.beginBatch(batch)
+
+        let materialID = UUID()
+        let issue = ImportIssueRecord(
+            batchID: batch.id,
+            materialID: materialID,
+            code: "copy_failed",
+            stage: "COPY",
+            message: "合成测试失败。",
+            retryable: true
+        )
+        let material = ImportedMaterialRecord(
+            id: materialID,
+            batchID: batch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 1,
+            safeDisplayName: "failed.bin",
+            declaredExtension: "bin",
+            byteCount: 0,
+            sha256: nil,
+            stagedObjectID: nil,
+            transferStatus: .failed,
+            inspectionStatus: .notStarted
+        )
+
+        XCTAssertThrowsError(try repository.commitOutcome(material, issue: issue))
+        let afterFailure = try repository.loadSnapshot()
+        XCTAssertTrue(afterFailure.materials.isEmpty)
+        XCTAssertTrue(afterFailure.issues.isEmpty)
+        XCTAssertTrue(afterFailure.batches.first?.materialIDs.isEmpty == true)
+        XCTAssertTrue(afterFailure.batches.first?.issueIDs.isEmpty == true)
+
+        try repository.commitOutcome(material, issue: issue)
+        let afterRetry = try repository.loadSnapshot()
+        XCTAssertEqual(afterRetry.materials, [material])
+        XCTAssertEqual(afterRetry.issues, [issue])
+        XCTAssertEqual(afterRetry.batches.first?.materialIDs, [material.id])
+        XCTAssertEqual(afterRetry.batches.first?.issueIDs, [issue.id])
+    }
+
+    func testImportManagerRetriesOneTransientFinalBatchManifestFailure() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let committer = FailingCommitNumbersSnapshotCommitter(failingCommitNumbers: [4])
+        let repository = try JSONInventoryRepository(
+            directoryURL: root.appendingPathComponent("inventory"),
+            snapshotCommitter: committer
+        )
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let selection = DocumentSelection(
+            displayName: "retry-finalize.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let manager = ImportManager(
+            sourceAdapter: OutcomeTestSourceAdapter(data: Data([1, 2, 3, 4])),
+            stagingStore: store,
+            repository: repository,
+            inspector: OutcomeTestReadyInspector()
+        )
+
+        let result = try await manager.importBatch(
+            selections: [selection],
+            policy: outcomeTestPolicy
+        )
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(result.batch.status, .completed)
+        XCTAssertEqual(snapshot.batches.first?.status, .completed)
+        XCTAssertEqual(snapshot.materials.count, 1)
+        XCTAssertEqual(snapshot.materials.first?.transferStatus, .staged)
+        XCTAssertEqual(try repository.referencedStagedObjectIDs().count, 1)
+    }
+
+    func testRepeatedFinalBatchManifestFailureLeavesConsistentRecoverableImportingSnapshot() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let committer = FailingCommitNumbersSnapshotCommitter(failingCommitNumbers: [4, 5])
+        let repository = try JSONInventoryRepository(
+            directoryURL: root.appendingPathComponent("inventory"),
+            snapshotCommitter: committer
+        )
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let selection = DocumentSelection(
+            displayName: "persistent-finalize-failure.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let manager = ImportManager(
+            sourceAdapter: OutcomeTestSourceAdapter(data: Data([5, 6, 7, 8])),
+            stagingStore: store,
+            repository: repository,
+            inspector: OutcomeTestReadyInspector()
+        )
+
+        do {
+            _ = try await manager.importBatch(
+                selections: [selection],
+                policy: outcomeTestPolicy
+            )
+            XCTFail("Expected both terminal manifest attempts to fail")
+        } catch {
+            XCTAssertEqual(error as? OutcomeTestCommitError, .injected)
+        }
+
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.batches.first?.status, .importing)
+        XCTAssertEqual(snapshot.materials.count, 1)
+        XCTAssertEqual(snapshot.materials.first?.transferStatus, .staged)
+        let referenced = try repository.referencedStagedObjectIDs()
+        XCTAssertEqual(referenced.count, 1)
+        XCTAssertEqual(referenced.first, snapshot.materials.first?.stagedObjectID)
+        XCTAssertNoThrow(try store.withReadOnlyData(objectID: referenced.first!) { $0 })
+    }
+
+    private var outcomeTestPolicy: ImportPolicy {
+        ImportPolicy(
+            version: 1,
+            maxSingleItemBytes: 128,
+            maxBatchItems: 1,
+            maxBatchBytes: 128,
+            minimumFreeSpaceReserveBytes: 0,
+            copyChunkBytes: 4096,
+            maxConcurrentCopies: 1
+        )
+    }
+
+    private func makeStore(at root: URL) throws -> LocalStagingStore {
+        try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: OutcomeTestCapacityProvider(),
+            digestFactory: OutcomeTestDigestFactory()
+        )
+    }
+}
+
+private enum OutcomeTestCommitError: Error, Equatable {
+    case injected
+}
+
+private final class FailingCommitNumbersSnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
+    private let lock = NSLock()
+    private let failingCommitNumbers: Set<Int>
+    private var commitCount = 0
+
+    init(failingCommitNumbers: Set<Int>) {
+        self.failingCommitNumbers = failingCommitNumbers
+    }
+
+    func commit(_ data: Data, to destinationURL: URL) throws {
+        lock.lock()
+        commitCount += 1
+        let shouldFail = failingCommitNumbers.contains(commitCount)
+        lock.unlock()
+        if shouldFail { throw OutcomeTestCommitError.injected }
+        try AtomicInventorySnapshotCommitter(fileManager: .default).commit(data, to: destinationURL)
+    }
+}
+
+private struct OutcomeTestCapacityProvider: StorageCapacityProvider {
+    func availableBytes() throws -> Int64? { 1_000_000 }
+}
+
+private struct OutcomeTestDigestFactory: DigestFactory {
+    func makeSession() -> any DigestSession { OutcomeTestDigestSession() }
+}
+
+private struct OutcomeTestDigestSession: DigestSession {
+    func update(_ data: Data) throws {}
+    func finalizeHexDigest() throws -> String { String(repeating: "d", count: 64) }
+}
+
+private struct OutcomeTestSourceAdapter: DocumentSourceAdapter {
+    let data: Data
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        try body(OutcomeTestByteReader(data: data))
+    }
+}
+
+private struct OutcomeTestByteReader: CoordinatedByteReader {
+    let data: Data
+    private let state = OutcomeTestReaderState()
+
+    func read(maxBytes: Int) throws -> Data? {
+        state.read(data)
+    }
+}
+
+private final class OutcomeTestReaderState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var consumed = false
+
+    func read(_ data: Data) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !consumed else { return nil }
+        consumed = true
+        return data
+    }
+}
+
+private struct OutcomeTestReadyInspector: StagedMaterialInspector {
+    func inspect(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) throws -> InspectionStatus {
+        .ready
+    }
+}

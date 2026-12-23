@@ -236,11 +236,21 @@ public protocol InventoryRepository: Sendable {
     func upsertBatch(_ batch: ImportBatchRecord) throws
     func commitMaterial(_ material: ImportedMaterialRecord) throws
     func commitIssue(_ issue: ImportIssueRecord) throws
+    /// Atomically persists a material outcome and its optional issue in one inventory snapshot.
+    func commitOutcome(_ material: ImportedMaterialRecord, issue: ImportIssueRecord?) throws
     func removeMaterial(id: UUID) throws -> RemovalResult
     func referencedStagedObjectIDs() throws -> Set<UUID>
 }
 
 /// Synchronous JSON repository. Its persistent inventory-root lock serializes mutations across cooperating instances.
+public extension InventoryRepository {
+    /// Compatibility fallback; JSONInventoryRepository overrides this with one atomic snapshot commit.
+    func commitOutcome(_ material: ImportedMaterialRecord, issue: ImportIssueRecord?) throws {
+        if let issue { try commitIssue(issue) }
+        try commitMaterial(material)
+    }
+}
+
 public final class JSONInventoryRepository: InventoryRepository, @unchecked Sendable {
     private let directoryURL: URL
     private let manifestURL: URL
@@ -331,6 +341,42 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         if let index = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) {
             snapshot.batches[index].materialIDs.append(material.id)
         }
+        try writeValidated(snapshot, to: manifestURL)
+    }
+
+    public func commitOutcome(
+        _ material: ImportedMaterialRecord,
+        issue: ImportIssueRecord?
+    ) throws {
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        var snapshot = try loadSnapshotUnlocked()
+        guard let batchIndex = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) else {
+            throw InventoryRepositoryError.missingBatch
+        }
+        guard !snapshot.materials.contains(where: { $0.id == material.id }) else {
+            throw InventoryRepositoryError.duplicateMaterialID
+        }
+        try Self.validate(material)
+
+        if let issue {
+            guard issue.batchID == material.batchID, issue.materialID == material.id else {
+                throw InventoryRepositoryError.inconsistentReferences
+            }
+            guard !snapshot.issues.contains(where: { $0.id == issue.id }) else {
+                throw InventoryRepositoryError.duplicateIssueID
+            }
+            guard !issue.code.isEmpty, issue.code.utf8.count <= 128,
+                  !issue.stage.isEmpty, issue.stage.utf8.count <= 32,
+                  !issue.message.isEmpty, issue.message.unicodeScalars.count <= 512 else {
+                throw InventoryRepositoryError.invalidIssueRecord
+            }
+            snapshot.issues.append(issue)
+            snapshot.batches[batchIndex].issueIDs.append(issue.id)
+        }
+
+        snapshot.materials.append(material)
+        snapshot.batches[batchIndex].materialIDs.append(material.id)
         try writeValidated(snapshot, to: manifestURL)
     }
 
