@@ -556,8 +556,15 @@ extension ImportCoreTests {
 }
 
 
+private enum CoordinatedReadLifecycleBehavior {
+    case coordinationFailure
+    case readerFailure
+    case taskCancellation
+}
+
 private final class CoordinatedReadLifecycleAdapter: DocumentSourceAdapter, @unchecked Sendable {
-    enum Behavior {
+    typealias Behavior = CoordinatedReadLifecycleBehavior
+    
         case coordinationFailure
         case readerFailure
         case taskCancellation
@@ -585,7 +592,7 @@ private final class CoordinatedReadLifecycleAdapter: DocumentSourceAdapter, @unc
         record("scope.begin")
         defer { record("scope.end") }
 
-        if behavior == .coordinationFailure {
+        if case .coordinationFailure = behavior {
             record("coordination.throw")
             throw DocumentSourceAccessError.coordinationFailed
         }
@@ -599,12 +606,12 @@ private final class CoordinatedReadLifecycleAdapter: DocumentSourceAdapter, @unc
 }
 
 private final class LifecycleTracingReader: CoordinatedByteReader {
-    private let behavior: CoordinatedReadLifecycleAdapter.Behavior
+    private let behavior: CoordinatedReadLifecycleBehavior
     private let record: (String) -> Void
     private var emitted = false
 
     init(
-        behavior: CoordinatedReadLifecycleAdapter.Behavior,
+        behavior: CoordinatedReadLifecycleBehavior,
         record: @escaping (String) -> Void
     ) {
         self.behavior = behavior
