@@ -29,17 +29,23 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         let firstCoordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
         let secondCoordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
         let firstLease = try firstCoordinator.acquire(exclusive: true)
-        let started = DispatchSemaphore(value: 0)
+        let attempted = DispatchSemaphore(value: 0)
+        let observedBusy = LockAttemptObservation()
         let finished = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            started.signal()
+            let probe = try? secondCoordinator.tryAcquire(exclusive: true)
+            observedBusy.set(probe == nil)
+            probe?.release()
+            attempted.signal()
+
             let lease = try? secondCoordinator.acquire(exclusive: true)
             finished.signal()
             withExtendedLifetime(lease) {}
         }
 
-        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(attempted.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(observedBusy.value)
         XCTAssertEqual(finished.wait(timeout: .now() + 0.15), .timedOut)
         firstLease.release()
         XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
@@ -143,17 +149,23 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         let coordinatorB = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
         let readerA = try coordinatorA.acquire(exclusive: false)
         let readerB = try coordinatorB.acquire(exclusive: false)
-        let started = DispatchSemaphore(value: 0)
+        let attempted = DispatchSemaphore(value: 0)
+        let observedBusy = LockAttemptObservation()
         let finished = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            started.signal()
+            let probe = try? coordinatorB.tryAcquire(exclusive: true)
+            observedBusy.set(probe == nil)
+            probe?.release()
+            attempted.signal()
+
             let lease = try? coordinatorB.acquire(exclusive: true)
             finished.signal()
             withExtendedLifetime(lease) {}
         }
 
-        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(attempted.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(observedBusy.value)
         XCTAssertEqual(finished.wait(timeout: .now() + 0.15), .timedOut)
         readerA.release()
         XCTAssertEqual(finished.wait(timeout: .now() + 0.15), .timedOut)
@@ -173,4 +185,22 @@ private struct RecoveryBarrierTestDigestFactory: DigestFactory {
 private final class RecoveryBarrierTestDigestSession: DigestSession {
     func update(_ data: Data) throws {}
     func finalizeHexDigest() throws -> String { String(repeating: "c", count: 64) }
+}
+
+
+private final class LockAttemptObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedValue = false
+
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedValue
+    }
+
+    func set(_ value: Bool) {
+        lock.lock()
+        storedValue = value
+        lock.unlock()
+    }
 }
