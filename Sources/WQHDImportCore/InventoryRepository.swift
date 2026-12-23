@@ -338,8 +338,14 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         })
     }
 
-    public func recoverStagingStore(_ store: LocalStagingStore) throws -> RecoverySummary {
-        try store.recoverOrphanedObjects(referencedIDs: referencedStagedObjectIDs())
+    public func recoverStagingStore(
+        _ store: LocalStagingStore,
+        minimumOrphanAge: TimeInterval = 24 * 60 * 60
+    ) throws -> RecoverySummary {
+        try store.recoverOrphanedObjects(
+            referencedIDs: referencedStagedObjectIDs(),
+            minimumOrphanAge: minimumOrphanAge
+        )
     }
 
     private static func validate(_ material: ImportedMaterialRecord) throws {

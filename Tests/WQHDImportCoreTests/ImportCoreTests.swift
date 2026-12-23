@@ -515,7 +515,7 @@ extension ImportCoreTests {
         let orphan = root.appendingPathComponent("objects").appendingPathComponent(orphanID.uuidString.lowercased())
         XCTAssertTrue(FileManager.default.createFile(atPath: orphan.path, contents: Data([2])))
 
-        let summary = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID])
+        let summary = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID], minimumOrphanAge: 0)
         XCTAssertEqual(summary.removedPartialCount, 1)
         XCTAssertEqual(summary.removedOrphanCount, 1)
         let stored = try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }
@@ -927,7 +927,7 @@ extension ImportCoreTests {
         let orphanURL = root.appendingPathComponent("staging/objects").appendingPathComponent(orphanID.uuidString.lowercased())
         XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([1])))
 
-        let recovery = try repository.recoverStagingStore(store)
+        let recovery = try repository.recoverStagingStore(store, minimumOrphanAge: 0)
         XCTAssertEqual(recovery.removedOrphanCount, 1)
         XCTAssertEqual(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }, data)
     }
@@ -991,6 +991,10 @@ extension ImportCoreTests {
         let orphanURL = stagingRoot.appendingPathComponent("objects")
             .appendingPathComponent(orphanID.uuidString.lowercased())
         XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([9])))
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
+            ofItemAtPath: orphanURL.path
+        )
         let partialID = UUID()
         let partialURL = stagingRoot.appendingPathComponent("tmp")
             .appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
@@ -2031,7 +2035,7 @@ extension ImportCoreTests {
         let orphanURL = stagingRoot.appendingPathComponent("objects").appendingPathComponent(orphanID.uuidString.lowercased())
         XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([0x99])))
 
-        let recovery = try repository.recoverStagingStore(store)
+        let recovery = try repository.recoverStagingStore(store, minimumOrphanAge: 0)
         XCTAssertEqual(recovery.removedOrphanCount, 1)
         XCTAssertNoThrow(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 })
         XCTAssertThrowsError(try store.withReadOnlyData(objectID: missingID) { $0 })
@@ -2148,7 +2152,7 @@ extension ImportCoreTests {
         XCTAssertTrue(fm.createFile(atPath: orphan.path, contents: Data([4, 5, 6])))
         let secondRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
         let secondStore = try makeStore(at: stagingRoot)
-        let secondRecovery = try secondRepository.recoverStagingStore(secondStore)
+        let secondRecovery = try secondRepository.recoverStagingStore(secondStore, minimumOrphanAge: 0)
         XCTAssertEqual(secondRecovery.removedOrphanCount, 1)
         XCTAssertFalse(fm.fileExists(atPath: orphan.path))
 
@@ -2180,7 +2184,7 @@ extension ImportCoreTests {
         _ = try thirdRepository.removeMaterial(id: validMaterial.id)
         let fourthRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
         let fourthStore = try makeStore(at: stagingRoot)
-        let fourthRecovery = try fourthRepository.recoverStagingStore(fourthStore)
+        let fourthRecovery = try fourthRepository.recoverStagingStore(fourthStore, minimumOrphanAge: 0)
         XCTAssertEqual(fourthRecovery.removedOrphanCount, 1)
         XCTAssertThrowsError(try fourthStore.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 })
 
@@ -2365,11 +2369,11 @@ extension ImportCoreTests {
             .appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
         XCTAssertTrue(FileManager.default.createFile(atPath: partialURL.path, contents: Data([8])))
 
-        let first = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID])
+        let first = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID], minimumOrphanAge: 0)
         XCTAssertEqual(first.removedPartialCount, 1)
         XCTAssertEqual(first.removedOrphanCount, 1)
 
-        let second = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID])
+        let second = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID], minimumOrphanAge: 0)
         XCTAssertEqual(second.removedPartialCount, 0)
         XCTAssertEqual(second.removedOrphanCount, 0)
         XCTAssertEqual(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }, bytes)
@@ -2394,12 +2398,37 @@ extension ImportCoreTests {
             contents: Data([2])
         ))
 
-        let summary = try store.recoverOrphanedObjects(referencedIDs: [referencedID])
+        let summary = try store.recoverOrphanedObjects(referencedIDs: [referencedID], minimumOrphanAge: 0)
         XCTAssertEqual(summary.removedPartialCount, 0)
         XCTAssertEqual(summary.removedOrphanCount, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: unknownPartial.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: nonCanonicalObject.path))
         XCTAssertThrowsError(try store.withReadOnlyData(objectID: referencedID) { $0 })
+    }
+}
+
+
+extension ImportCoreTests {
+    func testStagingRecoveryRetainsRecentOrphanUntilGracePeriodExpires() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let orphanID = UUID()
+        let orphanURL = root.appendingPathComponent("objects")
+            .appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([7])))
+
+        let first = try store.recoverOrphanedObjects(referencedIDs: [])
+        XCTAssertEqual(first.removedOrphanCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanURL.path))
+
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
+            ofItemAtPath: orphanURL.path
+        )
+        let second = try store.recoverOrphanedObjects(referencedIDs: [])
+        XCTAssertEqual(second.removedOrphanCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
     }
 }
 

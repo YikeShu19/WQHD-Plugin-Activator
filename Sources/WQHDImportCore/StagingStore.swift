@@ -57,6 +57,7 @@ public enum StagingStoreError: Error, Equatable {
     case digestOutputInvalid
     case objectAlreadyExists
     case coordinationFailed(Int32)
+    case invalidOrphanGracePeriod
 }
 
 public struct RecoverySummary: Sendable, Equatable {
@@ -269,7 +270,16 @@ public final class LocalStagingStore: @unchecked Sendable {
         }
     }
 
-    public func recoverOrphanedObjects(referencedIDs: Set<UUID>) throws -> RecoverySummary {
+    /// Removes active-name partials while holding the root's exclusive advisory lock.
+    /// Unreferenced completed objects are retained for a grace period to cover the
+    /// stage-to-manifest-commit window across independent ImportManager instances.
+    public func recoverOrphanedObjects(
+        referencedIDs: Set<UUID>,
+        minimumOrphanAge: TimeInterval = 24 * 60 * 60
+    ) throws -> RecoverySummary {
+        guard minimumOrphanAge.isFinite, minimumOrphanAge >= 0 else {
+            throw StagingStoreError.invalidOrphanGracePeriod
+        }
         let rootLease = try rootLock.acquire(exclusive: true)
         defer { rootLease.release() }
         let partials = try fileManager.contentsOfDirectory(at: temporaryURL, includingPropertiesForKeys: nil)
@@ -288,6 +298,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         }
 
         let objects = try fileManager.contentsOfDirectory(at: objectsURL, includingPropertiesForKeys: nil)
+        let recoveryTime = Date()
         var removedOrphans = 0
         for url in objects {
             let name = url.lastPathComponent
@@ -299,6 +310,14 @@ public final class LocalStagingStore: @unchecked Sendable {
                 continue
             }
             if !referencedIDs.contains(id) {
+                let attributes = try fileManager.attributesOfItem(atPath: url.path)
+                guard let modifiedAt = attributes[.modificationDate] as? Date else {
+                    // Missing metadata is not proof that the object is old enough to delete.
+                    continue
+                }
+                guard recoveryTime.timeIntervalSince(modifiedAt) >= minimumOrphanAge else {
+                    continue
+                }
                 try fileManager.removeItem(at: url)
                 removedOrphans += 1
             }
