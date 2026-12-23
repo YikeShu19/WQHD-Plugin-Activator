@@ -9,7 +9,7 @@ public enum InspectionStatus: String, Sendable, Codable {
 }
 
 public enum ImportBatchStatus: String, Sendable, Codable {
-    case queued, importing, completed, completedWithIssues, cancelled, failed
+    case queued, importing, completed, completedWithIssues, cancelled, failed, interrupted
 }
 
 public struct MaterialOutcome: Sendable, Equatable {

@@ -53,7 +53,9 @@ public actor ImportManager {
             throw ImportManagerError.selectionCountExceeded
         }
 
-        // ImportManager actor isolation serializes this one-time recovery before any new copy starts.
+        // Reconcile only batches whose process-visible activity lease has been released.
+        try repository.reconcileInterruptedBatches()
+        // ImportManager actor isolation serializes this one-time staging recovery before any new copy starts.
         try ensureStagingRecoveryCompleted()
 
         let batch = ImportBatchRecord(
@@ -62,9 +64,10 @@ public actor ImportManager {
             requestedItemCount: selections.count,
             status: .importing
         )
-        // Reserve the batch ID atomically before mutating the per-batch cancellation map.
-        // A duplicate request must not overwrite an in-flight batch's cancellation handle.
-        try repository.beginBatch(batch)
+        // Reserve the batch ID and acquire a process-visible activity lease before work starts.
+        // The lease remains held across actor reentrancy and is released on every return/throw path.
+        let activityLease = try repository.beginBatchAndAcquireActivity(batch)
+        defer { activityLease.release() }
 
         let cancellation = ImportCancellation()
         cancellations[batchID] = cancellation

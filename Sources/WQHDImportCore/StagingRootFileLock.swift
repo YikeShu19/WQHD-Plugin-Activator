@@ -42,6 +42,27 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         #endif
     }
 
+    func tryAcquire(exclusive: Bool) throws -> POSIXFileLockLease? {
+        let descriptor = lockURL.path.withCString { path in
+            open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        }
+        guard descriptor >= 0 else {
+            throw POSIXDirectoryLockError.openFailed(errno)
+        }
+
+        let operation = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB
+        while true {
+            if flock(descriptor, operation) == 0 {
+                return POSIXFileLockLease(fileDescriptor: descriptor)
+            }
+            if errno == EINTR { continue }
+            let failure = errno
+            _ = close(descriptor)
+            if failure == EWOULDBLOCK || failure == EAGAIN { return nil }
+            throw POSIXDirectoryLockError.lockFailed(failure)
+        }
+    }
+
     func acquire(exclusive: Bool) throws -> POSIXFileLockLease {
         let descriptor = lockURL.path.withCString { path in
             open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))

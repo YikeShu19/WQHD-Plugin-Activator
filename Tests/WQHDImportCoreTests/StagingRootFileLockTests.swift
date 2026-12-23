@@ -3,6 +3,23 @@ import XCTest
 @testable import WQHDImportCore
 
 final class POSIXDirectoryFileLockTests: XCTestCase {
+    func testNonblockingExclusiveLockReportsBusyAndCanBeReacquiredAfterRelease() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let first = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let second = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let held = try first.acquire(exclusive: true)
+        XCTAssertNil(try second.tryAcquire(exclusive: true))
+
+        held.release()
+        let reacquired = try second.tryAcquire(exclusive: true)
+        XCTAssertNotNil(reacquired)
+        reacquired?.release()
+    }
+
     func testIndependentStoreLocksSerializeExclusiveAccessToSameRoot() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

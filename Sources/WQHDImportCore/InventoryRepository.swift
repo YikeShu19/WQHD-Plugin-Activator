@@ -123,6 +123,19 @@ public struct RemovalResult: Sendable, Equatable {
     public let stagedObjectID: UUID?
 }
 
+/// Keeps a batch marked as importing while its ImportManager operation is alive.
+public final class InventoryBatchActivityLease: @unchecked Sendable {
+    private let lease: POSIXFileLockLease
+
+    fileprivate init(lease: POSIXFileLockLease) {
+        self.lease = lease
+    }
+
+    public func release() {
+        lease.release()
+    }
+}
+
 public enum InventoryRepositoryError: Error, Equatable {
     case unsupportedSchema(Int)
     case duplicateBatchID
@@ -133,6 +146,7 @@ public enum InventoryRepositoryError: Error, Equatable {
     case invalidMaterialRecord
     case invalidIssueRecord
     case inconsistentReferences
+    case batchAlreadyActive
 }
 
 /// Atomic snapshot replacement boundary. Implementations must leave the previous manifest intact on failure.
@@ -233,6 +247,10 @@ public protocol InventoryRepository: Sendable {
     func loadSnapshot() throws -> InventorySnapshot
     /// Atomically inserts a new batch and rejects an ID already present in the inventory.
     func beginBatch(_ batch: ImportBatchRecord) throws
+    /// Inserts a batch while acquiring a process-visible activity lease held for its full async lifetime.
+    func beginBatchAndAcquireActivity(_ batch: ImportBatchRecord) throws -> InventoryBatchActivityLease
+    /// Marks only batches with no live activity lease as interrupted or derives their completed outcome.
+    func reconcileInterruptedBatches() throws -> Int
     /// Inserts or replaces by batch ID. Repeating the same value after a failed atomic write is safe.
     func upsertBatch(_ batch: ImportBatchRecord) throws
     func commitMaterial(_ material: ImportedMaterialRecord) throws
@@ -251,6 +269,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     private let fileManager: FileManager
     private let snapshotCommitter: any InventorySnapshotCommitter
     private let directoryLock: POSIXDirectoryFileLock
+    private let batchActivityBarrierLock: POSIXDirectoryFileLock
 
     public init(
         directoryURL: URL,
@@ -265,6 +284,11 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         self.directoryLock = try POSIXDirectoryFileLock(
             rootURL: directoryURL,
             lockFileName: ".wqhd-inventory.lock",
+            fileManager: fileManager
+        )
+        self.batchActivityBarrierLock = try POSIXDirectoryFileLock(
+            rootURL: directoryURL,
+            lockFileName: ".wqhd-batch-activity.lock",
             fileManager: fileManager
         )
         let lease = try directoryLock.acquire(exclusive: true)
@@ -303,6 +327,87 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
         snapshot.batches.append(batch)
         try writeValidated(snapshot, to: manifestURL)
+    }
+
+    public func beginBatchAndAcquireActivity(
+        _ batch: ImportBatchRecord
+    ) throws -> InventoryBatchActivityLease {
+        let barrierLease = try batchActivityBarrierLock.acquire(exclusive: false)
+        defer { barrierLease.release() }
+
+        let activityLock = try batchActivityLock(for: batch.id)
+        guard let activityLease = try activityLock.tryAcquire(exclusive: true) else {
+            throw InventoryRepositoryError.batchAlreadyActive
+        }
+        do {
+            try beginBatch(batch)
+        } catch {
+            activityLease.release()
+            throw error
+        }
+        return InventoryBatchActivityLease(lease: activityLease)
+    }
+
+    public func reconcileInterruptedBatches() throws -> Int {
+        let barrierLease = try batchActivityBarrierLock.acquire(exclusive: true)
+        defer { barrierLease.release() }
+
+        let candidateIDs = try loadSnapshot().batches
+            .filter { $0.status == .importing }
+            .map(\.id)
+        var reconciledCount = 0
+
+        for batchID in candidateIDs {
+            let activityLock = try batchActivityLock(for: batchID)
+            guard let activityLease = try activityLock.tryAcquire(exclusive: true) else {
+                continue
+            }
+
+            do {
+                defer { activityLease.release() }
+                let inventoryLease = try directoryLock.acquire(exclusive: true)
+                defer { inventoryLease.release() }
+
+                var snapshot = try loadSnapshotUnlocked()
+                guard let batchIndex = snapshot.batches.firstIndex(where: { $0.id == batchID }),
+                      snapshot.batches[batchIndex].status == .importing else {
+                    continue
+                }
+
+                let batch = snapshot.batches[batchIndex]
+                let materials = snapshot.materials
+                    .filter { $0.batchID == batchID }
+                    .sorted { $0.selectionIndex < $1.selectionIndex }
+                let outcomes = materials.map {
+                    MaterialOutcome(transfer: $0.transferStatus, inspection: $0.inspectionStatus)
+                }
+                var recoveredStatus = ImportBatchStateDeriver.derive(
+                    requestedItemCount: batch.requestedItemCount,
+                    outcomes: outcomes,
+                    isCancelled: outcomes.contains { $0.transfer == .cancelled },
+                    isImporting: false
+                )
+
+                if materials.count != batch.requestedItemCount || recoveredStatus == .importing {
+                    recoveredStatus = .interrupted
+                    let issue = ImportIssueRecord(
+                        batchID: batchID,
+                        materialID: nil,
+                        code: "import_interrupted",
+                        stage: "RECOVERY",
+                        message: "导入进程中断，部分材料结果未完成持久化；未完成材料需要重新导入。",
+                        retryable: true
+                    )
+                    snapshot.issues.append(issue)
+                    snapshot.batches[batchIndex].issueIDs.append(issue.id)
+                }
+
+                snapshot.batches[batchIndex].status = recoveredStatus
+                try writeValidated(snapshot, to: manifestURL)
+                reconciledCount += 1
+            }
+        }
+        return reconciledCount
     }
 
     public func upsertBatch(_ batch: ImportBatchRecord) throws {
@@ -426,6 +531,14 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         try store.recoverOrphanedObjects(
             referencedIDsProvider: { try referencedStagedObjectIDs() },
             minimumOrphanAge: minimumOrphanAge
+        )
+    }
+
+    private func batchActivityLock(for batchID: UUID) throws -> POSIXDirectoryFileLock {
+        try POSIXDirectoryFileLock(
+            rootURL: directoryURL,
+            lockFileName: ".wqhd-batch-\(batchID.uuidString.lowercased()).lock",
+            fileManager: fileManager
         )
     }
 

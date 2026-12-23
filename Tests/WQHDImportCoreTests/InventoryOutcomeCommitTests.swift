@@ -50,6 +50,29 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         XCTAssertEqual(afterRetry.batches.first?.issueIDs, [issue.id])
     }
 
+    func testBatchActivityLeasePreventsLiveBatchFromBeingReconciled() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        let lease = try repository.beginBatchAndAcquireActivity(batch)
+        XCTAssertEqual(try repository.reconcileInterruptedBatches(), 0)
+        XCTAssertEqual(try repository.loadSnapshot().batches.first?.status, .importing)
+
+        XCTAssertThrowsError(try repository.beginBatchAndAcquireActivity(batch)) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .batchAlreadyActive)
+        }
+
+        lease.release()
+        XCTAssertEqual(try repository.reconcileInterruptedBatches(), 1)
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.batches.first?.status, .interrupted)
+        XCTAssertEqual(snapshot.issues.map(\.code), ["import_interrupted"])
+        XCTAssertEqual(snapshot.batches.first?.issueIDs, snapshot.issues.map(\.id))
+    }
+
     func testImportManagerRetriesOneTransientFinalBatchManifestFailure() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -126,6 +149,12 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         XCTAssertEqual(referenced.count, 1)
         XCTAssertEqual(referenced.first, snapshot.materials.first?.stagedObjectID)
         XCTAssertNoThrow(try store.withReadOnlyData(objectID: referenced.first!) { $0 })
+
+        XCTAssertEqual(try repository.reconcileInterruptedBatches(), 1)
+        let reconciled = try repository.loadSnapshot()
+        XCTAssertEqual(reconciled.batches.first?.status, .completed)
+        XCTAssertEqual(reconciled.materials.count, 1)
+        XCTAssertEqual(try repository.referencedStagedObjectIDs(), referenced)
     }
 
     func testCancelBatchIDAtYieldStopsRemainingSelections() async throws {
