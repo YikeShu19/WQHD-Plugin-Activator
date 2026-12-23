@@ -56,7 +56,11 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let repository = try JSONInventoryRepository(directoryURL: root)
-        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        let batch = ImportBatchRecord(
+            createdAtMilliseconds: 1,
+            requestedItemCount: 1,
+            status: .importing
+        )
         let lease = try repository.beginBatchAndAcquireActivity(batch)
         XCTAssertEqual(try repository.reconcileInterruptedBatches(), 0)
         XCTAssertEqual(try repository.loadSnapshot().batches.first?.status, .importing)
