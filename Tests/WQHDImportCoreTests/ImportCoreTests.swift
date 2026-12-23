@@ -2554,6 +2554,68 @@ extension ImportCoreTests {
 
 
 
+extension ImportCoreTests {
+    func testIndependentImportManagersPreserveConcurrentDistinctBatches() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let firstSelection = DocumentSelection(
+            displayName: "manager-one.bin", declaredExtension: "bin", reportedSize: 4
+        )
+        let secondSelection = DocumentSelection(
+            displayName: "manager-two.bin", declaredExtension: "bin", reportedSize: 4
+        )
+        let firstAdapter = FakeDocumentSourceAdapter(sources: [
+            firstSelection.id: Data([1, 2, 3, 4])
+        ])
+        let secondAdapter = FakeDocumentSourceAdapter(sources: [
+            secondSelection.id: Data([5, 6, 7, 8])
+        ])
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let firstRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let secondRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let firstManager = ImportManager(
+            sourceAdapter: firstAdapter,
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: firstRepository,
+            inspector: ReadyInspector()
+        )
+        let secondManager = ImportManager(
+            sourceAdapter: secondAdapter,
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: secondRepository,
+            inspector: ReadyInspector()
+        )
+
+        async let firstResult = firstManager.importBatch(
+            selections: [firstSelection],
+            policy: testPolicy(single: 100, batch: 100)
+        )
+        async let secondResult = secondManager.importBatch(
+            selections: [secondSelection],
+            policy: testPolicy(single: 100, batch: 100)
+        )
+        let (first, second) = try await (firstResult, secondResult)
+
+        XCTAssertEqual(first.batch.status, .completed)
+        XCTAssertEqual(second.batch.status, .completed)
+        XCTAssertEqual(firstAdapter.startCount, 1)
+        XCTAssertEqual(secondAdapter.startCount, 1)
+
+        let snapshot = try firstRepository.loadSnapshot()
+        XCTAssertEqual(snapshot.batches.count, 2)
+        XCTAssertEqual(snapshot.materials.count, 2)
+        let batchMaterials = Dictionary(
+            uniqueKeysWithValues: snapshot.batches.map { ($0.id, $0.materialIDs) }
+        )
+        XCTAssertEqual(batchMaterials[first.batch.id], first.materials.map(\.id))
+        XCTAssertEqual(batchMaterials[second.batch.id], second.materials.map(\.id))
+        XCTAssertEqual(try firstRepository.referencedStagedObjectIDs().count, 2)
+    }
+}
+
+
 private final class LockedInteger: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = 0

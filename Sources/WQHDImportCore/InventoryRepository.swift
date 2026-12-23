@@ -240,7 +240,7 @@ public protocol InventoryRepository: Sendable {
     func referencedStagedObjectIDs() throws -> Set<UUID>
 }
 
-/// Synchronous repository. Callers must serialize mutations (ImportManager is the intended owner).
+/// Synchronous JSON repository. Its persistent inventory-root lock serializes mutations across cooperating instances.
 public final class JSONInventoryRepository: InventoryRepository, @unchecked Sendable {
     private let directoryURL: URL
     private let manifestURL: URL
