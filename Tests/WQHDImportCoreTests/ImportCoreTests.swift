@@ -2475,7 +2475,7 @@ extension ImportCoreTests {
         XCTAssertTrue(macho.facts.contains("位数：64-bit"))
         XCTAssertTrue(macho.facts.contains("CPU类型：0x0100000C"))
         XCTAssertTrue(macho.facts.contains("文件类型：0x00000006"))
-        XCTAssertTrue(macho.facts.contains("LC_ID_DYLIB：@rpath/F.dylib"))
+        XCTAssertTrue(macho.facts.joined(separator: "\n").contains("LC_ID_DYLIB：@rpath/F.dylib"))
 
         let zip = try inspector.inspectReport(
             objectID: try XCTUnwrap(result.materials[1].stagedObjectID),
