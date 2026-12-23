@@ -23,6 +23,7 @@ public actor ImportManager {
     private let repository: any InventoryRepository
     private let inspector: any StagedMaterialInspector
     private var cancellations: [UUID: ImportCancellation] = [:]
+    private var hasCompletedStagingRecovery = false
 
     public init(
         sourceAdapter: any DocumentSourceAdapter,
@@ -51,6 +52,9 @@ public actor ImportManager {
         guard selections.count <= policy.maxBatchItems else {
             throw ImportManagerError.selectionCountExceeded
         }
+
+        // ImportManager actor isolation serializes this one-time recovery before any new copy starts.
+        try ensureStagingRecoveryCompleted()
 
         let cancellation = ImportCancellation()
         cancellations[batchID] = cancellation
@@ -198,6 +202,15 @@ public actor ImportManager {
             materials: committedMaterials,
             issues: committedIssues
         )
+    }
+
+    private func ensureStagingRecoveryCompleted() throws {
+        guard !hasCompletedStagingRecovery else { return }
+        let referencedIDs = try repository.referencedStagedObjectIDs()
+        _ = try stagingStore.recoverOrphanedObjects(referencedIDs: referencedIDs)
+        // Set the gate only after the complete recovery pass returns successfully.
+        // If a removal or repository read fails, the next import retries the idempotent pass.
+        hasCompletedStagingRecovery = true
     }
 
     private static func issueCode(for error: Error) -> String {

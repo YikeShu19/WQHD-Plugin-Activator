@@ -332,6 +332,7 @@ private enum TestFailure: Error {
     case injectedDigestFailure
     case injectedReadFailure
     case injectedCommitFailure
+    case injectedRecoveryFailure
 }
 
 private final class OversizedChunkReader: CoordinatedByteReader {
@@ -624,6 +625,25 @@ private final class LifecycleTracingReader: CoordinatedByteReader {
             withUnsafeCurrentTask { $0?.cancel() }
             return Data([0x41, 0x42, 0x43, 0x44])
         }
+    }
+}
+
+private final class FailOncePartialRemovalFileManager: FileManager, @unchecked Sendable {
+    private let failureLock = NSLock()
+    private var shouldFail = true
+
+    override init() {
+        super.init()
+    }
+
+    override func removeItem(at URL: URL) throws {
+        failureLock.lock()
+        let fail = shouldFail && URL.lastPathComponent.hasSuffix(".partial")
+        if fail { shouldFail = false }
+        failureLock.unlock()
+
+        if fail { throw TestFailure.injectedRecoveryFailure }
+        try super.removeItem(at: URL)
     }
 }
 
@@ -932,6 +952,114 @@ private final class SlowDocumentSourceAdapter: DocumentSourceAdapter, Sendable {
         body: (any CoordinatedByteReader) throws -> Result
     ) throws -> Result {
         try body(SlowChunkReader())
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerRunsStagingRecoveryBeforeFirstImportAndPreservesReferencedObjects() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let store = try makeStore(at: stagingRoot)
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+
+        let oldBatch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        try repository.upsertBatch(oldBatch)
+        let retainedBytes = Data([0xcf, 0xfa, 0xed, 0xfe, 0x01])
+        var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
+        let retainedReceipt = try store.stage(
+            from: ChunkReader(data: retainedBytes, chunkSize: 4096),
+            expectedSourceBytes: Int64(retainedBytes.count),
+            policy: testPolicy(single: 100, batch: 100),
+            budget: &budget
+        )
+        try repository.commitMaterial(ImportedMaterialRecord(
+            batchID: oldBatch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 2,
+            safeDisplayName: "retained.bin",
+            declaredExtension: "bin",
+            byteCount: retainedReceipt.byteCount,
+            sha256: retainedReceipt.sha256,
+            stagedObjectID: retainedReceipt.stagedObjectID,
+            transferStatus: .staged,
+            inspectionStatus: .notStarted
+        ))
+
+        let orphanID = UUID()
+        let orphanURL = stagingRoot.appendingPathComponent("objects")
+            .appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([9])))
+        let partialID = UUID()
+        let partialURL = stagingRoot.appendingPathComponent("tmp")
+            .appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
+        XCTAssertTrue(FileManager.default.createFile(atPath: partialURL.path, contents: Data([8])))
+
+        let selection = DocumentSelection(displayName: "new.bin", declaredExtension: "bin", reportedSize: 4)
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])])
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: store,
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.materials.first?.transferStatus, .staged)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path))
+        XCTAssertEqual(
+            try store.withReadOnlyData(objectID: retainedReceipt.stagedObjectID) { $0 },
+            retainedBytes
+        )
+        XCTAssertEqual(adapter.startCount, 1)
+        XCTAssertEqual(adapter.stopCount, 1)
+    }
+
+    func testImportManagerRetriesStagingRecoveryAfterRemovalFailureBeforeOpeningSource() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileManager = FailOncePartialRemovalFileManager()
+        let stagingRoot = root.appendingPathComponent("staging")
+        let store = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: FixedCapacityProvider(capacity: 100_000),
+            digestFactory: TestDigestFactory(shouldFail: false),
+            fileManager: fileManager
+        )
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let partialID = UUID()
+        let partialURL = stagingRoot.appendingPathComponent("tmp")
+            .appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
+        XCTAssertTrue(fileManager.createFile(atPath: partialURL.path, contents: Data([7])))
+
+        let selection = DocumentSelection(displayName: "retry.bin", declaredExtension: "bin", reportedSize: 4)
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])])
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: store,
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+        let policy = testPolicy(single: 100, batch: 100)
+
+        do {
+            _ = try await manager.importBatch(selections: [selection], policy: policy)
+            XCTFail("Expected first recovery pass to fail")
+        } catch {
+            XCTAssertTrue(error is TestFailure)
+        }
+        XCTAssertEqual(adapter.startCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partialURL.path))
+        XCTAssertTrue(try repository.loadSnapshot().batches.isEmpty)
+
+        let result = try await manager.importBatch(selections: [selection], policy: policy)
+        XCTAssertEqual(result.materials.first?.transferStatus, .staged)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path))
+        XCTAssertEqual(adapter.startCount, 1)
+        XCTAssertEqual(adapter.stopCount, 1)
     }
 }
 
