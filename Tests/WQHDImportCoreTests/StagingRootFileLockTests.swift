@@ -45,6 +45,41 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         }
     }
 
+
+    #if os(Linux)
+    func testIndependentProcessObservesExclusiveDirectoryLock() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let flockPath = "/usr/bin/flock"
+        guard FileManager.default.isExecutableFile(atPath: flockPath) else {
+            throw XCTSkip("The Linux flock utility is unavailable in this runner.")
+        }
+
+        let coordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let lockPath = root.appendingPathComponent(".wqhd-staging.lock").path
+        let lease = try coordinator.acquire(exclusive: true)
+
+        let blockedProcess = Process()
+        blockedProcess.executableURL = URL(fileURLWithPath: flockPath)
+        blockedProcess.arguments = ["-n", lockPath, "true"]
+        try blockedProcess.run()
+        blockedProcess.waitUntilExit()
+        XCTAssertNotEqual(blockedProcess.terminationStatus, 0)
+
+        lease.release()
+
+        let availableProcess = Process()
+        availableProcess.executableURL = URL(fileURLWithPath: flockPath)
+        availableProcess.arguments = ["-n", lockPath, "true"]
+        try availableProcess.run()
+        availableProcess.waitUntilExit()
+        XCTAssertEqual(availableProcess.terminationStatus, 0)
+    }
+    #endif
+
     func testSharedReadersCanOverlapButExclusiveAccessWaits() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
