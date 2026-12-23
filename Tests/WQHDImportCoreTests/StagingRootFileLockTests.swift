@@ -34,7 +34,14 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         let finished = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            let probe = try? secondCoordinator.tryAcquire(exclusive: true)
+            let probe: POSIXFileLockLease?
+            do {
+                probe = try secondCoordinator.tryAcquire(exclusive: true)
+            } catch {
+                observedBusy.set(false)
+                attempted.signal()
+                return
+            }
             observedBusy.set(probe == nil)
             probe?.release()
             attempted.signal()
@@ -154,7 +161,14 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         let finished = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            let probe = try? coordinatorB.tryAcquire(exclusive: true)
+            let probe: POSIXFileLockLease?
+            do {
+                probe = try coordinatorB.tryAcquire(exclusive: true)
+            } catch {
+                observedBusy.set(false)
+                attempted.signal()
+                return
+            }
             observedBusy.set(probe == nil)
             probe?.release()
             attempted.signal()
