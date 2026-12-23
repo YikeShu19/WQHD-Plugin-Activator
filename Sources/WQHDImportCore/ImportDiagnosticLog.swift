@@ -58,6 +58,28 @@ public struct ImportDiagnosticLogRecord: Sendable, Equatable, Codable {
         return try encoder.encode(self)
     }
 
+    
+    private enum CodingKeys: String, CodingKey {
+        case eventCode
+        case stage
+        case retryable
+        case byteCount
+        case itemCount
+    }
+
+    /// Decoding uses the same validation path as ordinary construction.
+    /// Unknown keys are ignored and are never represented by this model.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            eventCode: container.decode(String.self, forKey: .eventCode),
+            stage: container.decode(String.self, forKey: .stage),
+            retryable: container.decode(Bool.self, forKey: .retryable),
+            byteCount: container.decodeIfPresent(Int64.self, forKey: .byteCount),
+            itemCount: container.decodeIfPresent(Int.self, forKey: .itemCount)
+        )
+    }
+
     private static func isSafeIdentifier(_ value: String, maximumUTF8Bytes: Int) -> Bool {
         !value.isEmpty && value.utf8.count <= maximumUTF8Bytes &&
         value.unicodeScalars.allSatisfy { scalar in

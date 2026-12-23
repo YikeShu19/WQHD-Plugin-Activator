@@ -1791,3 +1791,74 @@ extension ImportCoreTests {
         XCTAssertGreaterThan(scannedFiles, 0)
     }
 }
+
+
+extension ImportCoreTests {
+    func testDiagnosticLogCodableRoundTripPreservesValidatedFields() throws {
+        let original = try ImportDiagnosticLogRecord(
+            eventCode: "copy_failed",
+            stage: "STAGING",
+            retryable: true,
+            byteCount: 4096,
+            itemCount: 2
+        )
+        let encoded = try original.encodedJSON()
+        let decoded = try JSONDecoder().decode(ImportDiagnosticLogRecord.self, from: encoded)
+        XCTAssertEqual(decoded, original)
+        XCTAssertEqual(try decoded.encodedJSON(), encoded)
+    }
+
+    func testDiagnosticLogDecodingRejectsInvalidIdentifiers() throws {
+        let payloads = [
+            #"{"eventCode":"../private","stage":"COPY","retryable":false}"#,
+            #"{"eventCode":"copy_failed","stage":"COPY\nPRIVATE","retryable":false}"#
+        ]
+        for payload in payloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(
+                    ImportDiagnosticLogRecord.self,
+                    from: Data(payload.utf8)
+                )
+            )
+        }
+    }
+
+    func testDiagnosticLogDecodingRejectsNegativeCounts() throws {
+        let payloads = [
+            #"{"eventCode":"copy_failed","stage":"COPY","retryable":false,"byteCount":-1}"#,
+            #"{"eventCode":"copy_failed","stage":"COPY","retryable":false,"itemCount":-1}"#
+        ]
+        for payload in payloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(
+                    ImportDiagnosticLogRecord.self,
+                    from: Data(payload.utf8)
+                )
+            )
+        }
+    }
+
+    func testDiagnosticLogDecodingDropsUnknownSensitiveJSONFields() throws {
+        let marker = "PRIVATE-LOG-MARKER"
+        let payload = """
+        {
+          "eventCode": "copy_failed",
+          "stage": "COPY",
+          "retryable": false,
+          "token": "\(marker)",
+          "path": "/private/\(marker)",
+          "message": "\(marker)"
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            ImportDiagnosticLogRecord.self,
+            from: Data(payload.utf8)
+        )
+        let encoded = String(decoding: try decoded.encodedJSON(), as: UTF8.self)
+        XCTAssertTrue(encoded.contains("copy_failed"))
+        XCTAssertFalse(encoded.contains(marker))
+        XCTAssertFalse(encoded.contains("token"))
+        XCTAssertFalse(encoded.contains("path"))
+        XCTAssertFalse(encoded.contains("message"))
+    }
+}
