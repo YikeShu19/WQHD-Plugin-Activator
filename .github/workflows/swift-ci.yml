@@ -1,4 +1,4 @@
-name: Swift Linux validation
+name: Swift Linux and macOS validation
 
 on:
   push:
@@ -18,9 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  validate:
-    name: Debug and Release validation
-    # Keep the hosted image on an LTS release supported by setup-swift.
+  validate-linux:
+    name: Linux Debug and Release validation
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -31,6 +30,32 @@ jobs:
         uses: swift-actions/setup-swift@v2
         with:
           swift-version: "6.2.1"
+
+      - name: Run Debug XCTest suite
+        run: swift test -c debug
+
+      - name: Build Release
+        run: swift build -c release
+
+      - name: Run Release XCTest suite
+        run: swift test -c release
+
+  validate-darwin:
+    name: Darwin Debug and Release validation
+    # Standard GitHub-hosted macOS runner; no Larger Runner.
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Swift 6.2.1
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.2.1"
+
+      - name: Report platform
+        run: swift --version && uname -a
 
       - name: Run Debug XCTest suite
         run: swift test -c debug
