@@ -2229,3 +2229,332 @@ extension ImportCoreTests {
         XCTAssertThrowsError(try store.withReadOnlyData(objectID: referencedID) { $0 })
     }
 }
+
+
+private enum SyntheticImportFixtures {
+    static func machODylib() -> Data {
+        var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
+        append32(0x0100000c, to: &bytes) // CPU_TYPE_ARM64
+        append32(0, to: &bytes)
+        append32(6, to: &bytes) // MH_DYLIB
+        append32(1, to: &bytes)
+        append32(40, to: &bytes)
+        append32(0x4, to: &bytes)
+        append32(0, to: &bytes)
+
+        var command: [UInt8] = []
+        append32(0x0000000d, to: &command) // LC_ID_DYLIB
+        append32(40, to: &command)
+        append32(24, to: &command)
+        append32(0, to: &command)
+        append32(0x00010000, to: &command)
+        append32(0x00010000, to: &command)
+        command += Array("@rpath/F.dylib".utf8)
+        command.append(0)
+        while command.count < 40 { command.append(0) }
+        bytes += command
+        precondition(bytes.count == 72)
+        return Data(bytes)
+    }
+
+    static func zipBundle(pathTraversal: Bool = false) -> Data {
+        if pathTraversal {
+            return makeZIP(entries: [("../escape.txt", Data("synthetic".utf8))])
+        }
+        return makeZIP(entries: [
+            ("bundle/", Data()),
+            ("bundle/Info.plist", Data("synthetic plist fixture".utf8))
+        ])
+    }
+
+    static func debArchive() -> Data {
+        let controlTar = makeTar(entries: [
+            ("./control", Data("Package: wqhd-fixture\nVersion: 1.0\nArchitecture: iphoneos-arm\nDescription: synthetic fixture\n".utf8)),
+            ("./postinst", Data("#!/bin/sh\n# synthetic fixture only; never executed\nexit 0\n".utf8))
+        ])
+        let dataTar = makeTar(entries: [
+            ("./usr/share/wqhd-fixture.txt", Data("synthetic package payload\n".utf8))
+        ])
+
+        var bytes = Array("!<arch>\n".utf8)
+        bytes += makeARMember(name: "debian-binary", payload: Data("2.0\n".utf8))
+        bytes += makeARMember(name: "control.tar", payload: controlTar)
+        bytes += makeARMember(name: "data.tar", payload: dataTar)
+        return Data(bytes)
+    }
+
+    private static func makeZIP(entries: [(String, Data)]) -> Data {
+        var local: [UInt8] = []
+        var central: [UInt8] = []
+
+        for (name, payload) in entries {
+            let nameBytes = Array(name.utf8)
+            let crc = crc32(payload)
+            let offset = UInt32(local.count)
+            let size = UInt32(payload.count)
+
+            append32(0x04034b50, to: &local)
+            append16(20, to: &local)
+            append16(0, to: &local) // flags
+            append16(0, to: &local) // stored
+            append16(0, to: &local)
+            append16(0, to: &local)
+            append32(crc, to: &local)
+            append32(size, to: &local)
+            append32(size, to: &local)
+            append16(UInt16(nameBytes.count), to: &local)
+            append16(0, to: &local)
+            local += nameBytes
+            local += payload
+
+            append32(0x02014b50, to: &central)
+            append16(20, to: &central)
+            append16(20, to: &central)
+            append16(0, to: &central)
+            append16(0, to: &central)
+            append16(0, to: &central)
+            append16(0, to: &central)
+            append32(crc, to: &central)
+            append32(size, to: &central)
+            append32(size, to: &central)
+            append16(UInt16(nameBytes.count), to: &central)
+            append16(0, to: &central)
+            append16(0, to: &central)
+            append16(0, to: &central)
+            append16(0, to: &central)
+            append32(name.hasSuffix("/") ? 0x10 : 0, to: &central)
+            append32(offset, to: &central)
+            central += nameBytes
+        }
+
+        let centralOffset = UInt32(local.count)
+        let centralSize = UInt32(central.count)
+        var bytes = local
+        bytes += central
+        append32(0x06054b50, to: &bytes)
+        append16(0, to: &bytes)
+        append16(0, to: &bytes)
+        append16(UInt16(entries.count), to: &bytes)
+        append16(UInt16(entries.count), to: &bytes)
+        append32(centralSize, to: &bytes)
+        append32(centralOffset, to: &bytes)
+        append16(0, to: &bytes)
+        return Data(bytes)
+    }
+
+    private static func makeARMember(name: String, payload: Data) -> [UInt8] {
+        var bytes: [UInt8] = []
+        appendField(name + "/", width: 16, to: &bytes)
+        appendField("0", width: 12, to: &bytes)
+        appendField("0", width: 6, to: &bytes)
+        appendField("0", width: 6, to: &bytes)
+        appendField("100644", width: 8, to: &bytes)
+        appendField(String(payload.count), width: 10, to: &bytes)
+        bytes += [0x60, 0x0a]
+        bytes += payload
+        if payload.count % 2 == 1 { bytes.append(0x0a) }
+        precondition(bytes.count >= 60)
+        return bytes
+    }
+
+    private static func makeTar(entries: [(String, Data)]) -> Data {
+        var archive: [UInt8] = []
+        for (name, payload) in entries {
+            var header = [UInt8](repeating: 0, count: 512)
+            writeASCII(name, into: &header, offset: 0, width: 100)
+            writeASCII("0000644\u{0}", into: &header, offset: 100, width: 8)
+            writeASCII("0000000\u{0}", into: &header, offset: 108, width: 8)
+            writeASCII("0000000\u{0}", into: &header, offset: 116, width: 8)
+            writeASCII(String(format: "%011o", payload.count) + "\u{0}", into: &header, offset: 124, width: 12)
+            writeASCII("00000000000\u{0}", into: &header, offset: 136, width: 12)
+            for index in 148..<156 { header[index] = 0x20 }
+            header[156] = UInt8(ascii: "0")
+            writeASCII("ustar\u{0}", into: &header, offset: 257, width: 6)
+            writeASCII("00", into: &header, offset: 263, width: 2)
+
+            let checksum = header.reduce(UInt64(0)) { $0 + UInt64($1) }
+            writeASCII(String(format: "%06o", checksum) + "\u{0} ", into: &header, offset: 148, width: 8)
+
+            archive += header
+            archive += payload
+            let remainder = payload.count % 512
+            if remainder != 0 {
+                archive += [UInt8](repeating: 0, count: 512 - remainder)
+            }
+        }
+        archive += [UInt8](repeating: 0, count: 1024)
+        return Data(archive)
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xffff_ffff
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xedb8_8320 : crc >> 1
+            }
+        }
+        return crc ^ 0xffff_ffff
+    }
+
+    private static func append16(_ value: UInt16, to bytes: inout [UInt8]) {
+        bytes += [UInt8(value & 0xff), UInt8((value >> 8) & 0xff)]
+    }
+
+    private static func append32(_ value: UInt32, to bytes: inout [UInt8]) {
+        bytes += [
+            UInt8(value & 0xff), UInt8((value >> 8) & 0xff),
+            UInt8((value >> 16) & 0xff), UInt8((value >> 24) & 0xff)
+        ]
+    }
+
+    private static func appendField(_ value: String, width: Int, to bytes: inout [UInt8]) {
+        let valueBytes = Array(value.utf8.prefix(width))
+        bytes += valueBytes
+        if valueBytes.count < width {
+            bytes += [UInt8](repeating: 0x20, count: width - valueBytes.count)
+        }
+    }
+
+    private static func writeASCII(_ value: String, into bytes: inout [UInt8], offset: Int, width: Int) {
+        let valueBytes = Array(value.utf8.prefix(width))
+        for index in 0..<width {
+            bytes[offset + index] = index < valueBytes.count ? valueBytes[index] : 0
+        }
+    }
+}
+
+
+extension ImportCoreTests {
+    func testImportManagerStagesMachOZIPAndDebFixturesWithoutUnpacking() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fixtures = [
+            SyntheticImportFixtures.machODylib(),
+            SyntheticImportFixtures.zipBundle(),
+            SyntheticImportFixtures.debArchive()
+        ]
+        let selections = [
+            DocumentSelection(displayName: "synthetic.dylib", declaredExtension: "dylib", reportedSize: Int64(fixtures[0].count)),
+            DocumentSelection(displayName: "bundle.txt", declaredExtension: "txt", reportedSize: Int64(fixtures[1].count)),
+            DocumentSelection(displayName: "synthetic.deb", declaredExtension: "deb", reportedSize: Int64(fixtures[2].count))
+        ]
+        let adapter = FakeDocumentSourceAdapter(
+            sources: Dictionary(uniqueKeysWithValues: zip(selections.map(\.id), fixtures))
+        )
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let inspector = StagedObjectInspector(stagingStore: store)
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: store,
+            repository: repository,
+            inspector: inspector
+        )
+
+        let result = try await manager.importBatch(
+            selections: selections,
+            policy: testPolicy(single: 100_000, batch: 100_000)
+        )
+
+        XCTAssertEqual(result.materials.count, 3)
+        XCTAssertEqual(result.materials.map(\.selectionIndex), [0, 1, 2])
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged, .staged, .staged])
+        XCTAssertEqual(result.materials.map(\.inspectionStatus), [.ready, .ready, .ready])
+        XCTAssertEqual(adapter.startCount, 3)
+        XCTAssertEqual(adapter.stopCount, 3)
+
+        let macho = try inspector.inspectReport(
+            objectID: try XCTUnwrap(result.materials[0].stagedObjectID),
+            fileName: result.materials[0].safeDisplayName,
+            expectedByteCount: result.materials[0].byteCount,
+            expectedSHA256: try XCTUnwrap(result.materials[0].sha256)
+        )
+        XCTAssertEqual(macho.kind, .machO)
+        XCTAssertTrue(macho.facts.contains("位数：64-bit"))
+        XCTAssertTrue(macho.facts.contains("CPU类型：0x0100000C"))
+        XCTAssertTrue(macho.facts.contains("文件类型：0x00000006"))
+        XCTAssertTrue(macho.facts.contains("LC_ID_DYLIB：@rpath/F.dylib"))
+
+        let zip = try inspector.inspectReport(
+            objectID: try XCTUnwrap(result.materials[1].stagedObjectID),
+            fileName: result.materials[1].safeDisplayName,
+            expectedByteCount: result.materials[1].byteCount,
+            expectedSHA256: try XCTUnwrap(result.materials[1].sha256)
+        )
+        XCTAssertEqual(zip.kind, .zipArchive)
+        XCTAssertTrue(zip.facts.contains("ZIP条目数量：2"))
+        XCTAssertTrue(zip.facts.contains(where: { $0.contains("bundle/Info.plist") }))
+
+        let deb = try inspector.inspectReport(
+            objectID: try XCTUnwrap(result.materials[2].stagedObjectID),
+            fileName: result.materials[2].safeDisplayName,
+            expectedByteCount: result.materials[2].byteCount,
+            expectedSHA256: try XCTUnwrap(result.materials[2].sha256)
+        )
+        XCTAssertEqual(deb.kind, .arArchive)
+        XCTAssertTrue(deb.facts.contains(where: { $0.contains("debian-binary") }))
+        XCTAssertTrue(deb.facts.contains(where: { $0.contains("control.tar") }))
+        XCTAssertTrue(deb.facts.contains(where: { $0.contains("data.tar") }))
+        XCTAssertTrue(deb.facts.contains(where: { $0.contains("Deb结构候选：匹配") }))
+
+        for index in fixtures.indices {
+            let material = result.materials[index]
+            let stored = try store.withReadOnlyData(
+                objectID: try XCTUnwrap(material.stagedObjectID)
+            ) { $0 }
+            XCTAssertEqual(stored, fixtures[index], "staged bytes changed for fixture \(index)")
+        }
+
+        let objectNames = try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/objects").path
+        )
+        XCTAssertEqual(objectNames.count, 3)
+        XCTAssertTrue(objectNames.allSatisfy {
+            guard let id = UUID(uuidString: $0) else { return false }
+            return id.uuidString.lowercased() == $0
+        })
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/tmp").path
+        ).isEmpty)
+    }
+
+    func testImportManagerStagesButDoesNotExtractPathTraversalZIPFixture() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = SyntheticImportFixtures.zipBundle(pathTraversal: true)
+        let selection = DocumentSelection(
+            displayName: "malicious-looking.txt",
+            declaredExtension: "txt",
+            reportedSize: Int64(bytes.count)
+        )
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: bytes])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let inspector = StagedObjectInspector(stagingStore: store)
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: store,
+            repository: try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory")),
+            inspector: inspector
+        )
+
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 100_000, batch: 100_000)
+        )
+
+        let material = try XCTUnwrap(result.materials.first)
+        XCTAssertEqual(material.transferStatus, .staged)
+        XCTAssertEqual(material.inspectionStatus, .malformed)
+        let stored = try store.withReadOnlyData(
+            objectID: try XCTUnwrap(material.stagedObjectID)
+        ) { $0 }
+        XCTAssertEqual(stored, bytes)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/objects").path
+        ).count == 1)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/tmp").path
+        ).isEmpty)
+    }
+}
