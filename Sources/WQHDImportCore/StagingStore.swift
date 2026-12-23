@@ -325,7 +325,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         return RecoverySummary(removedPartialCount: removedPartial, removedOrphanCount: removedOrphans)
     }
 
-    private func acquireRootLock(exclusive: Bool) throws -> StagingRootLockLease {
+    private func acquireRootLock(exclusive: Bool) throws -> POSIXFileLockLease {
         do {
             return try rootLock.acquire(exclusive: exclusive)
         } catch POSIXDirectoryLockError.openFailed(let code) {

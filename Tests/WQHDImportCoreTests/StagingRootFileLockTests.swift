@@ -28,6 +28,23 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
     }
 
+
+    func testDirectoryAtLockFilePathFailsClosedWithPOSIXLockError() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lockPath = root.appendingPathComponent(".wqhd-staging.lock")
+        try FileManager.default.createDirectory(at: lockPath, withIntermediateDirectories: false)
+
+        let coordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        XCTAssertThrowsError(try coordinator.acquire(exclusive: true)) { error in
+            guard case POSIXDirectoryLockError.openFailed = error else {
+                return XCTFail("Expected POSIX open failure, received \(error)")
+            }
+        }
+    }
+
     func testSharedReadersCanOverlapButExclusiveAccessWaits() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

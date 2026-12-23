@@ -42,18 +42,18 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         #endif
     }
 
-    func acquire(exclusive: Bool) throws -> StagingRootLockLease {
+    func acquire(exclusive: Bool) throws -> POSIXFileLockLease {
         let descriptor = lockURL.path.withCString { path in
-            open(path, O_CREAT | O_RDWR, mode_t(0o600))
+            open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
         }
         guard descriptor >= 0 else {
-            throw StagingStoreError.coordinationFailed(errno)
+            throw POSIXDirectoryLockError.openFailed(errno)
         }
 
         let operation = exclusive ? LOCK_EX : LOCK_SH
         while true {
             if flock(descriptor, operation) == 0 {
-                return StagingRootLockLease(fileDescriptor: descriptor)
+                return POSIXFileLockLease(fileDescriptor: descriptor)
             }
             if errno == EINTR { continue }
             let failure = errno
@@ -63,7 +63,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     }
 }
 
-final class StagingRootLockLease: @unchecked Sendable {
+final class POSIXFileLockLease: @unchecked Sendable {
     private let stateLock = NSLock()
     private var fileDescriptor: Int32
 
