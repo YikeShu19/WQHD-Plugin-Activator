@@ -112,7 +112,7 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         XCTAssertEqual(try repository.referencedStagedObjectIDs().count, 1)
     }
 
-    func testRepeatedFinalBatchManifestFailureLeavesConsistentImportingSnapshot() async throws {
+    func testRepeatedFinalBatchManifestFailureIsReconciledBeforeNextImport() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -128,6 +128,7 @@ final class InventoryOutcomeCommitTests: XCTestCase {
             declaredExtension: "bin",
             reportedSize: 4
         )
+        let firstBatchID = UUID()
         let manager = ImportManager(
             sourceAdapter: OutcomeTestSourceAdapter(data: Data([5, 6, 7, 8])),
             stagingStore: store,
@@ -138,7 +139,8 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         do {
             _ = try await manager.importBatch(
                 selections: [selection],
-                policy: outcomeTestPolicy
+                policy: outcomeTestPolicy,
+                batchID: firstBatchID
             )
             XCTFail("Expected both terminal manifest attempts to fail")
         } catch {
@@ -154,11 +156,65 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         XCTAssertEqual(referenced.first, snapshot.materials.first?.stagedObjectID)
         XCTAssertNoThrow(try store.withReadOnlyData(objectID: referenced.first!) { $0 })
 
-        XCTAssertEqual(try repository.reconcileInterruptedBatches(), 1)
+        let secondSelection = DocumentSelection(
+            displayName: "next-import.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let secondManager = ImportManager(
+            sourceAdapter: OutcomeTestSourceAdapter(data: Data([9, 10, 11, 12])),
+            stagingStore: store,
+            repository: repository,
+            inspector: OutcomeTestReadyInspector()
+        )
+        let secondResult = try await secondManager.importBatch(
+            selections: [secondSelection],
+            policy: outcomeTestPolicy
+        )
+        XCTAssertEqual(secondResult.batch.status, .completed)
+
         let reconciled = try repository.loadSnapshot()
-        XCTAssertEqual(reconciled.batches.first?.status, .completed)
-        XCTAssertEqual(reconciled.materials.count, 1)
-        XCTAssertEqual(try repository.referencedStagedObjectIDs(), referenced)
+        XCTAssertEqual(reconciled.batches.first(where: { $0.id == firstBatchID })?.status, .completed)
+        XCTAssertEqual(reconciled.materials.count, 2)
+        XCTAssertEqual(try repository.referencedStagedObjectIDs().count, 2)
+    }
+
+    func testPartialInterruptedBatchPreservesCommittedMaterialAndAddsRecoveryIssue() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batch = ImportBatchRecord(
+            createdAtMilliseconds: 1,
+            requestedItemCount: 2,
+            status: .importing
+        )
+        let lease = try repository.beginBatchAndAcquireActivity(batch)
+        let material = ImportedMaterialRecord(
+            id: UUID(),
+            batchID: batch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 1,
+            safeDisplayName: "first-failed.bin",
+            declaredExtension: "bin",
+            byteCount: 0,
+            sha256: nil,
+            stagedObjectID: nil,
+            transferStatus: .failed,
+            inspectionStatus: .notStarted
+        )
+        try repository.commitOutcome(material, issue: nil)
+        lease.release()
+
+        XCTAssertEqual(try repository.reconcileInterruptedBatches(), 1)
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.batches.first?.status, .interrupted)
+        XCTAssertEqual(snapshot.materials, [material])
+        XCTAssertEqual(snapshot.batches.first?.materialIDs, [material.id])
+        XCTAssertEqual(snapshot.issues.count, 1)
+        XCTAssertEqual(snapshot.issues.first?.code, "import_interrupted")
+        XCTAssertNil(snapshot.issues.first?.materialID)
     }
 
     func testCancelBatchIDAtYieldStopsRemainingSelections() async throws {
