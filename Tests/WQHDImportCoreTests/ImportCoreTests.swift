@@ -2588,13 +2588,14 @@ extension ImportCoreTests {
             inspector: ReadyInspector()
         )
 
+        let policy = testPolicy(single: 100, batch: 100)
         async let firstResult = firstManager.importBatch(
             selections: [firstSelection],
-            policy: testPolicy(single: 100, batch: 100)
+            policy: policy
         )
         async let secondResult = secondManager.importBatch(
             selections: [secondSelection],
-            policy: testPolicy(single: 100, batch: 100)
+            policy: policy
         )
         let (first, second) = try await (firstResult, secondResult)
 
