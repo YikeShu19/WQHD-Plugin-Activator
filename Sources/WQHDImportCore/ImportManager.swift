@@ -56,7 +56,7 @@ public actor ImportManager {
         // ImportManager actor isolation serializes this one-time recovery before any new copy starts.
         try ensureStagingRecoveryCompleted()
 
-        var batch = ImportBatchRecord(
+        let batch = ImportBatchRecord(
             id: batchID,
             createdAtMilliseconds: createdAtMilliseconds,
             requestedItemCount: selections.count,
@@ -70,6 +70,27 @@ public actor ImportManager {
         cancellations[batchID] = cancellation
         defer { cancellations.removeValue(forKey: batchID) }
 
+        // Keep cancellation handling active through inspection, material publication,
+        // Task.yield reentrancy, and final batch-state publication—not only the copy.
+        return try await withTaskCancellationHandler {
+            try await performImportBatch(
+                selections: selections,
+                policy: policy,
+                batch: batch,
+                cancellation: cancellation
+            )
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func performImportBatch(
+        selections: [DocumentSelection],
+        policy: ImportPolicy,
+        batch initialBatch: ImportBatchRecord,
+        cancellation: ImportCancellation
+    ) async throws -> ImportBatchResult {
+        var batch = initialBatch
         var budget = try BatchBudget(policy: policy)
         var outcomes: [MaterialOutcome] = []
         var committedMaterials: [ImportedMaterialRecord] = []
@@ -80,19 +101,26 @@ public actor ImportManager {
             if cancellation.isCancelled { break }
 
             let materialID = UUID()
+            var unreferencedStagedObjectID: UUID?
+
             do {
-                let receipt = try await withTaskCancellationHandler {
-                    try sourceAdapter.withCoordinatedRead(selection: selection) { reader in
-                        try stagingStore.stage(
-                            from: reader,
-                            expectedSourceBytes: selection.reportedSize,
-                            policy: policy,
-                            budget: &budget,
-                            cancellation: cancellation
-                        )
-                    }
-                } onCancel: {
-                    cancellation.cancel()
+                let receipt = try sourceAdapter.withCoordinatedRead(selection: selection) { reader in
+                    try stagingStore.stage(
+                        from: reader,
+                        expectedSourceBytes: selection.reportedSize,
+                        policy: policy,
+                        budget: &budget,
+                        cancellation: cancellation
+                    )
+                }
+                unreferencedStagedObjectID = receipt.stagedObjectID
+
+                // A cancellation that wins after object rename but before inspection
+                // removes the unreferenced object rather than publishing a stale material.
+                if cancellation.isCancelled || Task.isCancelled {
+                    try? stagingStore.remove(objectID: receipt.stagedObjectID)
+                    unreferencedStagedObjectID = nil
+                    throw StagingStoreError.cancelled
                 }
 
                 let inspection: InspectionStatus
@@ -104,9 +132,14 @@ public actor ImportManager {
                         expectedSHA256: receipt.sha256
                     )
                 } catch {
+                    if cancellation.isCancelled || Task.isCancelled {
+                        try? stagingStore.remove(objectID: receipt.stagedObjectID)
+                        unreferencedStagedObjectID = nil
+                        throw StagingStoreError.cancelled
+                    }
                     inspection = .failed
                     let issue = ImportIssueRecord(
-                        batchID: batchID,
+                        batchID: batch.id,
                         materialID: materialID,
                         code: "inspection_failed",
                         stage: "INSPECTION",
@@ -120,9 +153,9 @@ public actor ImportManager {
 
                 let material = ImportedMaterialRecord(
                     id: materialID,
-                    batchID: batchID,
+                    batchID: batch.id,
                     selectionIndex: index,
-                    createdAtMilliseconds: createdAtMilliseconds,
+                    createdAtMilliseconds: batch.createdAtMilliseconds,
                     safeDisplayName: SafeDisplayName.normalize(selection.displayName),
                     declaredExtension: selection.declaredExtension,
                     byteCount: receipt.byteCount,
@@ -131,23 +164,30 @@ public actor ImportManager {
                     transferStatus: .staged,
                     inspectionStatus: inspection
                 )
-                try repository.commitMaterial(material)
+
+                // Cancellation and manifest reference publication are serialized by
+                // ImportCancellation's gate. If cancellation wins, remove the object.
+                let published = try cancellation.performIfNotCancelled {
+                    try repository.commitMaterial(material)
+                }
+                guard published else {
+                    try? stagingStore.remove(objectID: receipt.stagedObjectID)
+                    unreferencedStagedObjectID = nil
+                    throw StagingStoreError.cancelled
+                }
+
+                unreferencedStagedObjectID = nil
                 committedMaterials.append(material)
                 batch.materialIDs.append(material.id)
                 outcomes.append(MaterialOutcome(transfer: .staged, inspection: inspection))
             } catch StagingStoreError.cancelled {
-                let material = ImportedMaterialRecord(
-                    id: materialID,
-                    batchID: batchID,
-                    selectionIndex: index,
-                    createdAtMilliseconds: createdAtMilliseconds,
-                    safeDisplayName: SafeDisplayName.normalize(selection.displayName),
-                    declaredExtension: selection.declaredExtension,
-                    byteCount: 0,
-                    sha256: nil,
-                    stagedObjectID: nil,
-                    transferStatus: .cancelled,
-                    inspectionStatus: .notStarted
+                if let objectID = unreferencedStagedObjectID {
+                    try? stagingStore.remove(objectID: objectID)
+                }
+                let material = cancelledMaterial(
+                    id: materialID, batchID: batch.id, index: index,
+                    createdAtMilliseconds: batch.createdAtMilliseconds,
+                    selection: selection
                 )
                 try repository.commitMaterial(material)
                 committedMaterials.append(material)
@@ -156,8 +196,25 @@ public actor ImportManager {
                 cancellation.cancel()
                 break
             } catch {
+                if let objectID = unreferencedStagedObjectID {
+                    try? stagingStore.remove(objectID: objectID)
+                }
+                if cancellation.isCancelled || Task.isCancelled {
+                    cancellation.cancel()
+                    let material = cancelledMaterial(
+                        id: materialID, batchID: batch.id, index: index,
+                        createdAtMilliseconds: batch.createdAtMilliseconds,
+                        selection: selection
+                    )
+                    try repository.commitMaterial(material)
+                    committedMaterials.append(material)
+                    batch.materialIDs.append(material.id)
+                    outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
+                    break
+                }
+
                 let issue = ImportIssueRecord(
-                    batchID: batchID,
+                    batchID: batch.id,
                     materialID: materialID,
                     code: Self.issueCode(for: error),
                     stage: Self.issueStage(for: error),
@@ -170,9 +227,9 @@ public actor ImportManager {
 
                 let material = ImportedMaterialRecord(
                     id: materialID,
-                    batchID: batchID,
+                    batchID: batch.id,
                     selectionIndex: index,
-                    createdAtMilliseconds: createdAtMilliseconds,
+                    createdAtMilliseconds: batch.createdAtMilliseconds,
                     safeDisplayName: SafeDisplayName.normalize(selection.displayName),
                     declaredExtension: selection.declaredExtension,
                     byteCount: 0,
@@ -192,17 +249,48 @@ public actor ImportManager {
             await Task.yield()
         }
 
-        batch.status = ImportBatchStateDeriver.derive(
-            requestedItemCount: selections.count,
-            outcomes: outcomes,
-            isCancelled: cancellation.isCancelled || Task.isCancelled,
-            isImporting: false
-        )
-        try repository.upsertBatch(batch)
+        // The final batch state uses the same cancellation gate as material publication.
+        // If cancellation wins before this commit, publish a cancelled state instead.
+        let completed = try cancellation.performIfNotCancelled {
+            batch.status = ImportBatchStateDeriver.derive(
+                requestedItemCount: selections.count,
+                outcomes: outcomes,
+                isCancelled: false,
+                isImporting: false
+            )
+            try repository.upsertBatch(batch)
+        }
+        if !completed {
+            batch.status = ImportBatchStatus.cancelled
+            try repository.upsertBatch(batch)
+        }
+
         return ImportBatchResult(
             batch: batch,
             materials: committedMaterials,
             issues: committedIssues
+        )
+    }
+
+    private func cancelledMaterial(
+        id: UUID,
+        batchID: UUID,
+        index: Int,
+        createdAtMilliseconds: Int64,
+        selection: DocumentSelection
+    ) -> ImportedMaterialRecord {
+        ImportedMaterialRecord(
+            id: id,
+            batchID: batchID,
+            selectionIndex: index,
+            createdAtMilliseconds: createdAtMilliseconds,
+            safeDisplayName: SafeDisplayName.normalize(selection.displayName),
+            declaredExtension: selection.declaredExtension,
+            byteCount: 0,
+            sha256: nil,
+            stagedObjectID: nil,
+            transferStatus: .cancelled,
+            inspectionStatus: .notStarted
         )
     }
 
