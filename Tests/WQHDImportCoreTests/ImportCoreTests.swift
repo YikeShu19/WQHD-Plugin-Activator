@@ -515,7 +515,7 @@ extension ImportCoreTests {
         let orphan = root.appendingPathComponent("objects").appendingPathComponent(orphanID.uuidString.lowercased())
         XCTAssertTrue(FileManager.default.createFile(atPath: orphan.path, contents: Data([2])))
 
-        let summary = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID], minimumOrphanAge: 0)
+        let summary = try store.recoverOrphanedObjects(referencedIDsProvider: { Set([receipt.stagedObjectID]) }, minimumOrphanAge: 0)
         XCTAssertEqual(summary.removedPartialCount, 1)
         XCTAssertEqual(summary.removedOrphanCount, 1)
         let stored = try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }
@@ -2369,11 +2369,11 @@ extension ImportCoreTests {
             .appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
         XCTAssertTrue(FileManager.default.createFile(atPath: partialURL.path, contents: Data([8])))
 
-        let first = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID], minimumOrphanAge: 0)
+        let first = try store.recoverOrphanedObjects(referencedIDsProvider: { Set([receipt.stagedObjectID]) }, minimumOrphanAge: 0)
         XCTAssertEqual(first.removedPartialCount, 1)
         XCTAssertEqual(first.removedOrphanCount, 1)
 
-        let second = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID], minimumOrphanAge: 0)
+        let second = try store.recoverOrphanedObjects(referencedIDsProvider: { Set([receipt.stagedObjectID]) }, minimumOrphanAge: 0)
         XCTAssertEqual(second.removedPartialCount, 0)
         XCTAssertEqual(second.removedOrphanCount, 0)
         XCTAssertEqual(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }, bytes)
@@ -2398,7 +2398,7 @@ extension ImportCoreTests {
             contents: Data([2])
         ))
 
-        let summary = try store.recoverOrphanedObjects(referencedIDs: [referencedID], minimumOrphanAge: 0)
+        let summary = try store.recoverOrphanedObjects(referencedIDsProvider: { Set([referencedID]) }, minimumOrphanAge: 0)
         XCTAssertEqual(summary.removedPartialCount, 0)
         XCTAssertEqual(summary.removedOrphanCount, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: unknownPartial.path))
@@ -2418,7 +2418,7 @@ extension ImportCoreTests {
             .appendingPathComponent(orphanID.uuidString.lowercased())
         XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([7])))
 
-        let first = try store.recoverOrphanedObjects(referencedIDs: [])
+        let first = try store.recoverOrphanedObjects(referencedIDsProvider: { Set<UUID>() })
         XCTAssertEqual(first.removedOrphanCount, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: orphanURL.path))
 
@@ -2426,7 +2426,7 @@ extension ImportCoreTests {
             [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
             ofItemAtPath: orphanURL.path
         )
-        let second = try store.recoverOrphanedObjects(referencedIDs: [])
+        let second = try store.recoverOrphanedObjects(referencedIDsProvider: { Set<UUID>() })
         XCTAssertEqual(second.removedOrphanCount, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
     }

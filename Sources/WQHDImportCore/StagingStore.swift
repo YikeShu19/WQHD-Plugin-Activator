@@ -293,7 +293,8 @@ public final class LocalStagingStore: @unchecked Sendable {
     }
 
     /// Acquires a shared recovery barrier for one stage/inspect/manifest-commit transaction.
-    /// The caller must release it after the manifest reference is durable.
+    /// The caller must release it after manifest-reference publication succeeds. This barrier
+/// provides ordering, not a cross-resource atomic commit or fsync/power-loss guarantee.
     public func beginImportTransaction() throws -> StagingImportTransaction {
         StagingImportTransaction(lease: try acquireRecoveryBarrier(exclusive: false))
     }
@@ -301,6 +302,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     /// Compatibility entry point for callers that already captured the reference set.
     /// ImportManager and repository recovery should use the provider overload so the
     /// manifest is read only after the exclusive recovery barrier has been acquired.
+    @available(*, deprecated, message: "Use referencedIDsProvider: to read the manifest after acquiring the recovery barrier.")
     public func recoverOrphanedObjects(
         referencedIDs: Set<UUID>,
         minimumOrphanAge: TimeInterval = 24 * 60 * 60
