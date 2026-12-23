@@ -563,18 +563,11 @@ private enum CoordinatedReadLifecycleBehavior {
 }
 
 private final class CoordinatedReadLifecycleAdapter: DocumentSourceAdapter, @unchecked Sendable {
-    typealias Behavior = CoordinatedReadLifecycleBehavior
-    
-        case coordinationFailure
-        case readerFailure
-        case taskCancellation
-    }
-
-    private let behavior: Behavior
+    private let behavior: CoordinatedReadLifecycleBehavior
     private let lock = NSLock()
     private var trace: [String] = []
 
-    init(behavior: Behavior) { self.behavior = behavior }
+    init(behavior: CoordinatedReadLifecycleBehavior) { self.behavior = behavior }
 
     var events: [String] {
         lock.lock(); defer { lock.unlock() }
