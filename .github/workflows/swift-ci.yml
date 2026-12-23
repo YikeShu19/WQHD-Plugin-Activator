@@ -1,0 +1,41 @@
+name: Swift Linux validation
+
+on:
+  push:
+    branches:
+      - work/p2-mvp1-import
+    paths:
+      - "Package.swift"
+      - "Sources/**/*.swift"
+      - "Tests/**/*.swift"
+      - ".github/workflows/swift-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wqhd-p2-import-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Debug and Release validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Swift 6.2.1
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.2.1"
+
+      - name: Run Debug XCTest suite
+        run: swift test -c debug
+
+      - name: Build Release
+        run: swift build -c release
+
+      - name: Run Release XCTest suite
+        run: swift test -c release

@@ -1,0 +1,359 @@
+import Foundation
+
+public struct ImportBatchRecord: Sendable, Equatable, Codable, Identifiable {
+    public let id: UUID
+    public let createdAtMilliseconds: Int64
+    public let requestedItemCount: Int
+    public var status: ImportBatchStatus
+    public var materialIDs: [UUID]
+    public var issueIDs: [UUID]
+
+    public init(
+        id: UUID = UUID(),
+        createdAtMilliseconds: Int64,
+        requestedItemCount: Int,
+        status: ImportBatchStatus = .queued,
+        materialIDs: [UUID] = [],
+        issueIDs: [UUID] = []
+    ) {
+        self.id = id
+        self.createdAtMilliseconds = createdAtMilliseconds
+        self.requestedItemCount = requestedItemCount
+        self.status = status
+        self.materialIDs = materialIDs
+        self.issueIDs = issueIDs
+    }
+}
+
+public struct ImportedMaterialRecord: Sendable, Equatable, Codable, Identifiable {
+    public let id: UUID
+    public let batchID: UUID
+    public let selectionIndex: Int
+    public let createdAtMilliseconds: Int64
+    public let safeDisplayName: String
+    public let declaredExtension: String?
+    public let byteCount: Int64
+    public let sha256: String?
+    public let stagedObjectID: UUID?
+    public let transferStatus: TransferStatus
+    public let inspectionStatus: InspectionStatus
+
+    public init(
+        id: UUID = UUID(),
+        batchID: UUID,
+        selectionIndex: Int,
+        createdAtMilliseconds: Int64,
+        safeDisplayName: String,
+        declaredExtension: String?,
+        byteCount: Int64,
+        sha256: String?,
+        stagedObjectID: UUID?,
+        transferStatus: TransferStatus,
+        inspectionStatus: InspectionStatus
+    ) {
+        self.id = id
+        self.batchID = batchID
+        self.selectionIndex = selectionIndex
+        self.createdAtMilliseconds = createdAtMilliseconds
+        self.safeDisplayName = safeDisplayName
+        self.declaredExtension = declaredExtension
+        self.byteCount = byteCount
+        self.sha256 = sha256
+        self.stagedObjectID = stagedObjectID
+        self.transferStatus = transferStatus
+        self.inspectionStatus = inspectionStatus
+    }
+}
+
+public struct ImportIssueRecord: Sendable, Equatable, Codable, Identifiable {
+    public let id: UUID
+    public let batchID: UUID
+    public let materialID: UUID?
+    public let code: String
+    public let stage: String
+    public let message: String
+    public let retryable: Bool
+
+    public init(
+        id: UUID = UUID(),
+        batchID: UUID,
+        materialID: UUID?,
+        code: String,
+        stage: String,
+        message: String,
+        retryable: Bool
+    ) {
+        self.id = id
+        self.batchID = batchID
+        self.materialID = materialID
+        self.code = code
+        self.stage = stage
+        self.message = message
+        self.retryable = retryable
+    }
+}
+
+public struct InventorySnapshot: Sendable, Equatable, Codable {
+    public static let currentSchemaVersion = 1
+    public let schemaVersion: Int
+    public var batches: [ImportBatchRecord]
+    public var materials: [ImportedMaterialRecord]
+    public var issues: [ImportIssueRecord]
+
+    public init(
+        schemaVersion: Int = currentSchemaVersion,
+        batches: [ImportBatchRecord] = [],
+        materials: [ImportedMaterialRecord] = [],
+        issues: [ImportIssueRecord] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.batches = batches
+        self.materials = materials
+        self.issues = issues
+    }
+}
+
+public struct RemovalResult: Sendable, Equatable {
+    public let removedMaterialID: UUID
+    public let stagedObjectID: UUID?
+}
+
+public enum InventoryRepositoryError: Error, Equatable {
+    case unsupportedSchema(Int)
+    case duplicateBatchID
+    case duplicateMaterialID
+    case duplicateIssueID
+    case missingBatch
+    case invalidBatchCount
+    case invalidMaterialRecord
+    case invalidIssueRecord
+    case inconsistentReferences
+}
+
+/// Atomic snapshot replacement boundary. Implementations must leave the previous manifest intact on failure.
+public protocol InventorySnapshotCommitter: Sendable {
+    func commit(_ data: Data, to destinationURL: URL) throws
+}
+
+private struct AtomicInventorySnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
+    let fileManager: FileManager
+    func commit(_ data: Data, to destinationURL: URL) throws {
+        try data.write(to: destinationURL, options: [.atomic])
+        #if os(iOS)
+        try fileManager.setAttributes(
+            [.protectionKey: FileProtectionType.complete, .posixPermissions: 0o600],
+            ofItemAtPath: destinationURL.path
+        )
+        #else
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
+        #endif
+    }
+}
+
+public protocol InventoryRepository: Sendable {
+    func loadSnapshot() throws -> InventorySnapshot
+    func upsertBatch(_ batch: ImportBatchRecord) throws
+    func commitMaterial(_ material: ImportedMaterialRecord) throws
+    func commitIssue(_ issue: ImportIssueRecord) throws
+    func removeMaterial(id: UUID) throws -> RemovalResult
+    func referencedStagedObjectIDs() throws -> Set<UUID>
+}
+
+/// Synchronous repository. Callers must serialize mutations (ImportManager is the intended owner).
+public final class JSONInventoryRepository: InventoryRepository, @unchecked Sendable {
+    private let directoryURL: URL
+    private let manifestURL: URL
+    private let fileManager: FileManager
+    private let snapshotCommitter: any InventorySnapshotCommitter
+
+    public init(
+        directoryURL: URL,
+        fileManager: FileManager = .default,
+        snapshotCommitter: (any InventorySnapshotCommitter)? = nil
+    ) throws {
+        self.directoryURL = directoryURL
+        self.manifestURL = directoryURL.appendingPathComponent("inventory-v1.json")
+        self.fileManager = fileManager
+        self.snapshotCommitter = snapshotCommitter ?? AtomicInventorySnapshotCommitter(fileManager: fileManager)
+        try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        if !fileManager.fileExists(atPath: manifestURL.path) {
+            try write(InventorySnapshot(), to: manifestURL)
+        }
+    }
+
+    public func loadSnapshot() throws -> InventorySnapshot {
+        let data = try Data(contentsOf: manifestURL)
+        let snapshot = try JSONDecoder().decode(InventorySnapshot.self, from: data)
+        guard snapshot.schemaVersion == InventorySnapshot.currentSchemaVersion else {
+            throw InventoryRepositoryError.unsupportedSchema(snapshot.schemaVersion)
+        }
+        try Self.validate(snapshot)
+        return snapshot
+    }
+
+    public func upsertBatch(_ batch: ImportBatchRecord) throws {
+        var snapshot = try loadSnapshot()
+        guard batch.requestedItemCount >= 0, batch.createdAtMilliseconds >= 0 else {
+            throw InventoryRepositoryError.invalidBatchCount
+        }
+        if let index = snapshot.batches.firstIndex(where: { $0.id == batch.id }) {
+            snapshot.batches[index] = batch
+        } else {
+            snapshot.batches.append(batch)
+        }
+        try writeValidated(snapshot, to: manifestURL)
+    }
+
+    public func commitMaterial(_ material: ImportedMaterialRecord) throws {
+        var snapshot = try loadSnapshot()
+        guard snapshot.batches.contains(where: { $0.id == material.batchID }) else {
+            throw InventoryRepositoryError.missingBatch
+        }
+        guard !snapshot.materials.contains(where: { $0.id == material.id }) else {
+            throw InventoryRepositoryError.duplicateMaterialID
+        }
+        try Self.validate(material)
+        snapshot.materials.append(material)
+        if let index = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) {
+            snapshot.batches[index].materialIDs.append(material.id)
+        }
+        try writeValidated(snapshot, to: manifestURL)
+    }
+
+    public func commitIssue(_ issue: ImportIssueRecord) throws {
+        var snapshot = try loadSnapshot()
+        guard snapshot.batches.contains(where: { $0.id == issue.batchID }) else {
+            throw InventoryRepositoryError.missingBatch
+        }
+        guard !snapshot.issues.contains(where: { $0.id == issue.id }) else {
+            throw InventoryRepositoryError.duplicateIssueID
+        }
+        guard !issue.code.isEmpty, issue.code.utf8.count <= 128,
+              !issue.stage.isEmpty, issue.stage.utf8.count <= 32,
+              !issue.message.isEmpty, issue.message.unicodeScalars.count <= 512 else {
+            throw InventoryRepositoryError.invalidIssueRecord
+        }
+        snapshot.issues.append(issue)
+        if let index = snapshot.batches.firstIndex(where: { $0.id == issue.batchID }) {
+            snapshot.batches[index].issueIDs.append(issue.id)
+        }
+        try writeValidated(snapshot, to: manifestURL)
+    }
+
+    public func removeMaterial(id: UUID) throws -> RemovalResult {
+        var snapshot = try loadSnapshot()
+        guard let index = snapshot.materials.firstIndex(where: { $0.id == id }) else {
+            throw InventoryRepositoryError.inconsistentReferences
+        }
+        let material = snapshot.materials.remove(at: index)
+        if let batchIndex = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) {
+            snapshot.batches[batchIndex].materialIDs.removeAll { $0 == id }
+        }
+        try writeValidated(snapshot, to: manifestURL)
+        return RemovalResult(removedMaterialID: id, stagedObjectID: material.stagedObjectID)
+    }
+
+    public func referencedStagedObjectIDs() throws -> Set<UUID> {
+        Set(try loadSnapshot().materials.compactMap { material in
+            material.transferStatus == .staged ? material.stagedObjectID : nil
+        })
+    }
+
+    public func recoverStagingStore(_ store: LocalStagingStore) throws -> RecoverySummary {
+        try store.recoverOrphanedObjects(referencedIDs: referencedStagedObjectIDs())
+    }
+
+    private static func validate(_ material: ImportedMaterialRecord) throws {
+        guard material.selectionIndex >= 0,
+              material.createdAtMilliseconds >= 0,
+              !material.safeDisplayName.isEmpty,
+              material.safeDisplayName.unicodeScalars.count <= 256,
+              material.byteCount >= 0 else {
+            throw InventoryRepositoryError.invalidMaterialRecord
+        }
+        if material.transferStatus == .staged {
+            guard material.byteCount > 0,
+                  let digest = material.sha256,
+                  digest.count == 64,
+                  digest.allSatisfy({ $0.isHexDigit }),
+                  material.stagedObjectID != nil else {
+                throw InventoryRepositoryError.invalidMaterialRecord
+            }
+        } else if material.stagedObjectID != nil {
+            throw InventoryRepositoryError.invalidMaterialRecord
+        }
+    }
+
+    private static func validate(_ snapshot: InventorySnapshot) throws {
+        guard snapshot.schemaVersion == InventorySnapshot.currentSchemaVersion else {
+            throw InventoryRepositoryError.unsupportedSchema(snapshot.schemaVersion)
+        }
+        guard Set(snapshot.batches.map(\.id)).count == snapshot.batches.count else {
+            throw InventoryRepositoryError.duplicateBatchID
+        }
+        guard Set(snapshot.materials.map(\.id)).count == snapshot.materials.count else {
+            throw InventoryRepositoryError.duplicateMaterialID
+        }
+        guard Set(snapshot.issues.map(\.id)).count == snapshot.issues.count else {
+            throw InventoryRepositoryError.duplicateIssueID
+        }
+        let batchIDs = Set(snapshot.batches.map(\.id))
+        guard snapshot.materials.allSatisfy({ batchIDs.contains($0.batchID) }),
+              snapshot.issues.allSatisfy({ batchIDs.contains($0.batchID) }) else {
+            throw InventoryRepositoryError.missingBatch
+        }
+        for material in snapshot.materials { try validate(material) }
+        guard snapshot.issues.allSatisfy({
+            !$0.code.isEmpty && $0.code.utf8.count <= 128 &&
+            !$0.stage.isEmpty && $0.stage.utf8.count <= 32 &&
+            !$0.message.isEmpty && $0.message.unicodeScalars.count <= 512
+        }) else { throw InventoryRepositoryError.invalidIssueRecord }
+        let materialByID = Dictionary(uniqueKeysWithValues: snapshot.materials.map { ($0.id, $0) })
+        let issueByID = Dictionary(uniqueKeysWithValues: snapshot.issues.map { ($0.id, $0) })
+        for batch in snapshot.batches {
+            guard batch.requestedItemCount >= 0, batch.createdAtMilliseconds >= 0,
+                  Set(batch.materialIDs).count == batch.materialIDs.count,
+                  Set(batch.issueIDs).count == batch.issueIDs.count,
+                  batch.materialIDs.allSatisfy({ materialByID[$0]?.batchID == batch.id }),
+                  batch.issueIDs.allSatisfy({ issueByID[$0]?.batchID == batch.id }) else {
+                throw InventoryRepositoryError.inconsistentReferences
+            }
+        }
+        guard snapshot.materials.allSatisfy({ material in
+            snapshot.batches.first(where: { $0.id == material.batchID })?.materialIDs.contains(material.id) == true
+        }), snapshot.issues.allSatisfy({ issue in
+            snapshot.batches.first(where: { $0.id == issue.batchID })?.issueIDs.contains(issue.id) == true
+        }) else {
+            throw InventoryRepositoryError.inconsistentReferences
+        }
+    }
+
+    private func writeValidated(_ snapshot: InventorySnapshot, to url: URL) throws {
+        try Self.validate(snapshot)
+        var ordered = snapshot
+        ordered.batches.sort {
+            if $0.createdAtMilliseconds != $1.createdAtMilliseconds {
+                return $0.createdAtMilliseconds < $1.createdAtMilliseconds
+            }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        ordered.materials.sort {
+            if $0.createdAtMilliseconds != $1.createdAtMilliseconds {
+                return $0.createdAtMilliseconds < $1.createdAtMilliseconds
+            }
+            if $0.batchID != $1.batchID {
+                return $0.batchID.uuidString < $1.batchID.uuidString
+            }
+            return $0.selectionIndex < $1.selectionIndex
+        }
+        ordered.issues.sort { $0.id.uuidString < $1.id.uuidString }
+        try write(ordered, to: url)
+    }
+
+    private func write(_ snapshot: InventorySnapshot, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(snapshot)
+        try snapshotCommitter.commit(data, to: url)
+    }
+}

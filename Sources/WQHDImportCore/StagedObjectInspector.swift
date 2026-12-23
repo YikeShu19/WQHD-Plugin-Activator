@@ -1,0 +1,53 @@
+import Foundation
+import WQHDCoreByteViewPrototype
+
+/// Connects a private staged object to the ByteView-based P1 parser.
+/// The staged file is exposed only as a read-only Data value inside the synchronous closure.
+public struct StagedObjectInspector: StagedMaterialInspector, Sendable {
+    private let stagingStore: LocalStagingStore
+    private let parser: StaticInspector
+
+    public init(stagingStore: LocalStagingStore, parser: StaticInspector = StaticInspector()) {
+        self.stagingStore = stagingStore
+        self.parser = parser
+    }
+
+    public func inspectReport(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) throws -> InspectionReport {
+        try stagingStore.withVerifiedReadOnlyData(
+            objectID: objectID,
+            expectedByteCount: expectedByteCount,
+            expectedSHA256: expectedSHA256
+        ) { data in
+            try parser.inspect(data: data, fileName: fileName)
+        }
+    }
+
+    public func inspect(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) throws -> InspectionStatus {
+        do {
+            let report = try inspectReport(
+                objectID: objectID,
+                fileName: fileName,
+                expectedByteCount: expectedByteCount,
+                expectedSHA256: expectedSHA256
+            )
+            return report.kind == .unknown ? .unsupported : .ready
+        } catch let error as StaticInspectionError {
+            switch error {
+            case .truncated: return .truncated
+            case .malformed: return .malformed
+            case .unsupported: return .unsupported
+            case .inputTooLarge: return .failed
+            }
+        }
+    }
+}

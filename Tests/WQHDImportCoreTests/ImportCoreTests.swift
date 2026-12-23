@@ -1,0 +1,1793 @@
+import XCTest
+@testable import WQHDImportCore
+
+final class ImportCoreTests: XCTestCase {
+    private func policy(
+        maxSingle: Int64 = 64,
+        maxItems: Int = 3,
+        maxBatch: Int64 = 100,
+        reserve: Int64 = 10,
+        chunk: Int = 4096,
+        concurrency: Int = 1
+    ) -> ImportPolicy {
+        ImportPolicy(
+            version: 1,
+            maxSingleItemBytes: maxSingle,
+            maxBatchItems: maxItems,
+            maxBatchBytes: maxBatch,
+            minimumFreeSpaceReserveBytes: reserve,
+            copyChunkBytes: chunk,
+            maxConcurrentCopies: concurrency
+        )
+    }
+
+    func testRecommendedDraftIsValidButClearlyProposal() throws {
+        XCTAssertNoThrow(try ImportPolicy.recommendedDraft.validate())
+        XCTAssertEqual(ImportPolicy.recommendedDraft.maxBatchItems, 16)
+        XCTAssertEqual(ImportPolicy.recommendedDraft.maxBatchBytes, 256 * 1024 * 1024)
+    }
+
+    func testSingleItemLimitCannotExceedP1Limit() {
+        let p = policy(maxSingle: ImportPolicy.p1MaximumSingleItemBytes + 1)
+        XCTAssertThrowsError(try p.validate()) {
+            XCTAssertEqual($0 as? ImportPolicyError, .invalidSingleItemLimit)
+        }
+    }
+
+    func testChunkSizeMustBeBounded() {
+        XCTAssertThrowsError(try policy(chunk: 1024).validate())
+        XCTAssertNoThrow(try policy(chunk: 4096).validate())
+    }
+
+    func testOnlyOneConcurrentCopyIsAllowed() {
+        XCTAssertThrowsError(try policy(concurrency: 2).validate()) {
+            XCTAssertEqual($0 as? ImportPolicyError, .concurrentCopyMustBeOne)
+        }
+    }
+
+    func testBatchBudgetExactLimitsAndCommit() throws {
+        var budget = try BatchBudget(policy: policy(maxSingle: 10, maxBatch: 15))
+        try budget.beginItem()
+        try budget.consume(10)
+        try budget.finishItem()
+        XCTAssertEqual(budget.committedBytes, 10)
+        try budget.beginItem()
+        try budget.consume(5)
+        try budget.finishItem()
+        XCTAssertEqual(budget.committedBytes, 15)
+    }
+
+    func testSingleItemLimitExceeded() throws {
+        var budget = try BatchBudget(policy: policy(maxSingle: 10, maxBatch: 20))
+        try budget.beginItem()
+        XCTAssertThrowsError(try budget.consume(11)) {
+            XCTAssertEqual($0 as? ImportBudgetError, .singleItemLimitExceeded)
+        }
+    }
+
+    func testBatchByteLimitExceeded() throws {
+        var budget = try BatchBudget(policy: policy(maxSingle: 20, maxBatch: 12))
+        try budget.beginItem()
+        try budget.consume(8)
+        try budget.finishItem()
+        try budget.beginItem()
+        XCTAssertThrowsError(try budget.consume(5)) {
+            XCTAssertEqual($0 as? ImportBudgetError, .batchByteLimitExceeded)
+        }
+    }
+
+    func testAbortedPartialReleasesBytesButNotSelectionCount() throws {
+        var budget = try BatchBudget(policy: policy(maxSingle: 20, maxItems: 2, maxBatch: 20))
+        try budget.beginItem()
+        try budget.consume(10)
+        budget.abortCurrentItem()
+        XCTAssertEqual(budget.committedBytes, 0)
+        XCTAssertEqual(budget.selectedItemCount, 1)
+        try budget.beginItem()
+        XCTAssertThrowsError(try budget.beginItem())
+    }
+
+    func testConcurrentItemCannotBegin() throws {
+        var budget = try BatchBudget(policy: policy())
+        try budget.beginItem()
+        XCTAssertThrowsError(try budget.beginItem()) {
+            XCTAssertEqual($0 as? ImportBudgetError, .itemAlreadyInProgress)
+        }
+    }
+
+    func testNegativeByteCountsRejected() throws {
+        var budget = try BatchBudget(policy: policy())
+        try budget.beginItem()
+        XCTAssertThrowsError(try budget.consume(-1)) {
+            XCTAssertEqual($0 as? ImportBudgetError, .invalidByteCount)
+        }
+    }
+
+    func testCapacityGateAtExactReserveBoundary() {
+        XCTAssertNoThrow(try StorageCapacityGate.validate(
+            availableBytes: 100, expectedWriteBytes: 90, reserveBytes: 10
+        ))
+        XCTAssertThrowsError(try StorageCapacityGate.validate(
+            availableBytes: 99, expectedWriteBytes: 90, reserveBytes: 10
+        ))
+    }
+
+    func testCapacityGateFailsClosedWhenUnavailable() {
+        XCTAssertThrowsError(try StorageCapacityGate.validate(
+            availableBytes: nil, expectedWriteBytes: 0, reserveBytes: 0
+        )) {
+            XCTAssertEqual($0 as? ImportBudgetError, .capacityUnavailable)
+        }
+    }
+
+    func testDisplayNameRemovesControlsSeparatorsAndBidiOverrides() {
+        let name = SafeDisplayName.normalize("a/b\\c\u{202E}d\u{0000}")
+        XCTAssertEqual(name, "abcd")
+    }
+
+    func testDisplayNameBoundsUnicodeScalarsAndHasFallback() {
+        XCTAssertEqual(SafeDisplayName.normalize(String(repeating: "界", count: 300)).unicodeScalars.count, 256)
+        XCTAssertEqual(SafeDisplayName.normalize("\u{0000}\n"), "未命名文件")
+    }
+
+    func testDisplayNameTruncationPreservesCompleteExtendedGraphemeClusters() {
+        let familyEmoji = "👩‍👩‍👧‍👦"
+        let raw = "A\(familyEmoji)B"
+        let exactBudget = 1 + familyEmoji.unicodeScalars.count
+
+        let exact = SafeDisplayName.normalize(raw, maximumScalars: exactBudget)
+        XCTAssertEqual(exact, "A\(familyEmoji)")
+        XCTAssertEqual(exact.unicodeScalars.count, exactBudget)
+        XCTAssertEqual(SafeDisplayName.normalize(exact, maximumScalars: exactBudget), exact)
+
+        let insufficient = SafeDisplayName.normalize(raw, maximumScalars: exactBudget - 1)
+        XCTAssertEqual(insufficient, "A")
+
+        let combiningCluster = "a\u{0338}"
+        let combined = SafeDisplayName.normalize("X\(combiningCluster)Y", maximumScalars: 3)
+        XCTAssertEqual(combined, "X\(combiningCluster)")
+        XCTAssertEqual(combined.unicodeScalars.count, 3)
+
+        let decomposed = "e\u{0301}"
+        XCTAssertEqual(SafeDisplayName.normalize(decomposed), "é")
+        XCTAssertEqual(
+            SafeDisplayName.normalize(SafeDisplayName.normalize(decomposed)),
+            "é"
+        )
+    }
+
+    func testBatchStateDerivation() {
+        let clean = MaterialOutcome(transfer: .staged, inspection: .ready)
+        let unknown = MaterialOutcome(transfer: .staged, inspection: .unsupported)
+        let failed = MaterialOutcome(transfer: .failed, inspection: .notStarted)
+        XCTAssertEqual(ImportBatchStateDeriver.derive(
+            requestedItemCount: 1, outcomes: [clean], isCancelled: false, isImporting: false
+        ), .completed)
+        XCTAssertEqual(ImportBatchStateDeriver.derive(
+            requestedItemCount: 2, outcomes: [clean, unknown], isCancelled: false, isImporting: false
+        ), .completedWithIssues)
+        XCTAssertEqual(ImportBatchStateDeriver.derive(
+            requestedItemCount: 1, outcomes: [failed], isCancelled: false, isImporting: false
+        ), .failed)
+        XCTAssertEqual(ImportBatchStateDeriver.derive(
+            requestedItemCount: 2, outcomes: [clean], isCancelled: false, isImporting: false
+        ), .importing)
+        XCTAssertEqual(ImportBatchStateDeriver.derive(
+            requestedItemCount: 1, outcomes: [clean], isCancelled: true, isImporting: false
+        ), .cancelled)
+    }
+
+    func testInventoryOrderingIsDeterministic() {
+        let a = InventorySortKey(createdAtMilliseconds: 10, batchID: "a", selectionIndex: 1)
+        let b = InventorySortKey(createdAtMilliseconds: 10, batchID: "b", selectionIndex: 0)
+        let c = InventorySortKey(createdAtMilliseconds: 10, batchID: "b", selectionIndex: 2)
+        XCTAssertTrue(InventoryOrdering.lessThan(a, b))
+        XCTAssertTrue(InventoryOrdering.lessThan(b, c))
+        XCTAssertFalse(InventoryOrdering.lessThan(c, b))
+    }
+}
+
+private struct FixedCapacityProvider: StorageCapacityProvider {
+    let capacity: Int64?
+    func availableBytes() throws -> Int64? { capacity }
+}
+
+private final class TestDigestSession: DigestSession {
+    private var state: UInt64 = 14_695_981_039_346_656_037
+    private var shouldFail: Bool
+
+    init(shouldFail: Bool = false) { self.shouldFail = shouldFail }
+
+    func update(_ data: Data) throws {
+        if shouldFail { throw TestFailure.injectedDigestFailure }
+        for byte in data {
+            state ^= UInt64(byte)
+            state = state &* 1_099_511_628_211
+        }
+    }
+
+    func finalizeHexDigest() throws -> String {
+        if shouldFail { throw TestFailure.injectedDigestFailure }
+        // Test-only deterministic 64-hex output; not SHA-256.
+        return String(repeating: String(format: "%016llx", state), count: 4)
+    }
+}
+
+private struct TestDigestFactory: DigestFactory {
+    let shouldFail: Bool
+    func makeSession() -> any DigestSession { TestDigestSession(shouldFail: shouldFail) }
+}
+
+private final class ChunkReader: CoordinatedByteReader {
+    private let chunks: [Data]
+    private var index = 0
+    private let failAtIndex: Int?
+
+    init(data: Data, chunkSize: Int, failAtIndex: Int? = nil) {
+        self.chunks = stride(from: 0, to: data.count, by: chunkSize).map { offset in
+            data.subdata(in: offset..<min(offset + chunkSize, data.count))
+        }
+        self.failAtIndex = failAtIndex
+    }
+
+    func read(maxBytes: Int) throws -> Data? {
+        if index == failAtIndex { throw TestFailure.injectedReadFailure }
+        guard index < chunks.count else { return nil }
+        let chunk = chunks[index]
+        index += 1
+        return chunk
+    }
+}
+
+
+private final class GeneratedChunkReader: CoordinatedByteReader {
+    private var remaining: Int64
+    private let byte: UInt8
+
+    init(totalBytes: Int64, byte: UInt8 = 0) {
+        self.remaining = totalBytes
+        self.byte = byte
+    }
+
+    func read(maxBytes: Int) throws -> Data? {
+        guard remaining > 0 else { return nil }
+        let count = Int(min(remaining, Int64(maxBytes)))
+        remaining -= Int64(count)
+        return Data(repeating: byte, count: count)
+    }
+}
+
+private final class CountingDigestSession: DigestSession {
+    private var total: UInt64 = 0
+    func update(_ data: Data) throws { total &+= UInt64(data.count) }
+    func finalizeHexDigest() throws -> String {
+        String(repeating: String(format: "%016llx", total), count: 4)
+    }
+}
+
+private struct CountingDigestFactory: DigestFactory {
+    func makeSession() -> any DigestSession { CountingDigestSession() }
+}
+
+private final class GeneratedDocumentSourceAdapter: DocumentSourceAdapter, Sendable {
+    private let sizes: [UUID: Int64]
+    init(sizes: [UUID: Int64]) { self.sizes = sizes }
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        guard let size = sizes[selection.id] else { throw DocumentSourceAccessError.selectionUnavailable }
+        return try body(GeneratedChunkReader(totalBytes: size))
+    }
+}
+
+private final class ConcurrencyTrackingDocumentSourceAdapter: DocumentSourceAdapter, @unchecked Sendable {
+    private let sources: [UUID: Data]
+    private let lock = NSLock()
+    private var activeReads = 0
+    private var maximumActiveReads = 0
+    private var startedIDs: [UUID] = []
+    private var completedIDs: [UUID] = []
+
+    init(sources: [UUID: Data]) { self.sources = sources }
+
+    var maximumObservedActiveReads: Int {
+        lock.lock(); defer { lock.unlock() }
+        return maximumActiveReads
+    }
+
+    var startedSelectionIDs: [UUID] {
+        lock.lock(); defer { lock.unlock() }
+        return startedIDs
+    }
+
+    var completedSelectionIDs: [UUID] {
+        lock.lock(); defer { lock.unlock() }
+        return completedIDs
+    }
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        guard let data = sources[selection.id] else {
+            throw DocumentSourceAccessError.selectionUnavailable
+        }
+        lock.lock()
+        activeReads += 1
+        maximumActiveReads = max(maximumActiveReads, activeReads)
+        startedIDs.append(selection.id)
+        lock.unlock()
+        defer {
+            lock.lock()
+            activeReads -= 1
+            completedIDs.append(selection.id)
+            lock.unlock()
+        }
+        return try body(ChunkReader(data: data, chunkSize: 1024))
+    }
+}
+
+private enum TestFailure: Error {
+    case injectedDigestFailure
+    case injectedReadFailure
+    case injectedCommitFailure
+}
+
+private final class OversizedChunkReader: CoordinatedByteReader {
+    private var emitted = false
+    func read(maxBytes: Int) throws -> Data? {
+        guard !emitted else { return nil }
+        emitted = true
+        return Data(repeating: 1, count: maxBytes + 1)
+    }
+}
+
+extension ImportCoreTests {
+    private func makeStore(
+        at root: URL,
+        capacity: Int64? = 10_000_000,
+        digestFailure: Bool = false
+    ) throws -> LocalStagingStore {
+        try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: FixedCapacityProvider(capacity: capacity),
+            digestFactory: TestDigestFactory(shouldFail: digestFailure)
+        )
+    }
+
+    private func testPolicy(single: Int64 = 64, batch: Int64 = 100, reserve: Int64 = 10) -> ImportPolicy {
+        ImportPolicy(
+            version: 1,
+            maxSingleItemBytes: single,
+            maxBatchItems: 3,
+            maxBatchBytes: batch,
+            minimumFreeSpaceReserveBytes: reserve,
+            copyChunkBytes: 4096,
+            maxConcurrentCopies: 1
+        )
+    }
+
+    func testStagingStoreCopiesChunksAndReturnsOpaqueObjectID() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data((0..<9000).map { UInt8($0 % 251) })
+        let reader = ChunkReader(data: data, chunkSize: 2048)
+        var budget = try BatchBudget(policy: testPolicy(single: 12_000, batch: 12_000))
+
+        let receipt = try store.stage(
+            from: reader, expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 12_000, batch: 12_000), budget: &budget
+        )
+        XCTAssertEqual(receipt.byteCount, Int64(data.count))
+        XCTAssertEqual(receipt.sha256.count, 64)
+        let stored = try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }
+        XCTAssertEqual(stored, data)
+        XCTAssertEqual(budget.committedBytes, Int64(data.count))
+        XCTAssertFalse(root.path.contains(receipt.stagedObjectID.uuidString))
+    }
+
+    func testStagingStoreRejectsEmptyInputAndCleansPartial() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        var budget = try BatchBudget(policy: testPolicy())
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: Data(), chunkSize: 4096), expectedSourceBytes: 0,
+            policy: testPolicy(), budget: &budget
+        ))
+        let files = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        XCTAssertTrue(files.isEmpty)
+        XCTAssertEqual(budget.committedBytes, 0)
+        XCTAssertNil(budget.currentItemBytes)
+    }
+
+    func testStagingStoreDigestFailureDoesNotCommitObject() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root, digestFailure: true)
+        let data = Data(repeating: 7, count: 5000)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        ))
+        let objects = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path)
+        let partials = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        XCTAssertTrue(objects.isEmpty)
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertEqual(budget.committedBytes, 0)
+    }
+
+    func testStagingStoreSourceLengthMismatchCleansPartial() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data(repeating: 1, count: 5000)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: 4999,
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        ))
+        let objects = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path)
+        let partials = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        XCTAssertTrue(objects.isEmpty)
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertEqual(budget.committedBytes, 0)
+    }
+
+    func testStagingStoreRejectsReaderChunkLargerThanRequestedMaximum() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        XCTAssertThrowsError(try store.stage(
+            from: OversizedChunkReader(), expectedSourceBytes: nil,
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        ))
+        let partials = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertEqual(budget.committedBytes, 0)
+    }
+
+    func testStagingStorePreflightsKnownFileSizeAgainstReserve() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root, capacity: 100)
+        var budget = try BatchBudget(policy: testPolicy(single: 80, batch: 80, reserve: 30))
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: Data(repeating: 1, count: 80), chunkSize: 4096),
+            expectedSourceBytes: 80,
+            policy: testPolicy(single: 80, batch: 80, reserve: 30), budget: &budget
+        ))
+        let partials = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertEqual(budget.selectedItemCount, 0)
+    }
+
+    func testStagingStoreFailsClosedOnUnknownCapacity() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root, capacity: nil)
+        let data = Data(repeating: 2, count: 4096)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        ))
+        let objects = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path)
+        XCTAssertTrue(objects.isEmpty)
+    }
+
+    func testStagingStoreStopsAtSingleItemLimit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data(repeating: 3, count: 100)
+        var budget = try BatchBudget(policy: testPolicy(single: 64, batch: 100))
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: data, chunkSize: 32), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 64, batch: 100), budget: &budget
+        ))
+        let objects = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path)
+        let partials = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        XCTAssertTrue(objects.isEmpty)
+        XCTAssertTrue(partials.isEmpty)
+    }
+
+    func testRecoveryRemovesPartialsAndUnreferencedObjects() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data(repeating: 4, count: 4096)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        )
+        let temp = root.appendingPathComponent("tmp").appendingPathComponent("crash.partial")
+        XCTAssertTrue(FileManager.default.createFile(atPath: temp.path, contents: Data([1])))
+        let orphanID = UUID()
+        let orphan = root.appendingPathComponent("objects").appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphan.path, contents: Data([2])))
+
+        let summary = try store.recoverOrphanedObjects(referencedIDs: [receipt.stagedObjectID])
+        XCTAssertEqual(summary.removedPartialCount, 1)
+        XCTAssertEqual(summary.removedOrphanCount, 1)
+        let stored = try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }
+        XCTAssertEqual(stored, data)
+    }
+
+    func testStagingStoreReadInterruptionCleansPartialAndReleasesBudget() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data(repeating: 9, count: 9000)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096, failAtIndex: 1),
+            expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        ))
+        let objects = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path)
+        let partials = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        XCTAssertTrue(objects.isEmpty)
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertEqual(budget.committedBytes, 0)
+        XCTAssertNil(budget.currentItemBytes)
+    }
+
+    func testRemoveOnlyDeletesSelectedStagedObject() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data(repeating: 5, count: 4096)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        )
+        try store.remove(objectID: receipt.stagedObjectID)
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 })
+        XCTAssertNoThrow(try store.remove(objectID: receipt.stagedObjectID))
+    }
+}
+
+
+private final class FakeDocumentSourceAdapter: DocumentSourceAdapter, @unchecked Sendable {
+    private let sources: [UUID: Data]
+    private let accessAllowed: Bool
+    private let lock = NSLock()
+    private var starts = 0
+    private var stops = 0
+    var startCount: Int { lock.lock(); defer { lock.unlock() }; return starts }
+    var stopCount: Int { lock.lock(); defer { lock.unlock() }; return stops }
+
+    init(sources: [UUID: Data], accessAllowed: Bool = true) {
+        self.sources = sources
+        self.accessAllowed = accessAllowed
+    }
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        guard accessAllowed else { throw DocumentSourceAccessError.accessDenied }
+        guard let data = sources[selection.id] else {
+            throw DocumentSourceAccessError.selectionUnavailable
+        }
+        lock.lock(); starts += 1; lock.unlock()
+        defer { lock.lock(); stops += 1; lock.unlock() }
+        return try body(ChunkReader(data: data, chunkSize: 1024))
+    }
+}
+
+extension ImportCoreTests {
+    func testDocumentSourceAdapterReleasesScopeWhenBodySucceeds() throws {
+        let selection = DocumentSelection(displayName: "plugin.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])])
+        let count = try adapter.withCoordinatedRead(selection: selection) { reader in
+            var total = 0
+            while let data = try reader.read(maxBytes: 2) { total += data.count }
+            return total
+        }
+        XCTAssertEqual(count, 4)
+        XCTAssertEqual(adapter.startCount, 1)
+        XCTAssertEqual(adapter.stopCount, 1)
+    }
+
+    func testDocumentSourceAdapterReleasesScopeWhenBodyThrows() {
+        let selection = DocumentSelection(displayName: "plugin.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])])
+        XCTAssertThrowsError(try adapter.withCoordinatedRead(selection: selection) { _ in
+            throw TestFailure.injectedReadFailure
+        })
+        XCTAssertEqual(adapter.startCount, 1)
+        XCTAssertEqual(adapter.stopCount, 1)
+    }
+
+    func testDocumentSourceAdapterDenialDoesNotOpenScope() {
+        let selection = DocumentSelection(displayName: "plugin.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])], accessAllowed: false)
+        XCTAssertThrowsError(try adapter.withCoordinatedRead(selection: selection) { _ in true })
+        XCTAssertEqual(adapter.startCount, 0)
+        XCTAssertEqual(adapter.stopCount, 0)
+    }
+
+    func testJSONInventoryRepositoryPersistsAndReloadsSnapshot() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 1)
+        try repository.upsertBatch(batch)
+        let material = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 11,
+            safeDisplayName: "demo.dylib", declaredExtension: "dylib", byteCount: 4,
+            sha256: String(repeating: "a", count: 64), stagedObjectID: UUID(),
+            transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        try repository.commitMaterial(material)
+        let reopened = try JSONInventoryRepository(directoryURL: root)
+        let snapshot = try reopened.loadSnapshot()
+        XCTAssertEqual(snapshot.batches.count, 1)
+        XCTAssertEqual(snapshot.materials, [material])
+        XCTAssertEqual(snapshot.batches[0].materialIDs, [material.id])
+    }
+
+    func testJSONInventoryRepositoryRejectsUnsupportedSchemaWithoutOverwriting() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let manifest = root.appendingPathComponent("inventory-v1.json")
+        let unsupported = Data("{\"schemaVersion\":999,\"batches\":[],\"materials\":[],\"issues\":[]}".utf8)
+        try unsupported.write(to: manifest, options: [.atomic])
+        XCTAssertThrowsError(try repository.loadSnapshot()) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .unsupportedSchema(999))
+        }
+        XCTAssertEqual(try Data(contentsOf: manifest), unsupported)
+    }
+
+    func testJSONInventoryRepositoryRejectsStagedMaterialWithoutDigestOrObject() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        try repository.upsertBatch(batch)
+        let invalid = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 2,
+            safeDisplayName: "bad.bin", declaredExtension: nil, byteCount: 3,
+            sha256: nil, stagedObjectID: nil, transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        XCTAssertThrowsError(try repository.commitMaterial(invalid)) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .invalidMaterialRecord)
+        }
+        XCTAssertTrue(try repository.loadSnapshot().materials.isEmpty)
+    }
+
+    func testJSONInventoryRepositoryRemovalReturnsObjectIDAndDropsReference() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        try repository.upsertBatch(batch)
+        let objectID = UUID()
+        let material = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 2,
+            safeDisplayName: "remove.bin", declaredExtension: nil, byteCount: 1,
+            sha256: String(repeating: "b", count: 64), stagedObjectID: objectID,
+            transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        try repository.commitMaterial(material)
+        let removed = try repository.removeMaterial(id: material.id)
+        XCTAssertEqual(removed.stagedObjectID, objectID)
+        XCTAssertFalse(try repository.referencedStagedObjectIDs().contains(objectID))
+    }
+
+    func testJSONInventoryRepositorySortsMaterialsDeterministically() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 2)
+        try repository.upsertBatch(batch)
+        func material(_ index: Int) -> ImportedMaterialRecord {
+            ImportedMaterialRecord(
+                batchID: batch.id, selectionIndex: index, createdAtMilliseconds: 2,
+                safeDisplayName: "item\(index)", declaredExtension: nil, byteCount: 1,
+                sha256: String(repeating: "c", count: 64), stagedObjectID: UUID(),
+                transferStatus: .staged, inspectionStatus: .notStarted
+            )
+        }
+        let second = material(1)
+        let first = material(0)
+        try repository.commitMaterial(second)
+        try repository.commitMaterial(first)
+        XCTAssertEqual(try repository.loadSnapshot().materials.map(\.selectionIndex), [0, 1])
+    }
+}
+
+private final class CancellingChunkReader: CoordinatedByteReader {
+    private let cancellation: ImportCancellation
+    private var emitted = false
+    init(cancellation: ImportCancellation) { self.cancellation = cancellation }
+    func read(maxBytes: Int) throws -> Data? {
+        guard !emitted else { return nil }
+        emitted = true
+        cancellation.cancel()
+        return Data(repeating: 8, count: min(maxBytes, 1024))
+    }
+}
+
+extension ImportCoreTests {
+    func testStagingStoreCancellationCleansCurrentPartial() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let cancellation = ImportCancellation()
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        XCTAssertThrowsError(try store.stage(
+            from: CancellingChunkReader(cancellation: cancellation), expectedSourceBytes: nil,
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget,
+            cancellation: cancellation
+        )) { XCTAssertEqual($0 as? StagingStoreError, .cancelled) }
+        let partials = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path)
+        let objects = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path)
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertTrue(objects.isEmpty)
+        XCTAssertEqual(budget.committedBytes, 0)
+        XCTAssertNil(budget.currentItemBytes)
+    }
+
+    func testInventoryRepositoryRecoveryKeepsReferencedObjectAndRemovesOrphan() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let data = Data(repeating: 6, count: 4096)
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        )
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        try repository.upsertBatch(batch)
+        let material = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 2,
+            safeDisplayName: "keep.bin", declaredExtension: nil, byteCount: receipt.byteCount,
+            sha256: receipt.sha256, stagedObjectID: receipt.stagedObjectID,
+            transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        try repository.commitMaterial(material)
+        let orphanID = UUID()
+        let orphanURL = root.appendingPathComponent("staging/objects").appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([1])))
+
+        let recovery = try repository.recoverStagingStore(store)
+        XCTAssertEqual(recovery.removedOrphanCount, 1)
+        XCTAssertEqual(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }, data)
+    }
+}
+
+private struct ReadyInspector: StagedMaterialInspector, Sendable {
+    func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus { .ready }
+}
+
+private final class SlowChunkReader: CoordinatedByteReader {
+    private var emitted = false
+    func read(maxBytes: Int) throws -> Data? {
+        guard !emitted else { return nil }
+        emitted = true
+        Thread.sleep(forTimeInterval: 0.15)
+        return Data(repeating: 3, count: min(maxBytes, 1024))
+    }
+}
+
+private final class SlowDocumentSourceAdapter: DocumentSourceAdapter, Sendable {
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        try body(SlowChunkReader())
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerCompletesSerialBatchAndPersistsInventory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "plugin.dylib", declaredExtension: "dylib", reportedSize: 4096)
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data(repeating: 1, count: 4096)])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+        let policy = testPolicy(single: 10_000, batch: 10_000)
+
+        let result = try await manager.importBatch(selections: [selection], policy: policy)
+        XCTAssertEqual(result.batch.status, .completed)
+        XCTAssertEqual(result.materials.count, 1)
+        XCTAssertEqual(result.materials[0].transferStatus, .staged)
+        XCTAssertEqual(adapter.startCount, 1)
+        XCTAssertEqual(adapter.stopCount, 1)
+        XCTAssertEqual(try repository.loadSnapshot().materials.count, 1)
+    }
+
+    func testImportManagerPreservesSelectionOrderAndSingleActiveCopy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selections = [
+            DocumentSelection(displayName: "first.dylib", declaredExtension: "dylib", reportedSize: 4),
+            DocumentSelection(displayName: "second.dylib", declaredExtension: "dylib", reportedSize: 4),
+            DocumentSelection(displayName: "third.dylib", declaredExtension: "dylib", reportedSize: 4)
+        ]
+        let adapter = ConcurrencyTrackingDocumentSourceAdapter(
+            sources: Dictionary(uniqueKeysWithValues: selections.enumerated().map {
+                ($0.element.id, Data(repeating: UInt8($0.offset + 1), count: 4))
+            })
+        )
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(
+            sourceAdapter: adapter, stagingStore: store,
+            repository: repository, inspector: ReadyInspector()
+        )
+
+        let result = try await manager.importBatch(
+            selections: selections, policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .completed)
+        XCTAssertEqual(result.materials.map(\.selectionIndex), [0, 1, 2])
+        XCTAssertEqual(adapter.startedSelectionIDs, selections.map(\.id))
+        XCTAssertEqual(adapter.completedSelectionIDs, selections.map(\.id))
+        XCTAssertEqual(adapter.maximumObservedActiveReads, 1)
+    }
+
+    func testConcurrentImportBatchesShareSingleActiveCopyLimit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = DocumentSelection(displayName: "batch-one.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let second = DocumentSelection(displayName: "batch-two.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let adapter = ConcurrencyTrackingDocumentSourceAdapter(sources: [
+            first.id: Data(repeating: 1, count: 4),
+            second.id: Data(repeating: 2, count: 4)
+        ])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(
+            sourceAdapter: adapter, stagingStore: store,
+            repository: repository, inspector: ReadyInspector()
+        )
+        let policy = testPolicy(single: 100, batch: 100)
+
+        async let firstResult = manager.importBatch(selections: [first], policy: policy)
+        async let secondResult = manager.importBatch(selections: [second], policy: policy)
+        let results = try await (firstResult, secondResult)
+
+        XCTAssertEqual(results.0.batch.status, .completed)
+        XCTAssertEqual(results.1.batch.status, .completed)
+        XCTAssertEqual(adapter.maximumObservedActiveReads, 1)
+        XCTAssertEqual(adapter.startedSelectionIDs.count, 2)
+        XCTAssertEqual(adapter.completedSelectionIDs.count, 2)
+    }
+
+    func testImportManagerPreservesSuccessfulItemWhenNextSelectionFails() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = DocumentSelection(displayName: "one.dylib", declaredExtension: "dylib", reportedSize: 4096)
+        let missing = DocumentSelection(displayName: "two.dylib", declaredExtension: "dylib", reportedSize: 4096)
+        let adapter = FakeDocumentSourceAdapter(sources: [first.id: Data(repeating: 2, count: 4096)])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+        let result = try await manager.importBatch(
+            selections: [first, missing], policy: testPolicy(single: 10_000, batch: 10_000)
+        )
+        XCTAssertEqual(result.batch.status, .completedWithIssues)
+        XCTAssertEqual(result.materials.filter { $0.transferStatus == .staged }.count, 1)
+        XCTAssertEqual(result.materials.filter { $0.transferStatus == .failed }.count, 1)
+        XCTAssertEqual(result.issues.count, 1)
+        XCTAssertEqual(result.issues[0].code, "source_unavailable")
+    }
+
+    func testImportManagerTaskCancellationStopsCurrentPartialCopy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "slow.dylib", declaredExtension: "dylib", reportedSize: nil)
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(
+            sourceAdapter: SlowDocumentSourceAdapter(), stagingStore: store,
+            repository: repository, inspector: ReadyInspector()
+        )
+        let policy = testPolicy(single: 10_000, batch: 10_000)
+        let task = Task {
+            try await manager.importBatch(selections: [selection], policy: policy)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        task.cancel()
+        let result = try await task.value
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.first?.transferStatus, .cancelled)
+        let partials = try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/tmp").path
+        )
+        let objects = try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/objects").path
+        )
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertTrue(objects.isEmpty)
+    }
+}
+
+#if canImport(CryptoKit)
+import CryptoKit
+
+extension ImportCoreTests {
+    func testCryptoKitSHA256KnownVector() throws {
+        let digest = SHA256DigestFactory().makeSession()
+        try digest.update(Data("abc".utf8))
+        XCTAssertEqual(
+            try digest.finalizeHexDigest(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+    }
+}
+#endif
+
+private struct FailingInspector: StagedMaterialInspector {
+    func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus {
+        throw TestFailure.injectedReadFailure
+    }
+}
+
+extension ImportCoreTests {
+    private func minimalMachO64Fixture() -> Data {
+        var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
+        for value: UInt32 in [0x0100000c, 0, 2, 0, 0, 0, 0] {
+            bytes += [
+                UInt8(value & 0xff), UInt8((value >> 8) & 0xff),
+                UInt8((value >> 16) & 0xff), UInt8((value >> 24) & 0xff)
+            ]
+        }
+        return Data(bytes)
+    }
+
+    func testStagedObjectInspectorReportsReadyForMachO() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = minimalMachO64Fixture()
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        )
+        let inspector = StagedObjectInspector(stagingStore: store)
+        XCTAssertEqual(try inspector.inspect(objectID: receipt.stagedObjectID, fileName: "test.dylib", expectedByteCount: receipt.byteCount, expectedSHA256: receipt.sha256), .ready)
+        XCTAssertEqual(try inspector.inspectReport(objectID: receipt.stagedObjectID, fileName: "test.dylib", expectedByteCount: receipt.byteCount, expectedSHA256: receipt.sha256).byteCount, data.count)
+    }
+
+    func testStagedObjectInspectorReportsUnsupportedWithoutChangingTransfer() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data([1, 2, 3, 4, 5])
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        )
+        let inspector = StagedObjectInspector(stagingStore: store)
+        XCTAssertEqual(try inspector.inspect(objectID: receipt.stagedObjectID, fileName: "unknown.bin", expectedByteCount: receipt.byteCount, expectedSHA256: receipt.sha256), .unsupported)
+        XCTAssertEqual(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }, data)
+    }
+
+    func testStagedObjectInspectorReportsTruncatedMachO() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let data = Data([0xcf, 0xfa, 0xed, 0xfe])
+        var budget = try BatchBudget(policy: testPolicy(single: 10_000, batch: 10_000))
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4096), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 10_000, batch: 10_000), budget: &budget
+        )
+        let inspector = StagedObjectInspector(stagingStore: store)
+        XCTAssertEqual(try inspector.inspect(objectID: receipt.stagedObjectID, fileName: "truncated.dylib", expectedByteCount: receipt.byteCount, expectedSHA256: receipt.sha256), .truncated)
+    }
+
+    func testMalformedAndTruncatedInspectionStatusesPersistAcrossRepositoryReopen() async throws {
+        var malformedBytes = [UInt8](repeating: 0, count: 40)
+        malformedBytes[0...3] = [0xcf, 0xfa, 0xed, 0xfe]
+        malformedBytes[16...19] = [1, 0, 0, 0]
+        malformedBytes[20...23] = [8, 0, 0, 0]
+        malformedBytes[32...35] = [1, 0, 0, 0]
+        malformedBytes[36...39] = [4, 0, 0, 0]
+
+        let fixtures: [(String, Data, InspectionStatus)] = [
+            ("malformed.dylib", Data(malformedBytes), .malformed),
+            ("truncated.dylib", Data([0xcf, 0xfa, 0xed, 0xfe]), .truncated)
+        ]
+
+        for (fileName, input, expectedStatus) in fixtures {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let stagingRoot = root.appendingPathComponent("staging")
+            let inventoryRoot = root.appendingPathComponent("inventory")
+            let selection = DocumentSelection(
+                displayName: fileName, declaredExtension: "dylib", reportedSize: Int64(input.count)
+            )
+            let adapter = FakeDocumentSourceAdapter(sources: [selection.id: input])
+            let store = try makeStore(at: stagingRoot)
+            let repository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+            let manager = ImportManager(
+                sourceAdapter: adapter, stagingStore: store,
+                repository: repository, inspector: StagedObjectInspector(stagingStore: store)
+            )
+
+            let result = try await manager.importBatch(
+                selections: [selection], policy: testPolicy(single: 10_000, batch: 10_000)
+            )
+            XCTAssertEqual(result.batch.status, .completedWithIssues)
+            let material = try XCTUnwrap(result.materials.first)
+            XCTAssertEqual(material.transferStatus, .staged)
+            XCTAssertEqual(material.inspectionStatus, expectedStatus)
+            XCTAssertEqual(material.byteCount, Int64(input.count))
+            let stagedObjectID = try XCTUnwrap(material.stagedObjectID)
+            let digest = try XCTUnwrap(material.sha256)
+
+            let reopenedRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+            let reopenedStore = try makeStore(at: stagingRoot)
+            let snapshot = try reopenedRepository.loadSnapshot()
+            let persistedMaterial = try XCTUnwrap(snapshot.materials.first)
+
+            XCTAssertEqual(persistedMaterial.id, material.id)
+            XCTAssertEqual(persistedMaterial.batchID, material.batchID)
+            XCTAssertEqual(persistedMaterial.selectionIndex, 0)
+            XCTAssertEqual(persistedMaterial.byteCount, Int64(input.count))
+            XCTAssertEqual(persistedMaterial.sha256, digest)
+            XCTAssertEqual(persistedMaterial.stagedObjectID, stagedObjectID)
+            XCTAssertEqual(persistedMaterial.transferStatus, .staged)
+            XCTAssertEqual(persistedMaterial.inspectionStatus, expectedStatus)
+            XCTAssertEqual(snapshot.batches.first?.status, .completedWithIssues)
+            XCTAssertEqual(
+                try reopenedStore.withReadOnlyData(objectID: stagedObjectID) { $0 },
+                input
+            )
+        }
+    }
+
+    func testImportManagerKeepsTransferStagedWhenInspectionFails() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "valid.dylib", declaredExtension: "dylib", reportedSize: 4096)
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data(repeating: 4, count: 4096)])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: FailingInspector())
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 10_000, batch: 10_000)
+        )
+        XCTAssertEqual(result.batch.status, .completedWithIssues)
+        XCTAssertEqual(result.materials.first?.transferStatus, .staged)
+        XCTAssertEqual(result.materials.first?.inspectionStatus, .failed)
+        XCTAssertEqual(result.issues.first?.stage, "INSPECTION")
+        XCTAssertNotNil(result.materials.first?.stagedObjectID)
+    }
+}
+
+extension ImportCoreTests {
+    func testStagingStoreAcceptsExact64MiBBoundary() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let limit = ImportPolicy.p1MaximumSingleItemBytes
+        let policy = ImportPolicy(
+            version: 1, maxSingleItemBytes: limit, maxBatchItems: 1,
+            maxBatchBytes: limit, minimumFreeSpaceReserveBytes: 1,
+            copyChunkBytes: 1024 * 1024, maxConcurrentCopies: 1
+        )
+        let store = try makeStore(at: root, capacity: 2 * 1024 * 1024 * 1024)
+        var budget = try BatchBudget(policy: policy)
+        let receipt = try store.stage(
+            from: GeneratedChunkReader(totalBytes: limit), expectedSourceBytes: limit,
+            policy: policy, budget: &budget
+        )
+        XCTAssertEqual(receipt.byteCount, limit)
+        XCTAssertEqual(budget.committedBytes, limit)
+        let objectURL = root.appendingPathComponent("objects").appendingPathComponent(
+            receipt.stagedObjectID.uuidString.lowercased()
+        )
+        let attributes = try FileManager.default.attributesOfItem(atPath: objectURL.path)
+        XCTAssertEqual((attributes[.size] as? NSNumber)?.int64Value, limit)
+    }
+
+    func testStagingStoreRejects64MiBPlusOneAndCleansPartial() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let limit = ImportPolicy.p1MaximumSingleItemBytes
+        let policy = ImportPolicy(
+            version: 1, maxSingleItemBytes: limit, maxBatchItems: 1,
+            maxBatchBytes: limit + 1, minimumFreeSpaceReserveBytes: 1,
+            copyChunkBytes: 1024 * 1024, maxConcurrentCopies: 1
+        )
+        let store = try makeStore(at: root, capacity: 2 * 1024 * 1024 * 1024)
+        var budget = try BatchBudget(policy: policy)
+        XCTAssertThrowsError(try store.stage(
+            from: GeneratedChunkReader(totalBytes: limit + 1), expectedSourceBytes: nil,
+            policy: policy, budget: &budget
+        )) { XCTAssertEqual($0 as? ImportBudgetError, .singleItemLimitExceeded) }
+        let partials = try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("tmp").path
+        )
+        let objects = try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("objects").path
+        )
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertTrue(objects.isEmpty)
+        XCTAssertEqual(budget.committedBytes, 0)
+        XCTAssertNil(budget.currentItemBytes)
+    }
+}
+
+extension ImportCoreTests {
+    private func stageIntegrityFixture(at root: URL) throws -> (LocalStagingStore, StagingReceipt) {
+        let store = try makeStore(at: root)
+        let data = Data([0xcf, 0xfa, 0xed, 0xfe, 1, 2, 3, 4])
+        var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 4), expectedSourceBytes: Int64(data.count),
+            policy: testPolicy(single: 100, batch: 100), budget: &budget
+        )
+        return (store, receipt)
+    }
+
+    func testStagedObjectInspectorDetectsMissingObject() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, receipt) = try stageIntegrityFixture(at: root)
+        try store.remove(objectID: receipt.stagedObjectID)
+        let inspector = StagedObjectInspector(stagingStore: store)
+        XCTAssertThrowsError(try inspector.inspect(
+            objectID: receipt.stagedObjectID, fileName: "missing.bin",
+            expectedByteCount: receipt.byteCount, expectedSHA256: receipt.sha256
+        )) { XCTAssertEqual($0 as? StagedObjectIntegrityError, .objectMissing) }
+    }
+
+    func testStagedObjectInspectorDetectsLengthChange() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, receipt) = try stageIntegrityFixture(at: root)
+        let objectURL = root.appendingPathComponent("objects").appendingPathComponent(receipt.stagedObjectID.uuidString.lowercased())
+        let handle = try FileHandle(forWritingTo: objectURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([9]))
+        try handle.close()
+        let inspector = StagedObjectInspector(stagingStore: store)
+        XCTAssertThrowsError(try inspector.inspect(
+            objectID: receipt.stagedObjectID, fileName: "changed-length.bin",
+            expectedByteCount: receipt.byteCount, expectedSHA256: receipt.sha256
+        )) {
+            guard case StagedObjectIntegrityError.byteCountMismatch = $0 else {
+                return XCTFail("Expected byteCountMismatch, got \($0)")
+            }
+        }
+    }
+
+    func testStagedObjectInspectorDetectsSameLengthContentMutation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, receipt) = try stageIntegrityFixture(at: root)
+        let objectURL = root.appendingPathComponent("objects").appendingPathComponent(receipt.stagedObjectID.uuidString.lowercased())
+        try Data([0xcf, 0xfa, 0xed, 0xfe, 1, 2, 3, 5]).write(to: objectURL, options: .atomic)
+        let inspector = StagedObjectInspector(stagingStore: store)
+        XCTAssertThrowsError(try inspector.inspect(
+            objectID: receipt.stagedObjectID, fileName: "mutated.bin",
+            expectedByteCount: receipt.byteCount, expectedSHA256: receipt.sha256
+        )) { XCTAssertEqual($0 as? StagedObjectIntegrityError, .digestMismatch) }
+    }
+}
+
+private final class SequencedCapacityProvider: StorageCapacityProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Int64?]
+    private var lastValue: Int64?
+
+    init(_ values: [Int64?]) {
+        self.values = values
+        self.lastValue = values.last ?? nil
+    }
+
+    func availableBytes() throws -> Int64? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !values.isEmpty { return values.removeFirst() }
+        return lastValue
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerKeepsSameNameDifferentContentAsIndependentMaterials() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = DocumentSelection(displayName: "same.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let second = DocumentSelection(displayName: "same.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let adapter = FakeDocumentSourceAdapter(sources: [
+            first.id: Data([1, 2, 3, 4]), second.id: Data([4, 3, 2, 1])
+        ])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+
+        let result = try await manager.importBatch(
+            selections: [first, second], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .completed)
+        XCTAssertEqual(result.materials.count, 2)
+        XCTAssertEqual(result.materials.map(\.safeDisplayName), ["same.dylib", "same.dylib"])
+        XCTAssertNotEqual(result.materials[0].id, result.materials[1].id)
+        XCTAssertNotEqual(result.materials[0].stagedObjectID, result.materials[1].stagedObjectID)
+        XCTAssertNotEqual(result.materials[0].sha256, result.materials[1].sha256)
+        XCTAssertEqual(try repository.loadSnapshot().materials.count, 2)
+    }
+
+    func testImportManagerKeepsIdenticalContentAsTwoIndependentMaterials() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = Data([9, 8, 7, 6, 5])
+        let first = DocumentSelection(displayName: "copy-a.dylib", declaredExtension: "dylib", reportedSize: Int64(bytes.count))
+        let second = DocumentSelection(displayName: "copy-b.dylib", declaredExtension: "dylib", reportedSize: Int64(bytes.count))
+        let adapter = FakeDocumentSourceAdapter(sources: [first.id: bytes, second.id: bytes])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+
+        let result = try await manager.importBatch(
+            selections: [first, second], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.materials.count, 2)
+        XCTAssertEqual(result.materials[0].sha256, result.materials[1].sha256)
+        XCTAssertNotEqual(result.materials[0].id, result.materials[1].id)
+        XCTAssertNotEqual(result.materials[0].stagedObjectID, result.materials[1].stagedObjectID)
+        XCTAssertEqual(try repository.loadSnapshot().materials.count, 2)
+    }
+
+    func testImportManagerDetectsMachOByContentWhenExtensionClaimsText() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = minimalMachO64Fixture()
+        let selection = DocumentSelection(
+            displayName: "not-a-plugin.txt", declaredExtension: "txt", reportedSize: Int64(bytes.count)
+        )
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: bytes])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let inspector = StagedObjectInspector(stagingStore: store)
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: inspector)
+
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.materials.count, 1)
+        XCTAssertEqual(result.materials[0].declaredExtension, "txt")
+        XCTAssertEqual(result.materials[0].inspectionStatus, .ready)
+        XCTAssertEqual(result.materials[0].transferStatus, .staged)
+        let report = try inspector.inspectReport(
+            objectID: try XCTUnwrap(result.materials[0].stagedObjectID),
+            fileName: result.materials[0].safeDisplayName,
+            expectedByteCount: result.materials[0].byteCount,
+            expectedSHA256: try XCTUnwrap(result.materials[0].sha256)
+        )
+        XCTAssertEqual(report.kind, .machO)
+    }
+
+    func testStagingStoreCleansPartialAndRollsBackBudgetWhenCapacityDropsDuringCopy() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: SequencedCapacityProvider([100_000, 0]),
+            digestFactory: TestDigestFactory(shouldFail: false)
+        )
+        let bytes = Data(repeating: 0x5a, count: 8192)
+        let p = testPolicy(single: 20_000, batch: 20_000, reserve: 10)
+        var budget = try BatchBudget(policy: p)
+
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: bytes, chunkSize: 4096), expectedSourceBytes: nil,
+            policy: p, budget: &budget
+        ))
+        XCTAssertEqual(budget.committedBytes, 0)
+        XCTAssertNil(budget.currentItemBytes)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path).isEmpty)
+    }
+}
+
+private final class SelfCancellingChunkReader: CoordinatedByteReader {
+    private var emitted = false
+    func read(maxBytes: Int) throws -> Data? {
+        guard !emitted else { return nil }
+        emitted = true
+        withUnsafeCurrentTask { $0?.cancel() }
+        return Data([0x41, 0x42, 0x43, 0x44])
+    }
+}
+
+private final class BatchCancellationAdapter: DocumentSourceAdapter, @unchecked Sendable {
+    private let firstID: UUID
+    private let secondID: UUID
+    private let firstData: Data
+    private let lock = NSLock()
+    private var started: [UUID] = []
+
+    init(firstID: UUID, secondID: UUID, firstData: Data) {
+        self.firstID = firstID
+        self.secondID = secondID
+        self.firstData = firstData
+    }
+
+    var startedIDs: [UUID] {
+        lock.lock(); defer { lock.unlock() }
+        return started
+    }
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        lock.lock(); started.append(selection.id); lock.unlock()
+        if selection.id == firstID {
+            return try body(ChunkReader(data: firstData, chunkSize: 4096))
+        }
+        if selection.id == secondID {
+            return try body(SelfCancellingChunkReader())
+        }
+        throw DocumentSourceAccessError.selectionUnavailable
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerCancelsSecondItemKeepsFirstAndNeverStartsThird() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = DocumentSelection(displayName: "first.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let second = DocumentSelection(displayName: "second.dylib", declaredExtension: "dylib", reportedSize: nil)
+        let third = DocumentSelection(displayName: "third.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let adapter = BatchCancellationAdapter(firstID: first.id, secondID: second.id, firstData: Data([1, 2, 3, 4]))
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+
+        let result = try await manager.importBatch(
+            selections: [first, second, third], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.count, 2)
+        XCTAssertEqual(result.materials[0].transferStatus, .staged)
+        XCTAssertEqual(result.materials[1].transferStatus, .cancelled)
+        XCTAssertEqual(result.materials[0].selectionIndex, 0)
+        XCTAssertEqual(result.materials[1].selectionIndex, 1)
+        XCTAssertEqual(adapter.startedIDs, [first.id, second.id])
+        XCTAssertEqual(try repository.loadSnapshot().materials.count, 2)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("staging/tmp").path).isEmpty)
+    }
+
+    func testImportManagerRejectsSeventeenItemsBeforeOpeningAnySource() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selections = (0..<17).map { index in
+            DocumentSelection(displayName: "item-\(index).dylib", declaredExtension: "dylib", reportedSize: 1)
+        }
+        let adapter = FakeDocumentSourceAdapter(sources: [:])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+
+        do {
+            _ = try await manager.importBatch(selections: selections, policy: .recommendedDraft)
+            XCTFail("Expected selectionCountExceeded")
+        } catch {
+            XCTAssertEqual(error as? ImportManagerError, .selectionCountExceeded)
+        }
+        XCTAssertEqual(adapter.startCount, 0)
+        XCTAssertTrue(try repository.loadSnapshot().batches.isEmpty)
+        XCTAssertTrue(try repository.loadSnapshot().materials.isEmpty)
+    }
+}
+
+private struct FailingStagingObjectCommitter: StagingObjectCommitter {
+    func moveItem(from sourceURL: URL, to destinationURL: URL) throws {
+        throw TestFailure.injectedCommitFailure
+    }
+}
+
+private final class FailingAfterInitialSnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
+    private let lock = NSLock()
+    private var commitCount = 0
+
+    func commit(_ data: Data, to destinationURL: URL) throws {
+        lock.lock()
+        commitCount += 1
+        let current = commitCount
+        lock.unlock()
+        guard current == 1 else { throw TestFailure.injectedCommitFailure }
+        try data.write(to: destinationURL, options: [.atomic])
+    }
+}
+
+extension ImportCoreTests {
+    func testStagingStoreCommitFailureCleansPartialAndRollsBackBudget() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: FixedCapacityProvider(capacity: 100_000),
+            digestFactory: TestDigestFactory(shouldFail: false),
+            objectCommitter: FailingStagingObjectCommitter()
+        )
+        let bytes = Data([1, 2, 3, 4])
+        let p = testPolicy(single: 100, batch: 100)
+        var budget = try BatchBudget(policy: p)
+
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: bytes, chunkSize: 4096), expectedSourceBytes: Int64(bytes.count),
+            policy: p, budget: &budget
+        ))
+        XCTAssertEqual(budget.committedBytes, 0)
+        XCTAssertNil(budget.currentItemBytes)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("tmp").path).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("objects").path).isEmpty)
+    }
+
+    func testInventoryRepositorySnapshotCommitFailurePreservesPreviousManifest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(
+            directoryURL: root,
+            snapshotCommitter: FailingAfterInitialSnapshotCommitter()
+        )
+        let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 1)
+
+        XCTAssertThrowsError(try repository.upsertBatch(batch))
+        let reopened = try JSONInventoryRepository(directoryURL: root)
+        let snapshot = try reopened.loadSnapshot()
+        XCTAssertTrue(snapshot.batches.isEmpty)
+        XCTAssertTrue(snapshot.materials.isEmpty)
+        XCTAssertTrue(snapshot.issues.isEmpty)
+    }
+}
+
+private final class MixedOutcomeBatchAdapter: DocumentSourceAdapter, @unchecked Sendable {
+    let successID: UUID
+    let failedID: UUID
+    let cancelledID: UUID
+    let successBytes: Data
+    private let lock = NSLock()
+    private var started: [UUID] = []
+
+    init(successID: UUID, failedID: UUID, cancelledID: UUID, successBytes: Data) {
+        self.successID = successID
+        self.failedID = failedID
+        self.cancelledID = cancelledID
+        self.successBytes = successBytes
+    }
+
+    var startedIDs: [UUID] {
+        lock.lock(); defer { lock.unlock() }
+        return started
+    }
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        lock.lock(); started.append(selection.id); lock.unlock()
+        if selection.id == successID {
+            return try body(ChunkReader(data: successBytes, chunkSize: 4096))
+        }
+        if selection.id == failedID {
+            throw DocumentSourceAccessError.selectionUnavailable
+        }
+        if selection.id == cancelledID {
+            return try body(SelfCancellingChunkReader())
+        }
+        throw DocumentSourceAccessError.selectionUnavailable
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerPersistsMixedSuccessFailureAndCancellationOutcomes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let success = DocumentSelection(displayName: "success.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let failed = DocumentSelection(displayName: "failed.dylib", declaredExtension: "dylib", reportedSize: 4)
+        let cancelled = DocumentSelection(displayName: "cancelled.dylib", declaredExtension: "dylib", reportedSize: nil)
+        let adapter = MixedOutcomeBatchAdapter(
+            successID: success.id, failedID: failed.id, cancelledID: cancelled.id,
+            successBytes: Data([1, 2, 3, 4])
+        )
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+
+        let result = try await manager.importBatch(
+            selections: [success, failed, cancelled], policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.count, 3)
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged, .failed, .cancelled])
+        XCTAssertEqual(result.issues.count, 1)
+        XCTAssertEqual(result.issues[0].code, "source_unavailable")
+        XCTAssertEqual(adapter.startedIDs, [success.id, failed.id, cancelled.id])
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.materials.count, 3)
+        XCTAssertEqual(snapshot.issues.count, 1)
+        XCTAssertEqual(snapshot.batches.first?.materialIDs.count, 3)
+    }
+
+    func testInventoryRecoveryMatrixPreservesReferencedObjectsAndDoesNotInventMissingOnes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let store = try makeStore(at: stagingRoot)
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 2)
+        try repository.upsertBatch(batch)
+
+        let validBytes = Data([0xcf, 0xfa, 0xed, 0xfe])
+        var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
+        let receipt = try store.stage(
+            from: ChunkReader(data: validBytes, chunkSize: 4096), expectedSourceBytes: Int64(validBytes.count),
+            policy: testPolicy(single: 100, batch: 100), budget: &budget
+        )
+        let missingID = UUID()
+        let validMaterial = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 11,
+            safeDisplayName: "valid.bin", declaredExtension: "bin", byteCount: receipt.byteCount,
+            sha256: receipt.sha256, stagedObjectID: receipt.stagedObjectID,
+            transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        let missingMaterial = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 1, createdAtMilliseconds: 12,
+            safeDisplayName: "missing.bin", declaredExtension: "bin", byteCount: 4,
+            sha256: String(repeating: "a", count: 64), stagedObjectID: missingID,
+            transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        try repository.commitMaterial(validMaterial)
+        try repository.commitMaterial(missingMaterial)
+        let orphanID = UUID()
+        let orphanURL = stagingRoot.appendingPathComponent("objects").appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([0x99])))
+
+        let recovery = try repository.recoverStagingStore(store)
+        XCTAssertEqual(recovery.removedOrphanCount, 1)
+        XCTAssertNoThrow(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 })
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: missingID) { $0 })
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: orphanID) { $0 })
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.materials.count, 2)
+        XCTAssertEqual(try repository.referencedStagedObjectIDs(), [receipt.stagedObjectID, missingID])
+    }
+}
+
+extension ImportCoreTests {
+    func testBatchBudgetAccepts256MiBAndRejectsOneAdditionalByte() throws {
+        let singleLimit: Int64 = 64 * 1024 * 1024
+        let batchLimit: Int64 = 256 * 1024 * 1024
+        let p = ImportPolicy(
+            version: 1,
+            maxSingleItemBytes: singleLimit,
+            maxBatchItems: 16,
+            maxBatchBytes: batchLimit,
+            minimumFreeSpaceReserveBytes: 0,
+            copyChunkBytes: 4096,
+            maxConcurrentCopies: 1
+        )
+        var budget = try BatchBudget(policy: p)
+        for _ in 0..<4 {
+            try budget.beginItem()
+            try budget.consume(singleLimit)
+            try budget.finishItem()
+        }
+        XCTAssertEqual(budget.committedBytes, batchLimit)
+        try budget.beginItem()
+        XCTAssertThrowsError(try budget.consume(1)) {
+            XCTAssertEqual($0 as? ImportBudgetError, .batchByteLimitExceeded)
+        }
+        budget.abortCurrentItem()
+        XCTAssertEqual(budget.committedBytes, batchLimit)
+        XCTAssertNil(budget.currentItemBytes)
+    }
+}
+
+
+extension ImportCoreTests {
+    func testImportManagerEnforces256MiBPlusOneThroughStreamingCopyEndToEnd() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let singleLimit: Int64 = 64 * 1024 * 1024
+        let batchLimit: Int64 = 256 * 1024 * 1024
+        let selections = (0..<5).map { index in
+            DocumentSelection(
+                displayName: "generated-\(index).bin",
+                declaredExtension: "bin",
+                reportedSize: index == 4 ? 1 : singleLimit
+            )
+        }
+        let adapter = GeneratedDocumentSourceAdapter(
+            sizes: Dictionary(uniqueKeysWithValues: zip(selections.map(\.id), selections.map { $0.reportedSize! }))
+        )
+        let staging = try LocalStagingStore(
+            rootURL: root.appendingPathComponent("staging"),
+            capacityProvider: FixedCapacityProvider(capacity: 512 * 1024 * 1024),
+            digestFactory: CountingDigestFactory()
+        )
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(
+            sourceAdapter: adapter, stagingStore: staging,
+            repository: repository, inspector: ReadyInspector()
+        )
+        let policy = ImportPolicy(
+            version: 1,
+            maxSingleItemBytes: singleLimit,
+            maxBatchItems: 5,
+            maxBatchBytes: batchLimit,
+            minimumFreeSpaceReserveBytes: 0,
+            copyChunkBytes: 1024 * 1024,
+            maxConcurrentCopies: 1
+        )
+
+        let result = try await manager.importBatch(selections: selections, policy: policy)
+        XCTAssertEqual(result.batch.status, .completedWithIssues)
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged, .staged, .staged, .staged, .failed])
+        XCTAssertEqual(result.materials.prefix(4).reduce(Int64(0)) { $0 + $1.byteCount }, batchLimit)
+        XCTAssertEqual(result.materials.last?.byteCount, 0)
+        XCTAssertEqual(result.issues.count, 1)
+        XCTAssertEqual(result.issues[0].code, "input_too_large")
+        XCTAssertEqual(try repository.loadSnapshot().materials.count, 5)
+        XCTAssertEqual(try repository.referencedStagedObjectIDs().count, 4)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("staging/tmp").path
+        ).count, 0)
+    }
+
+    func testCrashPointRecoveryMatrixAcrossReopenedRepositoryAndStoreInstances() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let fm = FileManager.default
+
+        // Crash point A: partial exists before object publication; next process removes it.
+        try fm.createDirectory(at: stagingRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: stagingRoot.appendingPathComponent("objects"), withIntermediateDirectories: true)
+        let partial = stagingRoot.appendingPathComponent("tmp/crash-before-move.partial")
+        XCTAssertTrue(fm.createFile(atPath: partial.path, contents: Data([1, 2, 3])))
+        let firstRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let firstStore = try makeStore(at: stagingRoot)
+        let firstRecovery = try firstRepository.recoverStagingStore(firstStore)
+        XCTAssertEqual(firstRecovery.removedPartialCount, 1)
+
+        // Crash point B: object move completed but manifest reference not committed.
+        let orphanID = UUID()
+        let orphan = stagingRoot.appendingPathComponent("objects/\(orphanID.uuidString.lowercased())")
+        XCTAssertTrue(fm.createFile(atPath: orphan.path, contents: Data([4, 5, 6])))
+        let secondRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let secondStore = try makeStore(at: stagingRoot)
+        let secondRecovery = try secondRepository.recoverStagingStore(secondStore)
+        XCTAssertEqual(secondRecovery.removedOrphanCount, 1)
+        XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+
+        // Crash point C: manifest committed; a reopened process preserves the referenced object.
+        let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 2)
+        try secondRepository.upsertBatch(batch)
+        let validBytes = Data([0xcf, 0xfa, 0xed, 0xfe])
+        var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
+        let receipt = try secondStore.stage(
+            from: ChunkReader(data: validBytes, chunkSize: 4096),
+            expectedSourceBytes: Int64(validBytes.count),
+            policy: testPolicy(single: 100, batch: 100), budget: &budget
+        )
+        let validMaterial = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 11,
+            safeDisplayName: "committed.bin", declaredExtension: "bin",
+            byteCount: receipt.byteCount, sha256: receipt.sha256,
+            stagedObjectID: receipt.stagedObjectID,
+            transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        try secondRepository.commitMaterial(validMaterial)
+        let thirdRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let thirdStore = try makeStore(at: stagingRoot)
+        let thirdRecovery = try thirdRepository.recoverStagingStore(thirdStore)
+        XCTAssertEqual(thirdRecovery.removedOrphanCount, 0)
+        XCTAssertNoThrow(try thirdStore.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 })
+
+        // Crash point D: manifest reference removed, object deletion not yet run.
+        _ = try thirdRepository.removeMaterial(id: validMaterial.id)
+        let fourthRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let fourthStore = try makeStore(at: stagingRoot)
+        let fourthRecovery = try fourthRepository.recoverStagingStore(fourthStore)
+        XCTAssertEqual(fourthRecovery.removedOrphanCount, 1)
+        XCTAssertThrowsError(try fourthStore.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 })
+
+        // Crash point E: metadata references an object that is already missing; recovery never fabricates it.
+        let missingID = UUID()
+        let missingMaterial = ImportedMaterialRecord(
+            batchID: batch.id, selectionIndex: 1, createdAtMilliseconds: 12,
+            safeDisplayName: "missing.bin", declaredExtension: "bin", byteCount: 4,
+            sha256: String(repeating: "a", count: 64), stagedObjectID: missingID,
+            transferStatus: .staged, inspectionStatus: .notStarted
+        )
+        try fourthRepository.commitMaterial(missingMaterial)
+        let fifthRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let fifthStore = try makeStore(at: stagingRoot)
+        _ = try fifthRepository.recoverStagingStore(fifthStore)
+        XCTAssertEqual(try fifthRepository.loadSnapshot().materials, [missingMaterial])
+        XCTAssertThrowsError(try fifthStore.withReadOnlyData(objectID: missingID) { $0 })
+    }
+
+    func testDiagnosticLogWhitelistDropsPathsURLsTokensAndRawMaterial() throws {
+        let marker = "PRIVATE-SECRET-MARKER"
+        let record = try ImportDiagnosticLogRecord.sanitize([
+            "event_code": "input_too_large",
+            "stage": "PREFLIGHT",
+            "retryable": "false",
+            "byte_count": "268435457",
+            "item_count": "5",
+            "file_url": "file:///private/\(marker)",
+            "file_path": "/Users/example/\(marker)",
+            "token": marker,
+            "raw_content": marker,
+            "selection_name": marker,
+            "message": marker
+        ])
+        let json = String(decoding: try record.encodedJSON(), as: UTF8.self)
+        XCTAssertTrue(json.contains("input_too_large"))
+        XCTAssertTrue(json.contains("268435457"))
+        XCTAssertFalse(json.contains(marker))
+        XCTAssertFalse(json.contains("file_url"))
+        XCTAssertFalse(json.contains("file_path"))
+        XCTAssertFalse(json.contains("token"))
+        XCTAssertFalse(json.contains("raw_content"))
+        XCTAssertFalse(json.contains("selection_name"))
+        XCTAssertFalse(json.contains("message"))
+    }
+
+    func testDiagnosticLogRejectsFreeFormAndNegativeValues() {
+        XCTAssertThrowsError(try ImportDiagnosticLogRecord(
+            eventCode: "path=/private/secret", stage: "COPY", retryable: false
+        ))
+        XCTAssertThrowsError(try ImportDiagnosticLogRecord.sanitize([
+            "event_code": "read_failed", "stage": "COPY", "retryable": "true", "byte_count": "-1"
+        ]))
+    }
+
+    func testImportCoreHasNoForbiddenExternalSideEffectCallSites() throws {
+        let sourceRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/WQHDImportCore")
+        let enumerator = FileManager.default.enumerator(
+            at: sourceRoot, includingPropertiesForKeys: nil
+        )!
+        let forbidden = [
+            "Process()", "URLSession", "NWConnection", "UIApplication.shared",
+            "UIDevice.current", "WQAccess", "HotdogAccess", "WorseQuery", "Hotdog",
+            "targetApp.write", "targetApp.apply"
+        ]
+        var scannedFiles = 0
+        for case let url as URL in enumerator where url.pathExtension == "swift" {
+            scannedFiles += 1
+            let source = try String(contentsOf: url, encoding: .utf8)
+            for token in forbidden {
+                XCTAssertFalse(source.contains(token), "Forbidden side-effect symbol \(token) found in \(url.lastPathComponent)")
+            }
+        }
+        XCTAssertGreaterThan(scannedFiles, 0)
+    }
+}

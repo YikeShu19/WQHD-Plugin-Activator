@@ -1,0 +1,289 @@
+import Foundation
+
+public protocol CoordinatedByteReader {
+    func read(maxBytes: Int) throws -> Data?
+}
+
+public protocol DigestSession: AnyObject {
+    func update(_ data: Data) throws
+    func finalizeHexDigest() throws -> String
+}
+
+public protocol DigestFactory: Sendable {
+    func makeSession() -> any DigestSession
+}
+
+public protocol StorageCapacityProvider: Sendable {
+    func availableBytes() throws -> Int64?
+}
+
+/// Testable commit boundary for atomically publishing a completed staged object.
+public protocol StagingObjectCommitter: Sendable {
+    func moveItem(from sourceURL: URL, to destinationURL: URL) throws
+}
+
+private struct FileManagerStagingObjectCommitter: StagingObjectCommitter, @unchecked Sendable {
+    let fileManager: FileManager
+    func moveItem(from sourceURL: URL, to destinationURL: URL) throws {
+        try fileManager.moveItem(at: sourceURL, to: destinationURL)
+    }
+}
+
+public struct StagingReceipt: Sendable, Equatable, Codable {
+    public let stagedObjectID: UUID
+    public let byteCount: Int64
+    public let sha256: String
+
+    public init(stagedObjectID: UUID, byteCount: Int64, sha256: String) {
+        self.stagedObjectID = stagedObjectID
+        self.byteCount = byteCount
+        self.sha256 = sha256
+    }
+}
+
+public enum StagedObjectIntegrityError: Error, Equatable {
+    case objectMissing
+    case byteCountMismatch(expected: Int64, actual: Int64)
+    case digestMismatch
+    case digestOutputInvalid
+}
+
+public enum StagingStoreError: Error, Equatable {
+    case emptyInput
+    case sourceLengthMismatch(expected: Int64, actual: Int64)
+    case readerMadeNoProgress
+    case cancelled
+    case chunkExceedsRequestedMaximum
+    case digestOutputInvalid
+    case objectAlreadyExists
+}
+
+public struct RecoverySummary: Sendable, Equatable {
+    public let removedPartialCount: Int
+    public let removedOrphanCount: Int
+}
+
+#if canImport(CryptoKit)
+import CryptoKit
+
+public struct SHA256DigestFactory: DigestFactory {
+    public init() {}
+    public func makeSession() -> any DigestSession { SHA256DigestSession() }
+}
+
+private final class SHA256DigestSession: DigestSession {
+    private var hasher = SHA256()
+
+    func update(_ data: Data) throws {
+        hasher.update(data: data)
+    }
+
+    func finalizeHexDigest() throws -> String {
+        hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+#endif
+
+public final class LocalStagingStore: @unchecked Sendable {
+    private let rootURL: URL
+    private let temporaryURL: URL
+    private let objectsURL: URL
+    private let capacityProvider: any StorageCapacityProvider
+    private let digestFactory: any DigestFactory
+    private let fileManager: FileManager
+    private let objectCommitter: any StagingObjectCommitter
+
+    public init(
+        rootURL: URL,
+        capacityProvider: any StorageCapacityProvider,
+        digestFactory: any DigestFactory,
+        fileManager: FileManager = .default,
+        objectCommitter: (any StagingObjectCommitter)? = nil
+    ) throws {
+        self.rootURL = rootURL
+        self.temporaryURL = rootURL.appendingPathComponent("tmp", isDirectory: true)
+        self.objectsURL = rootURL.appendingPathComponent("objects", isDirectory: true)
+        self.capacityProvider = capacityProvider
+        self.digestFactory = digestFactory
+        self.fileManager = fileManager
+        self.objectCommitter = objectCommitter ?? FileManagerStagingObjectCommitter(fileManager: fileManager)
+        try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: objectsURL, withIntermediateDirectories: true)
+    }
+
+    public func stage(
+        from reader: any CoordinatedByteReader,
+        expectedSourceBytes: Int64?,
+        policy: ImportPolicy,
+        budget: inout BatchBudget,
+        cancellation: ImportCancellation? = nil
+    ) throws -> StagingReceipt {
+        try policy.validate()
+        var handle: FileHandle?
+        let temporaryID = UUID()
+        let partialURL = temporaryURL.appendingPathComponent(temporaryID.uuidString.lowercased() + ".partial")
+        let stagedID = UUID()
+        let finalURL = objectsURL.appendingPathComponent(stagedID.uuidString.lowercased())
+        var committed = false
+        var itemStarted = false
+        var totalBytes: Int64 = 0
+        let digest = digestFactory.makeSession()
+
+        do {
+            if let expectedSourceBytes {
+                guard expectedSourceBytes >= 0 else { throw ImportBudgetError.invalidByteCount }
+                guard expectedSourceBytes <= policy.maxSingleItemBytes else {
+                    throw ImportBudgetError.singleItemLimitExceeded
+                }
+            }
+            if let expectedSourceBytes, expectedSourceBytes > 0 {
+                try StorageCapacityGate.validate(
+                    availableBytes: try capacityProvider.availableBytes(),
+                    expectedWriteBytes: expectedSourceBytes,
+                    reserveBytes: policy.minimumFreeSpaceReserveBytes
+                )
+            }
+            try budget.beginItem()
+            itemStarted = true
+            #if os(iOS)
+            let fileAttributes: [FileAttributeKey: Any] = [
+                .protectionKey: FileProtectionType.complete,
+                .posixPermissions: 0o600
+            ]
+            #else
+            let fileAttributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+            #endif
+            guard fileManager.createFile(atPath: partialURL.path, contents: nil, attributes: fileAttributes) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            handle = try FileHandle(forWritingTo: partialURL)
+
+            while true {
+                if cancellation?.isCancelled == true { throw StagingStoreError.cancelled }
+                guard let chunk = try reader.read(maxBytes: policy.copyChunkBytes) else { break }
+                if chunk.isEmpty { throw StagingStoreError.readerMadeNoProgress }
+                guard chunk.count <= policy.copyChunkBytes else {
+                    throw StagingStoreError.chunkExceedsRequestedMaximum
+                }
+                let count = Int64(chunk.count)
+                try budget.consume(count)
+                if cancellation?.isCancelled == true { throw StagingStoreError.cancelled }
+                let available = try capacityProvider.availableBytes()
+                try StorageCapacityGate.validate(
+                    availableBytes: available,
+                    expectedWriteBytes: count,
+                    reserveBytes: policy.minimumFreeSpaceReserveBytes
+                )
+                guard let handle else { throw CocoaError(.fileWriteUnknown) }
+                try handle.write(contentsOf: chunk)
+                try digest.update(chunk)
+                let sum = totalBytes.addingReportingOverflow(count)
+                guard !sum.overflow else { throw ImportBudgetError.arithmeticOverflow }
+                totalBytes = sum.partialValue
+            }
+
+            if cancellation?.isCancelled == true { throw StagingStoreError.cancelled }
+            guard totalBytes > 0 else { throw StagingStoreError.emptyInput }
+            if let expectedSourceBytes, expectedSourceBytes != totalBytes {
+                throw StagingStoreError.sourceLengthMismatch(expected: expectedSourceBytes, actual: totalBytes)
+            }
+            let hex = try digest.finalizeHexDigest().lowercased()
+            guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else {
+                throw StagingStoreError.digestOutputInvalid
+            }
+            try handle?.synchronize()
+            try handle?.close()
+            handle = nil
+
+            guard !fileManager.fileExists(atPath: finalURL.path) else {
+                throw StagingStoreError.objectAlreadyExists
+            }
+            // Both directories are children of the same root volume. The final name is an opaque UUID.
+            try objectCommitter.moveItem(from: partialURL, to: finalURL)
+            committed = true
+            try budget.finishItem()
+            itemStarted = false
+            return StagingReceipt(stagedObjectID: stagedID, byteCount: totalBytes, sha256: hex)
+        } catch {
+            try? handle?.close()
+            if committed { try? fileManager.removeItem(at: finalURL) }
+            else { try? fileManager.removeItem(at: partialURL) }
+            if itemStarted { budget.abortCurrentItem() }
+            throw error
+        }
+    }
+
+    public func withReadOnlyData<Result>(
+        objectID: UUID,
+        body: (Data) throws -> Result
+    ) throws -> Result {
+        let url = objectURL(objectID)
+        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+        return try body(data)
+    }
+
+    public func withVerifiedReadOnlyData<Result>(
+        objectID: UUID,
+        expectedByteCount: Int64,
+        expectedSHA256: String,
+        body: (Data) throws -> Result
+    ) throws -> Result {
+        let url = objectURL(objectID)
+        guard fileManager.fileExists(atPath: url.path) else {
+            throw StagedObjectIntegrityError.objectMissing
+        }
+        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+        let actualCount = Int64(data.count)
+        guard actualCount == expectedByteCount else {
+            throw StagedObjectIntegrityError.byteCountMismatch(
+                expected: expectedByteCount, actual: actualCount
+            )
+        }
+        let digest = digestFactory.makeSession()
+        try digest.update(data)
+        let actualDigest = try digest.finalizeHexDigest().lowercased()
+        guard actualDigest.count == 64, actualDigest.allSatisfy({ $0.isHexDigit }) else {
+            throw StagedObjectIntegrityError.digestOutputInvalid
+        }
+        guard actualDigest == expectedSHA256.lowercased() else {
+            throw StagedObjectIntegrityError.digestMismatch
+        }
+        return try body(data)
+    }
+
+    public func remove(objectID: UUID) throws {
+        let url = objectURL(objectID)
+        if fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
+        }
+    }
+
+    public func recoverOrphanedObjects(referencedIDs: Set<UUID>) throws -> RecoverySummary {
+        let partials = try fileManager.contentsOfDirectory(at: temporaryURL, includingPropertiesForKeys: nil)
+        var removedPartial = 0
+        for url in partials where url.lastPathComponent.hasSuffix(".partial") {
+            try fileManager.removeItem(at: url)
+            removedPartial += 1
+        }
+
+        let objects = try fileManager.contentsOfDirectory(at: objectsURL, includingPropertiesForKeys: nil)
+        var removedOrphans = 0
+        for url in objects {
+            guard let id = UUID(uuidString: url.lastPathComponent) else {
+                // Unknown filenames are not imported as objects; quarantine by deleting from this private store.
+                try fileManager.removeItem(at: url)
+                removedOrphans += 1
+                continue
+            }
+            if !referencedIDs.contains(id) {
+                try fileManager.removeItem(at: url)
+                removedOrphans += 1
+            }
+        }
+        return RecoverySummary(removedPartialCount: removedPartial, removedOrphanCount: removedOrphans)
+    }
+
+    private func objectURL(_ id: UUID) -> URL {
+        objectsURL.appendingPathComponent(id.uuidString.lowercased())
+    }
+}
