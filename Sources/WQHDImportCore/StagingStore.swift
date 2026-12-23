@@ -56,6 +56,7 @@ public enum StagingStoreError: Error, Equatable {
     case chunkExceedsRequestedMaximum
     case digestOutputInvalid
     case objectAlreadyExists
+    case coordinationFailed(Int32)
 }
 
 public struct RecoverySummary: Sendable, Equatable {
@@ -92,6 +93,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     private let digestFactory: any DigestFactory
     private let fileManager: FileManager
     private let objectCommitter: any StagingObjectCommitter
+    private let rootLock: StagingRootFileLock
 
     public init(
         rootURL: URL,
@@ -109,6 +111,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         self.objectCommitter = objectCommitter ?? FileManagerStagingObjectCommitter(fileManager: fileManager)
         try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: objectsURL, withIntermediateDirectories: true)
+        self.rootLock = try StagingRootFileLock(rootURL: rootURL, fileManager: fileManager)
     }
 
     public func stage(
@@ -119,6 +122,8 @@ public final class LocalStagingStore: @unchecked Sendable {
         cancellation: ImportCancellation? = nil
     ) throws -> StagingReceipt {
         try policy.validate()
+        let rootLease = try rootLock.acquire(exclusive: true)
+        defer { rootLease.release() }
         var handle: FileHandle?
         let temporaryID = UUID()
         let partialURL = temporaryURL.appendingPathComponent(temporaryID.uuidString.lowercased() + ".partial")
@@ -217,6 +222,8 @@ public final class LocalStagingStore: @unchecked Sendable {
         objectID: UUID,
         body: (Data) throws -> Result
     ) throws -> Result {
+        let rootLease = try rootLock.acquire(exclusive: false)
+        defer { rootLease.release() }
         let url = objectURL(objectID)
         let data = try Data(contentsOf: url, options: [.mappedIfSafe])
         return try body(data)
@@ -228,6 +235,8 @@ public final class LocalStagingStore: @unchecked Sendable {
         expectedSHA256: String,
         body: (Data) throws -> Result
     ) throws -> Result {
+        let rootLease = try rootLock.acquire(exclusive: false)
+        defer { rootLease.release() }
         let url = objectURL(objectID)
         guard fileManager.fileExists(atPath: url.path) else {
             throw StagedObjectIntegrityError.objectMissing
@@ -252,6 +261,8 @@ public final class LocalStagingStore: @unchecked Sendable {
     }
 
     public func remove(objectID: UUID) throws {
+        let rootLease = try rootLock.acquire(exclusive: true)
+        defer { rootLease.release() }
         let url = objectURL(objectID)
         if fileManager.fileExists(atPath: url.path) {
             try fileManager.removeItem(at: url)
@@ -259,6 +270,8 @@ public final class LocalStagingStore: @unchecked Sendable {
     }
 
     public func recoverOrphanedObjects(referencedIDs: Set<UUID>) throws -> RecoverySummary {
+        let rootLease = try rootLock.acquire(exclusive: true)
+        defer { rootLease.release() }
         let partials = try fileManager.contentsOfDirectory(at: temporaryURL, includingPropertiesForKeys: nil)
         var removedPartial = 0
         for url in partials {
