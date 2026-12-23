@@ -1,3 +1,4 @@
+// Swift package manifest for the P2.1c import core and ByteView parser.
 // swift-tools-version: 6.0
 import PackageDescription
 
