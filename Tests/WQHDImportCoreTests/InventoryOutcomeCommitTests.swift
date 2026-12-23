@@ -171,7 +171,7 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         ImportPolicy(
             version: 1,
             maxSingleItemBytes: 128,
-            maxBatchItems: 1,
+            maxBatchItems: 2,
             maxBatchBytes: 128,
             minimumFreeSpaceReserveBytes: 0,
             copyChunkBytes: 4096,
