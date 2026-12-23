@@ -15,8 +15,8 @@ public enum ImportManagerError: Error, Equatable {
     case selectionCountExceeded
 }
 
-/// Serial batch coordinator. The source adapter, staging store, and repository are
-/// synchronous by design; file coordination and staged writes never cross an await.
+/// Actor-isolated import coordinator. Shared staging and inventory filesystem operations
+/// are synchronous and use their own POSIX directory locks.
 public actor ImportManager {
     private let sourceAdapter: any DocumentSourceAdapter
     private let stagingStore: LocalStagingStore
@@ -56,17 +56,19 @@ public actor ImportManager {
         // ImportManager actor isolation serializes this one-time recovery before any new copy starts.
         try ensureStagingRecoveryCompleted()
 
-        let cancellation = ImportCancellation()
-        cancellations[batchID] = cancellation
-        defer { cancellations.removeValue(forKey: batchID) }
-
         var batch = ImportBatchRecord(
             id: batchID,
             createdAtMilliseconds: createdAtMilliseconds,
             requestedItemCount: selections.count,
             status: .importing
         )
-        try repository.upsertBatch(batch)
+        // Reserve the batch ID atomically before mutating the per-batch cancellation map.
+        // A duplicate request must not overwrite an in-flight batch's cancellation handle.
+        try repository.beginBatch(batch)
+
+        let cancellation = ImportCancellation()
+        cancellations[batchID] = cancellation
+        defer { cancellations.removeValue(forKey: batchID) }
 
         var budget = try BatchBudget(policy: policy)
         var outcomes: [MaterialOutcome] = []

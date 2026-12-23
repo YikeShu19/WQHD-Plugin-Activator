@@ -2474,6 +2474,103 @@ extension ImportCoreTests {
 }
 
 
+extension ImportCoreTests {
+    func testInventoryRepositoryAtomicallyRejectsConcurrentDuplicateBatchIDs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repositories = try (0..<2).map { _ in
+            try JSONInventoryRepository(directoryURL: root)
+        }
+        let batch = ImportBatchRecord(
+            id: UUID(),
+            createdAtMilliseconds: 10,
+            requestedItemCount: 1
+        )
+        let successes = LockedInteger()
+        let duplicates = LockedInteger()
+        let failures = LockedInteger()
+
+        DispatchQueue.concurrentPerform(iterations: repositories.count) { index in
+            do {
+                try repositories[index].beginBatch(batch)
+                successes.increment()
+            } catch InventoryRepositoryError.duplicateBatchID {
+                duplicates.increment()
+            } catch {
+                failures.increment()
+            }
+        }
+
+        XCTAssertEqual(successes.value, 1)
+        XCTAssertEqual(duplicates.value, 1)
+        XCTAssertEqual(failures.value, 0)
+        let snapshot = try repositories[0].loadSnapshot()
+        XCTAssertEqual(snapshot.batches.map(\.id), [batch.id])
+    }
+
+    func testImportManagerRejectsReusedBatchIDBeforeOpeningSecondSource() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = DocumentSelection(displayName: "first.bin", declaredExtension: "bin", reportedSize: 4)
+        let second = DocumentSelection(displayName: "second.bin", declaredExtension: "bin", reportedSize: 4)
+        let adapter = FakeDocumentSourceAdapter(sources: [
+            first.id: Data([1, 2, 3, 4]),
+            second.id: Data([5, 6, 7, 8])
+        ])
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: root.appendingPathComponent("staging")),
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+        let batchID = UUID()
+
+        let firstResult = try await manager.importBatch(
+            selections: [first],
+            policy: testPolicy(single: 100, batch: 100),
+            batchID: batchID
+        )
+        XCTAssertEqual(firstResult.batch.status, .completed)
+
+        do {
+            _ = try await manager.importBatch(
+                selections: [second],
+                policy: testPolicy(single: 100, batch: 100),
+                batchID: batchID
+            )
+            XCTFail("Expected duplicateBatchID")
+        } catch {
+            XCTAssertEqual(error as? InventoryRepositoryError, .duplicateBatchID)
+        }
+
+        XCTAssertEqual(adapter.startCount, 1)
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.batches.count, 1)
+        XCTAssertEqual(snapshot.batches.first?.materialIDs, firstResult.materials.map(\.id))
+        XCTAssertEqual(snapshot.materials.count, 1)
+    }
+}
+
+
+
+private final class LockedInteger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
+}
+
 private enum SyntheticImportFixtures {
     static func machODylib() -> Data {
         var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]

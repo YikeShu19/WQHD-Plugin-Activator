@@ -231,6 +231,8 @@ struct AtomicInventorySnapshotCommitter: InventorySnapshotCommitter, @unchecked 
 
 public protocol InventoryRepository: Sendable {
     func loadSnapshot() throws -> InventorySnapshot
+    /// Atomically inserts a new batch and rejects an ID already present in the inventory.
+    func beginBatch(_ batch: ImportBatchRecord) throws
     func upsertBatch(_ batch: ImportBatchRecord) throws
     func commitMaterial(_ material: ImportedMaterialRecord) throws
     func commitIssue(_ issue: ImportIssueRecord) throws
@@ -283,6 +285,20 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
         try Self.validate(snapshot)
         return snapshot
+    }
+
+    public func beginBatch(_ batch: ImportBatchRecord) throws {
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        var snapshot = try loadSnapshotUnlocked()
+        guard batch.requestedItemCount >= 0, batch.createdAtMilliseconds >= 0 else {
+            throw InventoryRepositoryError.invalidBatchCount
+        }
+        guard !snapshot.batches.contains(where: { $0.id == batch.id }) else {
+            throw InventoryRepositoryError.duplicateBatchID
+        }
+        snapshot.batches.append(batch)
+        try writeValidated(snapshot, to: manifestURL)
     }
 
     public func upsertBatch(_ batch: ImportBatchRecord) throws {
