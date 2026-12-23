@@ -2,15 +2,15 @@ import Foundation
 import XCTest
 @testable import WQHDImportCore
 
-final class StagingRootFileLockTests: XCTestCase {
+final class POSIXDirectoryFileLockTests: XCTestCase {
     func testIndependentStoreLocksSerializeExclusiveAccessToSameRoot() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let firstCoordinator = try StagingRootFileLock(rootURL: root, fileManager: .default)
-        let secondCoordinator = try StagingRootFileLock(rootURL: root, fileManager: .default)
+        let firstCoordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let secondCoordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
         let firstLease = try firstCoordinator.acquire(exclusive: true)
         let started = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
@@ -34,8 +34,8 @@ final class StagingRootFileLockTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let coordinatorA = try StagingRootFileLock(rootURL: root, fileManager: .default)
-        let coordinatorB = try StagingRootFileLock(rootURL: root, fileManager: .default)
+        let coordinatorA = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let coordinatorB = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
         let readerA = try coordinatorA.acquire(exclusive: false)
         let readerB = try coordinatorB.acquire(exclusive: false)
         let started = DispatchSemaphore(value: 0)

@@ -244,6 +244,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     private let manifestURL: URL
     private let fileManager: FileManager
     private let snapshotCommitter: any InventorySnapshotCommitter
+    private let directoryLock: POSIXDirectoryFileLock
 
     public init(
         directoryURL: URL,
@@ -255,12 +256,26 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         self.fileManager = fileManager
         self.snapshotCommitter = snapshotCommitter ?? AtomicInventorySnapshotCommitter(fileManager: fileManager)
         try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        self.directoryLock = try POSIXDirectoryFileLock(
+            rootURL: directoryURL,
+            lockFileName: ".wqhd-inventory.lock",
+            fileManager: fileManager
+        )
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        try? cleanupManifestPartials()
         if !fileManager.fileExists(atPath: manifestURL.path) {
             try write(InventorySnapshot(), to: manifestURL)
         }
     }
 
     public func loadSnapshot() throws -> InventorySnapshot {
+        let lease = try directoryLock.acquire(exclusive: false)
+        defer { lease.release() }
+        return try loadSnapshotUnlocked()
+    }
+
+    private func loadSnapshotUnlocked() throws -> InventorySnapshot {
         let data = try Data(contentsOf: manifestURL)
         let snapshot = try JSONDecoder().decode(InventorySnapshot.self, from: data)
         guard snapshot.schemaVersion == InventorySnapshot.currentSchemaVersion else {
@@ -271,7 +286,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     public func upsertBatch(_ batch: ImportBatchRecord) throws {
-        var snapshot = try loadSnapshot()
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        var snapshot = try loadSnapshotUnlocked()
         guard batch.requestedItemCount >= 0, batch.createdAtMilliseconds >= 0 else {
             throw InventoryRepositoryError.invalidBatchCount
         }
@@ -284,7 +301,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     public func commitMaterial(_ material: ImportedMaterialRecord) throws {
-        var snapshot = try loadSnapshot()
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        var snapshot = try loadSnapshotUnlocked()
         guard snapshot.batches.contains(where: { $0.id == material.batchID }) else {
             throw InventoryRepositoryError.missingBatch
         }
@@ -300,7 +319,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     public func commitIssue(_ issue: ImportIssueRecord) throws {
-        var snapshot = try loadSnapshot()
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        var snapshot = try loadSnapshotUnlocked()
         guard snapshot.batches.contains(where: { $0.id == issue.batchID }) else {
             throw InventoryRepositoryError.missingBatch
         }
@@ -320,7 +341,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     public func removeMaterial(id: UUID) throws -> RemovalResult {
-        var snapshot = try loadSnapshot()
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        var snapshot = try loadSnapshotUnlocked()
         guard let index = snapshot.materials.firstIndex(where: { $0.id == id }) else {
             throw InventoryRepositoryError.inconsistentReferences
         }
@@ -333,7 +356,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     public func referencedStagedObjectIDs() throws -> Set<UUID> {
-        Set(try loadSnapshot().materials.compactMap { material in
+        let lease = try directoryLock.acquire(exclusive: false)
+        defer { lease.release() }
+        return Set(try loadSnapshotUnlocked().materials.compactMap { material in
             material.transferStatus == .staged ? material.stagedObjectID : nil
         })
     }
@@ -413,6 +438,25 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
     }
 
+    private func cleanupManifestPartials() throws {
+        let entries = try fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil
+        )
+        let prefix = ".\(manifestURL.lastPathComponent)."
+        let suffix = ".partial"
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
+            let identifier = String(name.dropFirst(prefix.count).dropLast(suffix.count))
+            guard let id = UUID(uuidString: identifier),
+                  id.uuidString.lowercased() == identifier else {
+                continue
+            }
+            try fileManager.removeItem(at: url)
+        }
+    }
+
     private func writeValidated(_ snapshot: InventorySnapshot, to url: URL) throws {
         try Self.validate(snapshot)
         var ordered = snapshot
@@ -436,6 +480,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     private func write(_ snapshot: InventorySnapshot, to url: URL) throws {
+        // The caller holds the inventory-root exclusive lock; stale sibling partials
+        // from a previous failed/crashed commit are safe to remove before a new write.
+        try? cleanupManifestPartials()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(snapshot)

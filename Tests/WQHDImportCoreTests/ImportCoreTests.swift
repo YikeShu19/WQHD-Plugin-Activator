@@ -2433,6 +2433,47 @@ extension ImportCoreTests {
 }
 
 
+extension ImportCoreTests {
+    func testJSONInventoryRepositorySerializesMutationsAcrossInstances() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repositories = try (0..<8).map { _ in
+            try JSONInventoryRepository(directoryURL: root)
+        }
+        let batches = (0..<8).map { index in
+            ImportBatchRecord(createdAtMilliseconds: Int64(index + 1), requestedItemCount: 1)
+        }
+
+        DispatchQueue.concurrentPerform(iterations: repositories.count) { index in
+            try? repositories[index].upsertBatch(batches[index])
+        }
+
+        let reopened = try JSONInventoryRepository(directoryURL: root)
+        let snapshot = try reopened.loadSnapshot()
+        XCTAssertEqual(snapshot.batches.count, batches.count)
+        XCTAssertEqual(Set(snapshot.batches.map(\.id)), Set(batches.map(\.id)))
+    }
+
+    func testInventoryRepositoryReopenCleansOnlyCanonicalManifestPartials() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try JSONInventoryRepository(directoryURL: root)
+
+        let validPartial = root.appendingPathComponent(
+            ".inventory-v1.json.\(UUID().uuidString.lowercased()).partial"
+        )
+        let unknownPartial = root.appendingPathComponent(".inventory-v1.json.not-a-uuid.partial")
+        XCTAssertTrue(FileManager.default.createFile(atPath: validPartial.path, contents: Data([1])))
+        XCTAssertTrue(FileManager.default.createFile(atPath: unknownPartial.path, contents: Data([2])))
+
+        _ = try JSONInventoryRepository(directoryURL: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: validPartial.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unknownPartial.path))
+    }
+}
+
+
 private enum SyntheticImportFixtures {
     static func machODylib() -> Data {
         var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]

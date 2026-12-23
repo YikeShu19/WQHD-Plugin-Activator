@@ -94,7 +94,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     private let digestFactory: any DigestFactory
     private let fileManager: FileManager
     private let objectCommitter: any StagingObjectCommitter
-    private let rootLock: StagingRootFileLock
+    private let rootLock: POSIXDirectoryFileLock
 
     public init(
         rootURL: URL,
@@ -112,7 +112,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         self.objectCommitter = objectCommitter ?? FileManagerStagingObjectCommitter(fileManager: fileManager)
         try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: objectsURL, withIntermediateDirectories: true)
-        self.rootLock = try StagingRootFileLock(rootURL: rootURL, fileManager: fileManager)
+        self.rootLock = try POSIXDirectoryFileLock(rootURL: rootURL, fileManager: fileManager)
     }
 
     public func stage(
@@ -123,7 +123,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         cancellation: ImportCancellation? = nil
     ) throws -> StagingReceipt {
         try policy.validate()
-        let rootLease = try rootLock.acquire(exclusive: true)
+        let rootLease = try acquireRootLock(exclusive: true)
         defer { rootLease.release() }
         var handle: FileHandle?
         let temporaryID = UUID()
@@ -223,7 +223,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         objectID: UUID,
         body: (Data) throws -> Result
     ) throws -> Result {
-        let rootLease = try rootLock.acquire(exclusive: false)
+        let rootLease = try acquireRootLock(exclusive: false)
         defer { rootLease.release() }
         let url = objectURL(objectID)
         let data = try Data(contentsOf: url, options: [.mappedIfSafe])
@@ -323,6 +323,16 @@ public final class LocalStagingStore: @unchecked Sendable {
             }
         }
         return RecoverySummary(removedPartialCount: removedPartial, removedOrphanCount: removedOrphans)
+    }
+
+    private func acquireRootLock(exclusive: Bool) throws -> StagingRootLockLease {
+        do {
+            return try rootLock.acquire(exclusive: exclusive)
+        } catch POSIXDirectoryLockError.openFailed(let code) {
+            throw StagingStoreError.coordinationFailed(code)
+        } catch POSIXDirectoryLockError.lockFailed(let code) {
+            throw StagingStoreError.coordinationFailed(code)
+        }
     }
 
     private func objectURL(_ id: UUID) -> URL {

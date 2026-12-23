@@ -5,14 +5,19 @@ import Darwin
 import Glibc
 #endif
 
-/// Advisory inter-process lock shared by every LocalStagingStore using the same root.
+enum POSIXDirectoryLockError: Error, Equatable {
+    case openFailed(Int32)
+    case lockFailed(Int32)
+}
+
+/// Advisory directory lock shared by cooperating repository/store instances.
 /// The lock file is deliberately persistent: unlinking it could split waiters across inodes.
-final class StagingRootFileLock: @unchecked Sendable {
+final class POSIXDirectoryFileLock: @unchecked Sendable {
     private let lockURL: URL
 
-    init(rootURL: URL, fileManager: FileManager) throws {
+    init(rootURL: URL, lockFileName: String = ".wqhd-staging.lock", fileManager: FileManager) throws {
         let canonicalRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
-        self.lockURL = canonicalRoot.appendingPathComponent(".wqhd-staging.lock")
+        self.lockURL = canonicalRoot.appendingPathComponent(lockFileName)
         if !fileManager.fileExists(atPath: lockURL.path) {
             #if os(iOS)
             let attributes: [FileAttributeKey: Any] = [
@@ -25,7 +30,7 @@ final class StagingRootFileLock: @unchecked Sendable {
             _ = fileManager.createFile(atPath: lockURL.path, contents: nil, attributes: attributes)
         }
         guard fileManager.fileExists(atPath: lockURL.path) else {
-            throw StagingStoreError.coordinationFailed(errno)
+            throw POSIXDirectoryLockError.openFailed(errno)
         }
         #if os(iOS)
         try fileManager.setAttributes(
@@ -53,12 +58,13 @@ final class StagingRootFileLock: @unchecked Sendable {
             if errno == EINTR { continue }
             let failure = errno
             _ = close(descriptor)
-            throw StagingStoreError.coordinationFailed(failure)
+            throw POSIXDirectoryLockError.lockFailed(failure)
         }
     }
 }
 
 final class StagingRootLockLease: @unchecked Sendable {
+    private let stateLock = NSLock()
     private var fileDescriptor: Int32
 
     init(fileDescriptor: Int32) {
@@ -66,6 +72,8 @@ final class StagingRootLockLease: @unchecked Sendable {
     }
 
     func release() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         guard fileDescriptor >= 0 else { return }
         _ = flock(fileDescriptor, LOCK_UN)
         _ = close(fileDescriptor)
