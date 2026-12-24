@@ -1,4 +1,4 @@
-name: Swift Linux and macOS validation
+name: Swift Linux validation
 
 on:
   push:
@@ -9,13 +9,13 @@ on:
       - "Sources/**/*.swift"
       - "Tests/**/*.swift"
       - ".github/workflows/swift-ci.yml"
+      - ".github/workflows/swift-darwin-ci.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: wqhd-p2-import-${{ github.ref }}
-  # Preserve an in-flight cross-platform validation run when another commit arrives.
+  group: wqhd-p2-linux-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -31,35 +31,6 @@ jobs:
         uses: swift-actions/setup-swift@v2
         with:
           swift-version: "6.2.1"
-
-      - name: Build lock probe helper (Debug)
-        run: swift build --product WQHDLockProbe
-
-      - name: Run Debug XCTest suite
-        run: WQHD_LOCK_PROBE_PATH="$(swift build --show-bin-path)/WQHDLockProbe" swift test -c debug
-
-      - name: Build Release
-        run: swift build -c release
-
-      - name: Run Release XCTest suite
-        run: WQHD_LOCK_PROBE_PATH="$(swift build -c release --show-bin-path)/WQHDLockProbe" swift test -c release
-
-  validate-darwin:
-    name: Darwin Debug and Release validation
-    # Standard GitHub-hosted macOS runner; no Larger Runner.
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Swift 6.2.1
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.2.1"
-
-      - name: Report platform
-        run: swift --version && uname -a
 
       - name: Build lock probe helper (Debug)
         run: swift build --product WQHDLockProbe
