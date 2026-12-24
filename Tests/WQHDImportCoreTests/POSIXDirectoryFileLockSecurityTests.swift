@@ -7,6 +7,17 @@ import Glibc
 #endif
 @testable import WQHDImportCore
 
+#if os(Linux)
+@_silgen_name("setxattr")
+private func wqhd_setxattr(
+    _ path: UnsafePointer<CChar>,
+    _ name: UnsafePointer<CChar>,
+    _ value: UnsafeRawPointer?,
+    _ size: Int,
+    _ flags: Int32
+) -> Int32
+#endif
+
 final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
     func testNewLockEntryUsesOwnerOnlyPermissions() throws {
         let root = makeTemporaryDirectory()
@@ -197,7 +208,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         let result = lock.path.withCString { path in
             "system.posix_acl_access".withCString { name in
                 acl.withUnsafeBytes { bytes in
-                    setxattr(path, name, bytes.baseAddress, bytes.count, 0)
+                    wqhd_setxattr(path, name, bytes.baseAddress, bytes.count, 0)
                 }
             }
         }
@@ -214,7 +225,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         let result = root.path.withCString { path in
             "system.posix_acl_default".withCString { name in
                 acl.withUnsafeBytes { bytes in
-                    setxattr(path, name, bytes.baseAddress, bytes.count, 0)
+                    wqhd_setxattr(path, name, bytes.baseAddress, bytes.count, 0)
                 }
             }
         }
@@ -251,3 +262,46 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         return root
     }
 }
+
+
+private final class LockAttemptErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: POSIXDirectoryLockError?
+    var value: POSIXDirectoryLockError? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+    func set(_ error: POSIXDirectoryLockError?) {
+        lock.lock()
+        stored = error
+        lock.unlock()
+    }
+}
+
+#if os(Linux)
+private func makeLinuxExtendedACL(
+    ownerPermissions: UInt16,
+    namedUserPermissions: UInt16,
+    groupPermissions: UInt16,
+    maskPermissions: UInt16,
+    otherPermissions: UInt16
+) -> Data {
+    var data = Data()
+    func append16(_ value: UInt16) {
+        var encoded = value.littleEndian
+        withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }
+    }
+    func append32(_ value: UInt32) {
+        var encoded = value.littleEndian
+        withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }
+    }
+    append32(2)
+    append16(0x01); append16(ownerPermissions); append32(UInt32.max)
+    append16(0x02); append16(namedUserPermissions); append32(UInt32(geteuid() &+ 1))
+    append16(0x04); append16(groupPermissions); append32(UInt32.max)
+    append16(0x10); append16(maskPermissions); append32(UInt32.max)
+    append16(0x20); append16(otherPermissions); append32(UInt32.max)
+    return data
+}
+#endif
