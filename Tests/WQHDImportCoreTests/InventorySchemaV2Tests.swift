@@ -71,5 +71,14 @@ final class InventorySchemaV2Tests: XCTestCase {
             XCTAssertEqual($0 as? InventoryRepositoryError, .terminalBatchConflict)
         }
         lease.release()
+        XCTAssertThrowsError(try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(
+                id: batch.id,
+                createdAtMilliseconds: batch.createdAtMilliseconds,
+                requestedItemCount: batch.requestedItemCount
+            )
+        )) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .duplicateBatchID)
+        }
     }
 }
