@@ -8,80 +8,337 @@ import Glibc
 enum POSIXDirectoryLockError: Error, Equatable {
     case openFailed(Int32)
     case lockFailed(Int32)
+    case invalidLockFileName
+    case rootUnavailable(Int32)
+    case rootNotDirectory
+    case rootOwnerMismatch
+    case rootPermissionsUnsafe
+    case lockFileNotRegular
+    case lockFileOwnerMismatch
+    case lockFilePermissionsUnsafe
+    case lockFileHardLinked
+    case lockFileIdentityChanged
+    case aclInspectionFailed(Int32)
+    case nonTrivialACL
+    case fileProtectionFailed(Int32)
+    case fileProtectionMismatch
 }
 
-/// Advisory directory lock shared by cooperating repository/store instances.
+/// Advisory lock whose directory and lock entry are always resolved through file descriptors.
 /// The lock file is deliberately persistent: unlinking it could split waiters across inodes.
 final class POSIXDirectoryFileLock: @unchecked Sendable {
-    private let lockURL: URL
+    private let rootDescriptor: Int32
+    private let lockFileName: String
 
-    init(rootURL: URL, lockFileName: String = ".wqhd-staging.lock", fileManager: FileManager) throws {
-        let canonicalRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
-        self.lockURL = canonicalRoot.appendingPathComponent(lockFileName)
-        if !fileManager.fileExists(atPath: lockURL.path) {
+    init(
+        rootURL: URL,
+        lockFileName: String = ".wqhd-staging.lock",
+        fileManager: FileManager
+    ) throws {
+        _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
+        guard Self.isSinglePathComponent(lockFileName) else {
+            throw POSIXDirectoryLockError.invalidLockFileName
+        }
+
+        let descriptor = Self.openRootDirectory(rootURL)
+        guard descriptor >= 0 else {
+            throw POSIXDirectoryLockError.rootUnavailable(errno)
+        }
+        self.rootDescriptor = descriptor
+        self.lockFileName = lockFileName
+
+        do {
+            try Self.validateRootDirectory(descriptor)
+            let (lockDescriptor, created) = try openLockFile(createIfMissing: true)
+            defer { _ = close(lockDescriptor) }
+            if created {
+                guard fchmod(lockDescriptor, mode_t(0o600)) == 0 else {
+                    throw POSIXDirectoryLockError.openFailed(errno)
+                }
+                #if os(iOS)
+                try Self.setCompleteProtection(on: lockDescriptor)
+                #endif
+            }
+            try Self.validateLockDescriptor(lockDescriptor)
+            try Self.validateNameStillReferences(lockDescriptor, name: lockFileName, in: descriptor)
             #if os(iOS)
-            let attributes: [FileAttributeKey: Any] = [
-                .protectionKey: FileProtectionType.complete,
-                .posixPermissions: 0o600
-            ]
-            #else
-            let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+            try Self.verifyCompleteProtection(on: lockDescriptor)
             #endif
-            _ = fileManager.createFile(atPath: lockURL.path, contents: nil, attributes: attributes)
+        } catch {
+            _ = close(descriptor)
+            throw error
         }
-        guard fileManager.fileExists(atPath: lockURL.path) else {
-            throw POSIXDirectoryLockError.openFailed(errno)
-        }
-        #if os(iOS)
-        try fileManager.setAttributes(
-            [.protectionKey: FileProtectionType.complete, .posixPermissions: 0o600],
-            ofItemAtPath: lockURL.path
-        )
-        #else
-        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockURL.path)
-        #endif
+    }
+
+    deinit {
+        _ = close(rootDescriptor)
     }
 
     func tryAcquire(exclusive: Bool) throws -> POSIXFileLockLease? {
-        let descriptor = lockURL.path.withCString { path in
-            open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
-        }
-        guard descriptor >= 0 else {
-            throw POSIXDirectoryLockError.openFailed(errno)
-        }
-
-        let operation = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB
-        while true {
-            if flock(descriptor, operation) == 0 {
-                return POSIXFileLockLease(fileDescriptor: descriptor)
-            }
-            if errno == EINTR { continue }
-            let failure = errno
-            _ = close(descriptor)
-            if failure == EWOULDBLOCK || failure == EAGAIN { return nil }
-            throw POSIXDirectoryLockError.lockFailed(failure)
-        }
+        try acquireLock(exclusive: exclusive, nonblocking: true)
     }
 
     func acquire(exclusive: Bool) throws -> POSIXFileLockLease {
-        let descriptor = lockURL.path.withCString { path in
-            open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        guard let lease = try acquireLock(exclusive: exclusive, nonblocking: false) else {
+            throw POSIXDirectoryLockError.lockFailed(EWOULDBLOCK)
+        }
+        return lease
+    }
+
+    private func acquireLock(exclusive: Bool, nonblocking: Bool) throws -> POSIXFileLockLease? {
+        try Self.validateRootDirectory(rootDescriptor)
+        let descriptor = try openLockFile(createIfMissing: false).descriptor
+        do {
+            try Self.validateLockDescriptor(descriptor)
+            try Self.validateNameStillReferences(descriptor, name: lockFileName, in: rootDescriptor)
+            #if os(iOS)
+            try Self.verifyCompleteProtection(on: descriptor)
+            #endif
+
+            let operation = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0)
+            while true {
+                if flock(descriptor, operation) == 0 {
+                    do {
+                        // Recheck the directory entry after locking to avoid returning a lease
+                        // for an inode that has already been replaced at the lock-file name.
+                        try Self.validateNameStillReferences(descriptor, name: lockFileName, in: rootDescriptor)
+                        return POSIXFileLockLease(fileDescriptor: descriptor)
+                    } catch {
+                        _ = flock(descriptor, LOCK_UN)
+                        throw error
+                    }
+                }
+                if errno == EINTR { continue }
+                let failure = errno
+                if nonblocking && (failure == EWOULDBLOCK || failure == EAGAIN) {
+                    _ = close(descriptor)
+                    return nil
+                }
+                throw POSIXDirectoryLockError.lockFailed(failure)
+            }
+        } catch {
+            _ = close(descriptor)
+            throw error
+        }
+    }
+
+    private func openLockFile(createIfMissing: Bool) throws -> (descriptor: Int32, created: Bool) {
+        let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        if createIfMissing {
+            let createdDescriptor = lockFileName.withCString { name in
+                openat(rootDescriptor, name, flags | O_CREAT | O_EXCL, mode_t(0o600))
+            }
+            if createdDescriptor >= 0 {
+                return (createdDescriptor, true)
+            }
+            let failure = errno
+            guard failure == EEXIST else {
+                throw POSIXDirectoryLockError.openFailed(failure)
+            }
+        }
+
+        // Reject non-regular entries before opening them. O_NONBLOCK prevents FIFO hangs,
+        // but preflight also avoids opening device nodes with potentially observable effects.
+        try Self.validateNamedEntryBeforeOpen(lockFileName, in: rootDescriptor)
+        let descriptor = lockFileName.withCString { name in
+            openat(rootDescriptor, name, flags)
         }
         guard descriptor >= 0 else {
             throw POSIXDirectoryLockError.openFailed(errno)
         }
+        return (descriptor, false)
+    }
 
-        let operation = exclusive ? LOCK_EX : LOCK_SH
-        while true {
-            if flock(descriptor, operation) == 0 {
-                return POSIXFileLockLease(fileDescriptor: descriptor)
+    private static func isSinglePathComponent(_ value: String) -> Bool {
+        !value.isEmpty
+            && value != "."
+            && value != ".."
+            && !value.contains("/")
+            && !value.contains("\0")
+    }
+
+    private static func openRootDirectory(_ rootURL: URL) -> Int32 {
+        // realpath removes platform aliases such as /var -> /private/var. The resulting
+        // physical path is still opened component-by-component with O_NOFOLLOW.
+        guard let physicalPath = rootURL.path.withCString({ realpath($0, nil) }) else {
+            return -1
+        }
+        defer { free(physicalPath) }
+        let path = String(cString: physicalPath)
+        guard path.hasPrefix("/"), !path.contains("\0") else { return -1 }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.contains(where: { $0 == "." || $0 == ".." }) else { return -1 }
+
+        var descriptor = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { return -1 }
+        for component in components {
+            let nextDescriptor = component.withCString { name in
+                openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
             }
-            if errno == EINTR { continue }
-            let failure = errno
             _ = close(descriptor)
-            throw POSIXDirectoryLockError.lockFailed(failure)
+            guard nextDescriptor >= 0 else { return -1 }
+            descriptor = nextDescriptor
+        }
+        return descriptor
+    }
+
+    private static func validateRootDirectory(_ descriptor: Int32) throws {
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0 else {
+            throw POSIXDirectoryLockError.rootUnavailable(errno)
+        }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            throw POSIXDirectoryLockError.rootNotDirectory
+        }
+        guard metadata.st_uid == geteuid() else {
+            throw POSIXDirectoryLockError.rootOwnerMismatch
+        }
+        // Read/execute for other users may be normal for app-support directories. Writes
+        // by group/other users are not acceptable for a lock namespace.
+        guard (metadata.st_mode & mode_t(0o022)) == 0 else {
+            throw POSIXDirectoryLockError.rootPermissionsUnsafe
+        }
+        try validateACL(descriptor, isDirectory: true)
+    }
+
+    private static func validateLockDescriptor(_ descriptor: Int32) throws {
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0 else {
+            throw POSIXDirectoryLockError.openFailed(errno)
+        }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw POSIXDirectoryLockError.lockFileNotRegular
+        }
+        guard metadata.st_uid == geteuid() else {
+            throw POSIXDirectoryLockError.lockFileOwnerMismatch
+        }
+        guard metadata.st_nlink == 1 else {
+            throw POSIXDirectoryLockError.lockFileHardLinked
+        }
+        guard (metadata.st_mode & mode_t(0o7777)) == mode_t(0o600) else {
+            // Existing files are never silently repaired: unsafe metadata is a hard failure.
+            throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
+        }
+        try validateACL(descriptor, isDirectory: false)
+    }
+
+    private static func validateNamedEntryBeforeOpen(_ name: String, in rootDescriptor: Int32) throws {
+        var metadata = stat()
+        guard name.withCString({ fstatat(rootDescriptor, $0, &metadata, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+            throw POSIXDirectoryLockError.openFailed(errno)
+        }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw POSIXDirectoryLockError.lockFileNotRegular
+        }
+        guard metadata.st_uid == geteuid() else {
+            throw POSIXDirectoryLockError.lockFileOwnerMismatch
+        }
+        guard metadata.st_nlink == 1 else {
+            throw POSIXDirectoryLockError.lockFileHardLinked
+        }
+        guard (metadata.st_mode & mode_t(0o7777)) == mode_t(0o600) else {
+            throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
         }
     }
+
+    private static func validateNameStillReferences(
+        _ descriptor: Int32,
+        name: String,
+        in rootDescriptor: Int32
+    ) throws {
+        var namedMetadata = stat()
+        guard name.withCString({ fstatat(rootDescriptor, $0, &namedMetadata, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+            throw POSIXDirectoryLockError.lockFileIdentityChanged
+        }
+        var openedMetadata = stat()
+        guard fstat(descriptor, &openedMetadata) == 0 else {
+            throw POSIXDirectoryLockError.openFailed(errno)
+        }
+        guard (namedMetadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              namedMetadata.st_dev == openedMetadata.st_dev,
+              namedMetadata.st_ino == openedMetadata.st_ino,
+              namedMetadata.st_nlink == openedMetadata.st_nlink,
+              namedMetadata.st_nlink == 1 else {
+            throw POSIXDirectoryLockError.lockFileIdentityChanged
+        }
+    }
+
+    private static func validateACL(_ descriptor: Int32, isDirectory: Bool) throws {
+        #if canImport(Darwin)
+        guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
+            throw POSIXDirectoryLockError.aclInspectionFailed(errno)
+        }
+        defer { _ = acl_free(acl) }
+        var trivial: Int32 = 0
+        guard acl_is_trivial_np(acl, &trivial) == 0 else {
+            throw POSIXDirectoryLockError.aclInspectionFailed(errno)
+        }
+        guard trivial == 1 else {
+            throw POSIXDirectoryLockError.nonTrivialACL
+        }
+        #elseif canImport(Glibc)
+        try validateLinuxACL(descriptor, attributeName: "system.posix_acl_access")
+        if isDirectory {
+            try validateLinuxACL(descriptor, attributeName: "system.posix_acl_default")
+        }
+        #endif
+    }
+
+    #if canImport(Glibc)
+    private static func validateLinuxACL(_ descriptor: Int32, attributeName: String) throws {
+        let length = attributeName.withCString { fgetxattr(descriptor, $0, nil, 0) }
+        if length >= 0 {
+            // Any extended ACL is blocked; mode bits alone are the only accepted policy.
+            throw POSIXDirectoryLockError.nonTrivialACL
+        }
+        if errno == ENODATA { return }
+        throw POSIXDirectoryLockError.aclInspectionFailed(errno)
+    }
+    #endif
+
+    #if os(iOS)
+    private static let completeProtectionClass: UInt32 = 1 // PROTECTION_CLASS_A
+
+    private static func setCompleteProtection(on descriptor: Int32) throws {
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = attrgroup_t(ATTR_CMN_DATA_PROTECT_FLAGS)
+        var protectionClass = completeProtectionClass
+        let result = fsetattrlist(
+            descriptor,
+            &attributes,
+            &protectionClass,
+            MemoryLayout<UInt32>.size,
+            0
+        )
+        guard result == 0 else {
+            throw POSIXDirectoryLockError.fileProtectionFailed(errno)
+        }
+    }
+
+    private static func verifyCompleteProtection(on descriptor: Int32) throws {
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = attrgroup_t(ATTR_CMN_DATA_PROTECT_FLAGS)
+        var values: [UInt32] = [0, 0]
+        let result = values.withUnsafeMutableBytes { buffer in
+            fgetattrlist(
+                descriptor,
+                &attributes,
+                buffer.baseAddress,
+                buffer.count,
+                0
+            )
+        }
+        guard result == 0 else {
+            throw POSIXDirectoryLockError.fileProtectionFailed(errno)
+        }
+        guard values[0] >= UInt32(MemoryLayout<UInt32>.size * 2),
+              values[1] == completeProtectionClass else {
+            throw POSIXDirectoryLockError.fileProtectionMismatch
+        }
+    }
+    #endif
 }
 
 final class POSIXFileLockLease: @unchecked Sendable {
