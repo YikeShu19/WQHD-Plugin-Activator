@@ -177,7 +177,7 @@ public actor ImportManager {
                     )
                     if cancellation.isCancelled || Task.isCancelled || cancellationWasPersisted {
                         cancellation.cancel()
-                        try? stagingStore.remove(objectID: receipt.stagedObjectID)
+                        discardUnreferencedStagedObject(receipt.stagedObjectID)
                         unreferencedStagedObjectID = nil
                         throw StagingStoreError.cancelled
                     }
@@ -218,7 +218,7 @@ public actor ImportManager {
                     )
                 }
                 guard published else {
-                    try? stagingStore.remove(objectID: receipt.stagedObjectID)
+                    discardUnreferencedStagedObject(receipt.stagedObjectID)
                     unreferencedStagedObjectID = nil
                     throw StagingStoreError.cancelled
                 }
