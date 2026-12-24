@@ -3041,3 +3041,123 @@ extension ImportCoreTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
     }
 }
+
+
+extension ImportCoreTests {
+    func testRecoveryFailsClosedWhenOrphanModificationDateIsUnavailable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let orphanID = UUID()
+        let orphanURL = root.appendingPathComponent("objects")
+            .appendingPathComponent(orphanID.uuidString.lowercased())
+        try FileManager.default.createDirectory(
+            at: orphanURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([4])))
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
+            ofItemAtPath: orphanURL.path
+        )
+
+        let metadataHidingManager = MissingModificationDateFileManager(
+            targetPath: orphanURL.path
+        )
+        let guardedStore = try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: FixedCapacityProvider(capacity: 10_000),
+            digestFactory: TestDigestFactory(shouldFail: false),
+            fileManager: metadataHidingManager
+        )
+        let guarded = try guardedStore.recoverOrphanedObjects(
+            referencedIDsProvider: { Set<UUID>() },
+            minimumOrphanAge: 0
+        )
+        XCTAssertEqual(guarded.removedOrphanCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanURL.path))
+
+        let retryStore = try makeStore(at: root)
+        let retried = try retryStore.recoverOrphanedObjects(
+            referencedIDsProvider: { Set<UUID>() },
+            minimumOrphanAge: 0
+        )
+        XCTAssertEqual(retried.removedOrphanCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
+    }
+
+    func testRecoveryRemovalFailureLeavesOrphanForNextPass() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let orphanID = UUID()
+        let orphanURL = root.appendingPathComponent("objects")
+            .appendingPathComponent(orphanID.uuidString.lowercased())
+        let fileManager = FailOnceOrphanRemovalFileManager(
+            targetName: orphanURL.lastPathComponent
+        )
+        try fileManager.createDirectory(
+            at: orphanURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        XCTAssertTrue(fileManager.createFile(atPath: orphanURL.path, contents: Data([5])))
+        try fileManager.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
+            ofItemAtPath: orphanURL.path
+        )
+        let store = try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: FixedCapacityProvider(capacity: 10_000),
+            digestFactory: TestDigestFactory(shouldFail: false),
+            fileManager: fileManager
+        )
+
+        XCTAssertThrowsError(try store.recoverOrphanedObjects(
+            referencedIDsProvider: { Set<UUID>() },
+            minimumOrphanAge: 0
+        ))
+        XCTAssertTrue(fileManager.fileExists(atPath: orphanURL.path))
+
+        let retried = try store.recoverOrphanedObjects(
+            referencedIDsProvider: { Set<UUID>() },
+            minimumOrphanAge: 0
+        )
+        XCTAssertEqual(retried.removedOrphanCount, 1)
+        XCTAssertFalse(fileManager.fileExists(atPath: orphanURL.path))
+    }
+}
+
+private final class MissingModificationDateFileManager: FileManager, @unchecked Sendable {
+    private let targetPath: String
+
+    init(targetPath: String) {
+        self.targetPath = targetPath
+        super.init()
+    }
+
+    override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+        var attributes = try super.attributesOfItem(atPath: path)
+        if path == targetPath {
+            attributes.removeValue(forKey: .modificationDate)
+        }
+        return attributes
+    }
+}
+
+private final class FailOnceOrphanRemovalFileManager: FileManager, @unchecked Sendable {
+    private let failureLock = NSLock()
+    private let targetName: String
+    private var shouldFail = true
+
+    init(targetName: String) {
+        self.targetName = targetName
+        super.init()
+    }
+
+    override func removeItem(at URL: URL) throws {
+        failureLock.lock()
+        let fail = shouldFail && URL.lastPathComponent == targetName
+        if fail { shouldFail = false }
+        failureLock.unlock()
+        if fail { throw TestFailure.injectedRecoveryFailure }
+        try super.removeItem(at: URL)
+    }
+}
