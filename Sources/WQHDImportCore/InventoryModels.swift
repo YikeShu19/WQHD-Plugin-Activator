@@ -12,7 +12,19 @@ public enum ImportBatchStatus: String, Sendable, Codable {
     case queued, importing, completed, completedWithIssues, cancelled, failed, interrupted
 }
 
+private struct TerminalBatchCanonicalSummary: Codable {
+    let batchID: UUID
+    let generation: UUID
+    let status: ImportBatchStatus
+    let requestedItemCount: Int
+    let cancellationRequestID: UUID?
+    let materials: [ImportedMaterialRecord]
+    let issues: [ImportIssueRecord]
+}
+
 public struct TerminalBatchOutcome: Sendable, Equatable, Codable {
+    public let batchID: UUID
+    public let generation: UUID
     public let status: ImportBatchStatus
     public let materialIDs: [UUID]
     public let issueIDs: [UUID]
@@ -32,29 +44,50 @@ public struct TerminalBatchOutcome: Sendable, Equatable, Codable {
         materials: [ImportedMaterialRecord],
         issues: [ImportIssueRecord]
     ) throws {
-        self.status = status
-        self.materialIDs = materials.map(\.id).sorted { $0.uuidString < $1.uuidString }
-        self.issueIDs = issues.map(\.id).sorted { $0.uuidString < $1.uuidString }
-        self.requestedItemCount = requestedItemCount
-        self.cancellationRequestID = cancellationRequestID
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let materialData = try encoder.encode(materials.sorted {
+        let orderedMaterials = materials.sorted {
             if $0.selectionIndex != $1.selectionIndex { return $0.selectionIndex < $1.selectionIndex }
             return $0.id.uuidString < $1.id.uuidString
-        })
-        let issueData = try encoder.encode(issues.sorted { $0.id.uuidString < $1.id.uuidString })
-        let cancellationID = cancellationRequestID?.uuidString.lowercased() ?? "-"
-        var canonical = Data("wqhd-terminal-v1|\(batchID.uuidString.lowercased())|\(generation.uuidString.lowercased())|\(status.rawValue)|\(requestedItemCount)|\(cancellationID)|".utf8)
-        canonical.append(materialData)
-        canonical.append(0)
-        canonical.append(issueData)
+        }
+        let orderedIssues = issues.sorted { $0.id.uuidString < $1.id.uuidString }
+        self.batchID = batchID
+        self.generation = generation
+        self.status = status
+        self.materialIDs = orderedMaterials.map(\.id).sorted { $0.uuidString < $1.uuidString }
+        self.issueIDs = orderedIssues.map(\.id).sorted { $0.uuidString < $1.uuidString }
+        self.requestedItemCount = requestedItemCount
+        self.cancellationRequestID = cancellationRequestID
+
+        let payload = TerminalBatchCanonicalSummary(
+            batchID: batchID,
+            generation: generation,
+            status: status,
+            requestedItemCount: requestedItemCount,
+            cancellationRequestID: cancellationRequestID,
+            materials: orderedMaterials,
+            issues: orderedIssues
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let canonical = try encoder.encode(payload)
         self.canonicalSummary = canonical
         self.summaryFingerprint = Self.fingerprint(canonical)
     }
 
     public static func hasValidFingerprint(_ outcome: TerminalBatchOutcome) -> Bool {
-        outcome.summaryFingerprint == fingerprint(outcome.canonicalSummary)
+        guard outcome.summaryFingerprint == fingerprint(outcome.canonicalSummary),
+              let payload = try? JSONDecoder().decode(
+                TerminalBatchCanonicalSummary.self,
+                from: outcome.canonicalSummary
+              ) else {
+            return false
+        }
+        return payload.batchID == outcome.batchID &&
+            payload.generation == outcome.generation &&
+            payload.status == outcome.status &&
+            payload.requestedItemCount == outcome.requestedItemCount &&
+            payload.cancellationRequestID == outcome.cancellationRequestID &&
+            payload.materials.map(\.id).sorted { $0.uuidString < $1.uuidString } == outcome.materialIDs &&
+            payload.issues.map(\.id).sorted { $0.uuidString < $1.uuidString } == outcome.issueIDs
     }
 
     private static func fingerprint(_ data: Data) -> String {

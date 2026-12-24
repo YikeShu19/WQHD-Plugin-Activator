@@ -665,6 +665,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     public func commitMaterial(_ material: ImportedMaterialRecord, generation: UUID) throws {
+        guard material.transferStatus != .cancelled else {
+            throw InventoryRepositoryError.cancellationNotRequested
+        }
         let lease = try directoryLock.acquire(exclusive: true)
         defer { lease.release() }
         var snapshot = try loadSnapshotUnlocked()
@@ -673,6 +676,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
         guard batch.generation == generation else { throw InventoryRepositoryError.staleGeneration }
         guard batch.status == .importing else { throw InventoryRepositoryError.invalidBatchTransition }
+        guard batch.cancellationRequestID == nil else { throw InventoryRepositoryError.cancellationRequested }
         guard !snapshot.materials.contains(where: { $0.id == material.id }) else {
             throw InventoryRepositoryError.duplicateMaterialID
         }
@@ -693,6 +697,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         issue: ImportIssueRecord?,
         generation: UUID
     ) throws {
+        guard material.transferStatus != .cancelled else {
+            throw InventoryRepositoryError.cancellationNotRequested
+        }
         let lease = try directoryLock.acquire(exclusive: true)
         defer { lease.release() }
         var snapshot = try loadSnapshotUnlocked()
@@ -807,6 +814,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
         guard batch.generation == generation else { throw InventoryRepositoryError.staleGeneration }
         guard batch.status == .importing else { throw InventoryRepositoryError.invalidBatchTransition }
+        guard batch.cancellationRequestID == nil else { throw InventoryRepositoryError.cancellationRequested }
         guard !snapshot.issues.contains(where: { $0.id == issue.id }) else {
             throw InventoryRepositoryError.duplicateIssueID
         }
@@ -1045,8 +1053,11 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
         for batch in snapshot.batches where [.completed, .completedWithIssues, .cancelled, .failed].contains(batch.status) {
             guard let outcome = batch.terminalOutcome,
+                  outcome.batchID == batch.id,
+                  outcome.generation == batch.generation,
                   outcome.status == batch.status,
                   outcome.requestedItemCount == batch.requestedItemCount,
+                  outcome.cancellationRequestID == batch.cancellationRequestID,
                   Set(outcome.materialIDs).count == outcome.materialIDs.count,
                   Set(outcome.issueIDs).count == outcome.issueIDs.count,
                   TerminalBatchOutcome.hasValidFingerprint(outcome) else {

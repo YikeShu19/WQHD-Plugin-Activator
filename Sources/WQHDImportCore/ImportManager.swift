@@ -38,7 +38,7 @@ public actor ImportManager {
     }
 
     public func cancel(batchID: UUID) {
-        try? requestCancellation(batchID: batchID)
+        _ = try? requestCancellation(batchID: batchID)
     }
 
     @discardableResult
@@ -151,8 +151,10 @@ public actor ImportManager {
 
                 // A cancellation that wins after object rename but before inspection
                 // removes the unreferenced object rather than publishing a stale material.
-                if cancellation.isCancelled || Task.isCancelled ||
-                    (try hasPersistentCancellation(batchID: batch.id, generation: batch.generation)) {
+                let cancellationWasPersisted = try hasPersistentCancellation(
+                    batchID: batch.id, generation: batch.generation
+                )
+                if cancellation.isCancelled || Task.isCancelled || cancellationWasPersisted {
                     cancellation.cancel()
                     try? stagingStore.remove(objectID: receipt.stagedObjectID)
                     unreferencedStagedObjectID = nil
@@ -168,8 +170,10 @@ public actor ImportManager {
                         expectedSHA256: receipt.sha256
                     )
                 } catch {
-                    if cancellation.isCancelled || Task.isCancelled ||
-                        (try hasPersistentCancellation(batchID: batch.id, generation: batch.generation)) {
+                    let cancellationWasPersisted = try hasPersistentCancellation(
+                        batchID: batch.id, generation: batch.generation
+                    )
+                    if cancellation.isCancelled || Task.isCancelled || cancellationWasPersisted {
                         cancellation.cancel()
                         try? stagingStore.remove(objectID: receipt.stagedObjectID)
                         unreferencedStagedObjectID = nil
