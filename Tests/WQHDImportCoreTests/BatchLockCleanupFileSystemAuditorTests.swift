@@ -144,7 +144,7 @@ final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
         let outsideFile = outside.appendingPathComponent("external.lock")
         try Data().write(to: outsideFile)
         let link = root.appendingPathComponent(
-            ".wqhd-batch-\\(UUID().uuidString.lowercased()).lock"
+            ".wqhd-batch-\(UUID().uuidString.lowercased()).lock"
         )
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outsideFile)
 
