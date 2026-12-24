@@ -29,6 +29,52 @@ enum POSIXDirectoryLockError: Error, Equatable {
     case nonTrivialACL
     case fileProtectionFailed(Int32)
     case fileProtectionMismatch
+    case initializationStateInvalidTransition
+}
+
+enum POSIXDirectoryLockInitializationPhase: Int {
+    case started = 0
+    case rootOpened
+    case rootValidated
+    case lockEntryOpened
+    case entryConfigured
+    case lockMetadataValidated
+    case nameIdentityValidated
+    case protectionVerified
+    case ready
+    case failed = 100
+}
+
+struct POSIXDirectoryLockInitializationState {
+    private(set) var phase: POSIXDirectoryLockInitializationPhase = .started
+
+    mutating func advance(to next: POSIXDirectoryLockInitializationPhase) throws {
+        let valid: Bool
+        switch (phase, next) {
+        case (.started, .rootOpened),
+             (.rootOpened, .rootValidated),
+             (.rootValidated, .lockEntryOpened),
+             (.lockEntryOpened, .entryConfigured),
+             (.lockEntryOpened, .lockMetadataValidated),
+             (.entryConfigured, .lockMetadataValidated),
+             (.lockMetadataValidated, .nameIdentityValidated),
+             (.nameIdentityValidated, .protectionVerified),
+             (.nameIdentityValidated, .ready),
+             (.protectionVerified, .ready):
+            valid = true
+        default:
+            valid = false
+        }
+        guard valid else {
+            throw POSIXDirectoryLockError.initializationStateInvalidTransition
+        }
+        phase = next
+    }
+
+    mutating func fail() {
+        guard phase != .ready else { return }
+        phase = .failed
+    }
 }
 
 /// Advisory lock whose directory and lock entry are always resolved through file descriptors.
@@ -42,25 +88,42 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         rootURL: URL,
         lockFileName: String = ".wqhd-staging.lock",
         fileManager: FileManager,
-        beforeBlockingLock: (@Sendable () -> Void)? = nil
+        beforeBlockingLock: (@Sendable () -> Void)? = nil,
+        initializationFailureAtPhase: POSIXDirectoryLockInitializationPhase? = nil,
+        initializationPhaseObserver: ((POSIXDirectoryLockInitializationPhase) -> Void)? = nil
     ) throws {
         _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
         guard Self.isSinglePathComponent(lockFileName) else {
             throw POSIXDirectoryLockError.invalidLockFileName
         }
 
+        var initializationState = POSIXDirectoryLockInitializationState()
         let descriptor = Self.openRootDirectory(rootURL)
         guard descriptor >= 0 else {
+            initializationState.fail()
+            initializationPhaseObserver?(.failed)
             throw POSIXDirectoryLockError.rootUnavailable(errno)
         }
         self.rootDescriptor = descriptor
         self.lockFileName = lockFileName
         self.beforeBlockingLock = beforeBlockingLock
 
+        func advanceInitialization(to phase: POSIXDirectoryLockInitializationPhase) throws {
+            try initializationState.advance(to: phase)
+            initializationPhaseObserver?(phase)
+            if initializationFailureAtPhase == phase {
+                throw POSIXDirectoryLockError.openFailed(EIO)
+            }
+        }
+
         do {
+            try advanceInitialization(to: .rootOpened)
             try Self.validateRootDirectory(descriptor)
+            try advanceInitialization(to: .rootValidated)
+
             let (lockDescriptor, created) = try openLockFile(createIfMissing: true)
             defer { _ = close(lockDescriptor) }
+            try advanceInitialization(to: .lockEntryOpened)
             if created {
                 guard fchmod(lockDescriptor, mode_t(0o600)) == 0 else {
                     throw POSIXDirectoryLockError.openFailed(errno)
@@ -68,13 +131,20 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                 #if os(iOS)
                 try Self.setCompleteProtection(on: lockDescriptor)
                 #endif
+                try advanceInitialization(to: .entryConfigured)
             }
             try Self.validateLockDescriptor(lockDescriptor)
+            try advanceInitialization(to: .lockMetadataValidated)
             try Self.validateNameStillReferences(lockDescriptor, name: lockFileName, in: descriptor)
+            try advanceInitialization(to: .nameIdentityValidated)
             #if os(iOS)
             try Self.verifyCompleteProtection(on: lockDescriptor)
+            try advanceInitialization(to: .protectionVerified)
             #endif
+            try advanceInitialization(to: .ready)
         } catch {
+            initializationState.fail()
+            initializationPhaseObserver?(.failed)
             _ = close(descriptor)
             throw error
         }

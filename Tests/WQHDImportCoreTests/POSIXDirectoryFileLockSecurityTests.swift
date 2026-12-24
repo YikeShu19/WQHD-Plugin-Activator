@@ -198,6 +198,50 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         XCTAssertEqual(observedError.value, .lockFilePermissionsUnsafe)
     }
 
+    func testInitializationStateRejectsSkippedPhasesAndCannotRecoverAfterFailure() throws {
+        var state = POSIXDirectoryLockInitializationState()
+        try state.advance(to: .rootOpened)
+        XCTAssertThrowsError(try state.advance(to: .lockEntryOpened)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .initializationStateInvalidTransition)
+        }
+        XCTAssertEqual(state.phase, .rootOpened)
+        state.fail()
+        XCTAssertEqual(state.phase, .failed)
+        XCTAssertThrowsError(try state.advance(to: .ready)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .initializationStateInvalidTransition)
+        }
+    }
+
+    func testInitializationFailureAfterEntryConfigurationRetainsLockAndCanRetry() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        var observedPhases: [POSIXDirectoryLockInitializationPhase] = []
+
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            initializationFailureAtPhase: .entryConfigured,
+            initializationPhaseObserver: { observedPhases.append($0) }
+        )) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .openFailed(EIO))
+        }
+
+        XCTAssertEqual(
+            observedPhases,
+            [.rootOpened, .rootValidated, .lockEntryOpened, .entryConfigured, .failed]
+        )
+        let lockPath = root.appendingPathComponent(".wqhd-staging.lock")
+        let attributes = try FileManager.default.attributesOfItem(atPath: lockPath.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // The failure path intentionally retains the configured inode. A later
+        // initializer must validate and reuse it rather than unlinking/recreating it.
+        let recovered = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let lease = try recovered.tryAcquire(exclusive: true)
+        XCTAssertNotNil(lease)
+        lease?.release()
+    }
+
     #if os(Linux)
     func testRejectsLinuxAccessACLOnLockFile() throws {
         let root = makeTemporaryDirectory()
@@ -245,8 +289,11 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         let descriptor = lock.path.withCString { open($0, O_RDWR | O_CLOEXEC | O_NOFOLLOW) }
         XCTAssertGreaterThanOrEqual(descriptor, 0)
         defer { _ = close(descriptor) }
-        guard let acl = "user::rw-,group::---,other::---".withCString({ acl_from_text($0) }) else {
-            return XCTFail("Could not create the explicit ACL fixture.")
+        // Darwin ACL_TYPE_EXTENDED uses Apple's native ACE text format, not POSIX.1e text.
+        // This stable fixture is adapted from libarchive's macOS ACL test data.
+        let nativeACLText = "!#acl 1\\nuser:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C9:Guest:201:deny:read\\n"
+        guard let acl = nativeACLText.withCString({ acl_from_text($0) }) else {
+            return XCTFail("Could not create the native Darwin extended ACL fixture; errno=\\(errno)")
         }
         defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
         XCTAssertEqual(acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED), 0)
