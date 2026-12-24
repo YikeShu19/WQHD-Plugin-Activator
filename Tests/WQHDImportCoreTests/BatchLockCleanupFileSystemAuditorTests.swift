@@ -1,5 +1,10 @@
 import Foundation
 import XCTest
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 @testable import WQHDImportCore
 
 final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
@@ -155,10 +160,120 @@ final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
         XCTAssertEqual(result.plan.candidateCount, 0)
     }
 
+
+    func testIntermediateParentSymlinkIsRejected() throws {
+        let outside = try makeTemporaryDirectory()
+        let parent = try makeTemporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: outside)
+            try? FileManager.default.removeItem(at: parent)
+        }
+        let realChild = outside.appendingPathComponent("child", isDirectory: true)
+        try FileManager.default.createDirectory(at: realChild, withIntermediateDirectories: false)
+        let middleLink = parent.appendingPathComponent("middle")
+        try FileManager.default.createSymbolicLink(at: middleLink, withDestinationURL: outside)
+        let pathThroughParentLink = middleLink.appendingPathComponent("child", isDirectory: true)
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: pathThroughParentLink)
+
+        XCTAssertEqual(result.failure, .rootUnavailable)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
+    func testHardLinkedManifestIsRejected() throws {
+        let root = try makeTemporaryDirectory()
+        let outside = try makeTemporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        let manifest = root.appendingPathComponent("inventory-v1.json")
+        let externalLink = outside.appendingPathComponent("manifest-alias.json")
+        try JSONEncoder().encode(InventorySnapshot()).write(to: manifest)
+        let linkStatus = manifest.path.withCString { source in
+            externalLink.path.withCString { destination in link(source, destination) }
+        }
+        XCTAssertEqual(linkStatus, 0)
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root)
+
+        XCTAssertEqual(result.failure, .manifestHardLinked)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
+    func testHardLinkedLockEntryIsRejected() throws {
+        let root = try makeTemporaryDirectory()
+        let outside = try makeTemporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        try JSONEncoder().encode(InventorySnapshot()).write(to: root.appendingPathComponent("inventory-v1.json"))
+        let lockName = ".wqhd-batch-\(UUID().uuidString.lowercased()).lock"
+        let lock = root.appendingPathComponent(lockName)
+        let externalLink = outside.appendingPathComponent("lock-alias")
+        XCTAssertTrue(FileManager.default.createFile(atPath: lock.path, contents: Data()))
+        let linkStatus = lock.path.withCString { source in
+            externalLink.path.withCString { destination in link(source, destination) }
+        }
+        XCTAssertEqual(linkStatus, 0)
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root)
+
+        XCTAssertEqual(result.failure, .lockEntryHardLinked)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
+    func testRootOpenPermissionFailureCanBeInjectedDeterministically() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let operations = BatchLockCleanupFileSystemAuditor.FileSystemOperations(
+            openRoot: { _ in errno = EACCES; return -1 },
+            readDirectory: { _ in [] }
+        )
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root, operations: operations)
+
+        XCTAssertEqual(result.failure, .rootUnavailable)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
+    func testDirectoryEnumerationFailureCanBeInjectedDeterministically() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let operations = BatchLockCleanupFileSystemAuditor.FileSystemOperations(
+            openRoot: { _ in open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC) },
+            readDirectory: { _ in throw BatchLockCleanupFileSystemAuditFailure.directoryEnumerationFailed }
+        )
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root, operations: operations)
+
+        XCTAssertEqual(result.failure, .directoryEnumerationFailed)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
+    func testManifestIdentityComparisonRejectsReplacement() {
+        var preflight = stat()
+        preflight.st_dev = 7
+        preflight.st_ino = 11
+        preflight.st_mode = mode_t(S_IFREG)
+        preflight.st_nlink = 1
+        var opened = preflight
+
+        XCTAssertTrue(BatchLockCleanupFileSystemAuditor.hasSameFileIdentity(preflight: preflight, opened: opened))
+        opened.st_ino = 12
+        XCTAssertFalse(BatchLockCleanupFileSystemAuditor.hasSameFileIdentity(preflight: preflight, opened: opened))
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("wqhd-cleanup-audit-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-        return url
+        return url.resolvingSymlinksInPath()
     }
 }
