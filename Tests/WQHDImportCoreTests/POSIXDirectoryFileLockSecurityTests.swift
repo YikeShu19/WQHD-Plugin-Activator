@@ -133,6 +133,117 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         }
     }
 
+
+    func testOwnerValidationRejectsRootAndLockOwnerMismatch() {
+        let current = geteuid()
+        let other = current &+ 1
+        XCTAssertThrowsError(try POSIXDirectoryFileLock.validateOwner(
+            other, expected: current, failure: .rootOwnerMismatch
+        )) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .rootOwnerMismatch)
+        }
+        XCTAssertThrowsError(try POSIXDirectoryFileLock.validateOwner(
+            other, expected: current, failure: .lockFileOwnerMismatch
+        )) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFileOwnerMismatch)
+        }
+    }
+
+    func testMetadataChangedWhileBlockingAcquireWaitsIsRejectedAfterFlock() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let plainCoordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let ready = DispatchSemaphore(value: 0)
+        let continueToFlock = DispatchSemaphore(value: 0)
+        let waitingCoordinator = try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            beforeBlockingLock: {
+                ready.signal()
+                _ = continueToFlock.wait(timeout: .now() + 5)
+            }
+        )
+        let held = try plainCoordinator.acquire(exclusive: true)
+        let finished = DispatchSemaphore(value: 0)
+        let observedError = LockAttemptErrorBox()
+        DispatchQueue.global().async {
+            do {
+                let lease = try waitingCoordinator.acquire(exclusive: true)
+                lease.release()
+            } catch {
+                observedError.set(error as? POSIXDirectoryLockError)
+            }
+            finished.signal()
+        }
+
+        XCTAssertEqual(ready.wait(timeout: .now() + 2), .success)
+        continueToFlock.signal()
+        Thread.sleep(forTimeInterval: 0.15)
+        let lockPath = root.appendingPathComponent(".wqhd-staging.lock")
+        XCTAssertEqual(lockPath.path.withCString { chmod($0, mode_t(0o644)) }, 0)
+        held.release()
+
+        XCTAssertEqual(finished.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(observedError.value, .lockFilePermissionsUnsafe)
+    }
+
+    #if os(Linux)
+    func testRejectsLinuxAccessACLOnLockFile() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let lock = root.appendingPathComponent(".wqhd-staging.lock")
+        XCTAssertTrue(FileManager.default.createFile(atPath: lock.path, contents: Data(), attributes: [.posixPermissions: 0o600]))
+        let acl = makeLinuxExtendedACL(ownerPermissions: 6, namedUserPermissions: 4, groupPermissions: 0, maskPermissions: 6, otherPermissions: 0)
+        let result = lock.path.withCString { path in
+            "system.posix_acl_access".withCString { name in
+                acl.withUnsafeBytes { bytes in
+                    setxattr(path, name, bytes.baseAddress, bytes.count, 0)
+                }
+            }
+        }
+        XCTAssertEqual(result, 0, "The temporary filesystem must support POSIX access ACL fixtures; errno=\\(errno)")
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .nonTrivialACL)
+        }
+    }
+
+    func testRejectsLinuxDefaultACLOnRootDirectory() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let acl = makeLinuxExtendedACL(ownerPermissions: 7, namedUserPermissions: 4, groupPermissions: 0, maskPermissions: 7, otherPermissions: 0)
+        let result = root.path.withCString { path in
+            "system.posix_acl_default".withCString { name in
+                acl.withUnsafeBytes { bytes in
+                    setxattr(path, name, bytes.baseAddress, bytes.count, 0)
+                }
+            }
+        }
+        XCTAssertEqual(result, 0, "The temporary filesystem must support POSIX default ACL fixtures; errno=\\(errno)")
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .nonTrivialACL)
+        }
+    }
+    #endif
+
+    #if canImport(Darwin)
+    func testRejectsExplicitDarwinExtendedACLOnLockFile() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let lock = root.appendingPathComponent(".wqhd-staging.lock")
+        XCTAssertTrue(FileManager.default.createFile(atPath: lock.path, contents: Data(), attributes: [.posixPermissions: 0o600]))
+        let descriptor = lock.path.withCString { open($0, O_RDWR | O_CLOEXEC | O_NOFOLLOW) }
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        defer { _ = close(descriptor) }
+        let acl = "user::rw-,group::---,other::---".withCString { acl_from_text($0) }
+        XCTAssertNotNil(acl)
+        defer { _ = acl_free(acl) }
+        XCTAssertEqual(acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED), 0)
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .nonTrivialACL)
+        }
+    }
+    #endif
+
     private func makeTemporaryDirectory() -> URL {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let root = parent.appendingPathComponent("root", isDirectory: true)

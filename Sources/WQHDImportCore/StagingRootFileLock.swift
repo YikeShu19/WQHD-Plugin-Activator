@@ -36,11 +36,13 @@ enum POSIXDirectoryLockError: Error, Equatable {
 final class POSIXDirectoryFileLock: @unchecked Sendable {
     private let rootDescriptor: Int32
     private let lockFileName: String
+    private let beforeBlockingLock: (@Sendable () -> Void)?
 
     init(
         rootURL: URL,
         lockFileName: String = ".wqhd-staging.lock",
-        fileManager: FileManager
+        fileManager: FileManager,
+        beforeBlockingLock: (@Sendable () -> Void)? = nil
     ) throws {
         _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
         guard Self.isSinglePathComponent(lockFileName) else {
@@ -53,6 +55,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         }
         self.rootDescriptor = descriptor
         self.lockFileName = lockFileName
+        self.beforeBlockingLock = beforeBlockingLock
 
         do {
             try Self.validateRootDirectory(descriptor)
@@ -103,6 +106,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             #endif
 
             let operation = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0)
+            if !nonblocking { beforeBlockingLock?() }
             while true {
                 if flock(descriptor, operation) == 0 {
                     do {
@@ -161,6 +165,14 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
     static func ownerMatches(_ actual: uid_t, expected: uid_t) -> Bool {
         actual == expected
+    }
+
+    static func validateOwner(
+        _ actual: uid_t,
+        expected: uid_t,
+        failure: POSIXDirectoryLockError
+    ) throws {
+        guard ownerMatches(actual, expected: expected) else { throw failure }
     }
 
     static func rootModeIsSafe(_ mode: mode_t) -> Bool {
@@ -223,9 +235,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
             throw POSIXDirectoryLockError.rootNotDirectory
         }
-        guard ownerMatches(metadata.st_uid, expected: geteuid()) else {
-            throw POSIXDirectoryLockError.rootOwnerMismatch
-        }
+        try validateOwner(metadata.st_uid, expected: geteuid(), failure: .rootOwnerMismatch)
         // Read/execute for other users may be normal for app-support directories. Writes
         // by group/other users are not acceptable for a lock namespace.
         guard rootModeIsSafe(metadata.st_mode) else {
@@ -242,9 +252,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw POSIXDirectoryLockError.lockFileNotRegular
         }
-        guard ownerMatches(metadata.st_uid, expected: geteuid()) else {
-            throw POSIXDirectoryLockError.lockFileOwnerMismatch
-        }
+        try validateOwner(metadata.st_uid, expected: geteuid(), failure: .lockFileOwnerMismatch)
         guard metadata.st_nlink == 1 else {
             throw POSIXDirectoryLockError.lockFileHardLinked
         }
@@ -263,9 +271,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw POSIXDirectoryLockError.lockFileNotRegular
         }
-        guard ownerMatches(metadata.st_uid, expected: geteuid()) else {
-            throw POSIXDirectoryLockError.lockFileOwnerMismatch
-        }
+        try validateOwner(metadata.st_uid, expected: geteuid(), failure: .lockFileOwnerMismatch)
         guard metadata.st_nlink == 1 else {
             throw POSIXDirectoryLockError.lockFileHardLinked
         }
@@ -306,7 +312,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             if failure == ENOENT { return }
             throw POSIXDirectoryLockError.aclInspectionFailed(failure)
         }
-        defer { _ = acl_free(acl.rawValue) }
+        defer { _ = acl_free(acl) }
         // A non-null ACL_TYPE_EXTENDED result means explicit ACL metadata is
         // present. Reject it conservatively rather than relying on a
         // non-portable triviality helper unavailable in the Darwin SDK.
