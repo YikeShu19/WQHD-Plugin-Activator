@@ -1,0 +1,56 @@
+name: Swift Darwin Intel fallback validation
+
+on:
+  push:
+    branches:
+      - work/p2-mvp1-import
+    paths:
+      - ".github/workflows/swift-darwin-intel-fallback.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wqhd-p2-darwin-intel-fallback-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-darwin-intel-fallback:
+    name: Darwin Intel exact-source validation
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      EXPECTED_SOURCE_SHA: 4f4ce52cd2c5e34bfcc5c0863daa52350bb122ac
+    steps:
+      - name: Check out exact source under test
+        uses: actions/checkout@v4
+        with:
+          ref: 4f4ce52cd2c5e34bfcc5c0863daa52350bb122ac
+
+      - name: Assert exact source revision
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          echo "Expected source SHA: ${EXPECTED_SOURCE_SHA}"
+          echo "Checked out source SHA: ${actual}"
+          test "${actual}" = "${EXPECTED_SOURCE_SHA}"
+
+      - name: Set up Swift 6.2.1
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.2.1"
+
+      - name: Report platform
+        run: swift --version && uname -a
+
+      - name: Build lock probe helper (Debug)
+        run: swift build --product WQHDLockProbe
+
+      - name: Run Debug XCTest suite
+        run: WQHD_LOCK_PROBE_PATH="$(swift build --show-bin-path)/WQHDLockProbe" swift test -c debug
+
+      - name: Build Release
+        run: swift build -c release
+
+      - name: Run Release XCTest suite
+        run: WQHD_LOCK_PROBE_PATH="$(swift build -c release --show-bin-path)/WQHDLockProbe" swift test -c release
