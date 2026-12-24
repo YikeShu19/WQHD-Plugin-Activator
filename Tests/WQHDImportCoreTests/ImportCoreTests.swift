@@ -3169,7 +3169,7 @@ extension ImportCoreTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = try JSONInventoryRepository(
             directoryURL: root,
-            snapshotCommitter: FailingAfterInitialSnapshotCommitter()
+            snapshotCommitter: FailOnceSnapshotCommitter(failingCommitIndex: 3)
         )
         let lease = try repository.beginBatchAndAcquireActivity(
             ImportBatchRecord(createdAtMilliseconds: 50, requestedItemCount: 1)
@@ -3202,5 +3202,27 @@ extension ImportCoreTests {
             try retryRepository.loadSnapshot().batches.first?.cancellationRequestID,
             requestID
         )
+    }
+}
+
+
+private final class FailOnceSnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
+    private let lock = NSLock()
+    private let failingCommitIndex: Int
+    private var commitCount = 0
+
+    init(failingCommitIndex: Int) {
+        self.failingCommitIndex = failingCommitIndex
+    }
+
+    func commit(_ data: Data, to destinationURL: URL) throws {
+        lock.lock()
+        commitCount += 1
+        let current = commitCount
+        lock.unlock()
+        if current == failingCommitIndex {
+            throw TestFailure.injectedCommitFailure
+        }
+        try data.write(to: destinationURL, options: [.atomic])
     }
 }
