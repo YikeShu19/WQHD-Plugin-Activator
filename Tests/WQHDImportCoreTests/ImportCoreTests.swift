@@ -3545,10 +3545,11 @@ extension ImportCoreTests {
             repository: repository,
             inspector: ReadyInspector()
         )
+        let importPolicy = testPolicy(single: 100, batch: 100)
         let task = Task {
             try await manager.importBatch(
                 selections: [selection],
-                policy: testPolicy(single: 100, batch: 100),
+                policy: importPolicy,
                 batchID: batchID
             )
         }
