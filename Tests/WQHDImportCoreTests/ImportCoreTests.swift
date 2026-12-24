@@ -3358,3 +3358,102 @@ extension ImportCoreTests {
         XCTAssertEqual(completed.batches.first?.terminalOutcome?.materialIDs, [cancelled.id])
     }
 }
+
+
+extension ImportCoreTests {
+    func testCommitOutcomeManifestFailurePreservesSnapshotAndCanRetry() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(
+            directoryURL: root,
+            snapshotCommitter: FailOnceSnapshotCommitter(failingCommitIndex: 3)
+        )
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 80, requestedItemCount: 1)
+        )
+        defer { lease.release() }
+        let material = ImportedMaterialRecord(
+            batchID: lease.batch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 80,
+            safeDisplayName: "outcome-retry.bin",
+            declaredExtension: "bin",
+            byteCount: 1,
+            sha256: String(repeating: "c", count: 64),
+            stagedObjectID: UUID(),
+            transferStatus: .staged,
+            inspectionStatus: .ready
+        )
+        let issue = ImportIssueRecord(
+            batchID: lease.batch.id,
+            materialID: material.id,
+            code: "inspection_warning",
+            stage: "INSPECTION",
+            message: "Synthetic issue for atomic outcome publication.",
+            retryable: true
+        )
+        let manifestURL = root.appendingPathComponent("inventory-v1.json")
+        let before = try Data(contentsOf: manifestURL)
+
+        XCTAssertThrowsError(try repository.commitOutcome(
+            material, issue: issue, generation: lease.generation
+        )) {
+            XCTAssertEqual($0 as? TestFailure, .injectedCommitFailure)
+        }
+        XCTAssertEqual(try Data(contentsOf: manifestURL), before)
+
+        let afterFailure = try JSONInventoryRepository(directoryURL: root)
+        let failedSnapshot = try afterFailure.loadSnapshot()
+        XCTAssertTrue(failedSnapshot.materials.isEmpty)
+        XCTAssertTrue(failedSnapshot.issues.isEmpty)
+        XCTAssertTrue(failedSnapshot.batches.first?.materialIDs.isEmpty == true)
+        XCTAssertTrue(failedSnapshot.batches.first?.issueIDs.isEmpty == true)
+
+        let retryRepository = try JSONInventoryRepository(directoryURL: root)
+        try retryRepository.commitOutcome(material, issue: issue, generation: lease.generation)
+        let completed = try retryRepository.loadSnapshot()
+        XCTAssertEqual(completed.materials, [material])
+        XCTAssertEqual(completed.issues, [issue])
+        XCTAssertEqual(completed.batches.first?.materialIDs, [material.id])
+        XCTAssertEqual(completed.batches.first?.issueIDs, [issue.id])
+    }
+
+    func testImportManagerRetriesTransientOutcomeManifestFailureWithoutDowngradingMaterial() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(
+            displayName: "retry-staged.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let repository = try JSONInventoryRepository(
+            directoryURL: root.appendingPathComponent("inventory"),
+            snapshotCommitter: FailOnceSnapshotCommitter(failingCommitIndex: 3)
+        )
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: store,
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+
+        let result = try await manager.importBatch(
+            selections: [selection],
+            policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .completed)
+        XCTAssertEqual(result.materials.count, 1)
+        XCTAssertEqual(result.materials.first?.transferStatus, .staged)
+        XCTAssertEqual(result.materials.first?.inspectionStatus, .ready)
+        XCTAssertEqual(try repository.loadSnapshot().materials, result.materials)
+        XCTAssertEqual(adapter.startCount, 1)
+        XCTAssertEqual(adapter.stopCount, 1)
+        XCTAssertEqual(
+            try store.withReadOnlyData(objectID: try XCTUnwrap(result.materials.first?.stagedObjectID)) { $0 },
+            Data([1, 2, 3, 4])
+        )
+    }
+}
