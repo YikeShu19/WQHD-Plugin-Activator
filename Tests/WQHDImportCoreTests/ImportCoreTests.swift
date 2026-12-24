@@ -3571,3 +3571,96 @@ extension ImportCoreTests {
         )
     }
 }
+
+
+private final class FailTwiceSnapshotCommitter: InventorySnapshotCommitter, @unchecked Sendable {
+    private let lock = NSLock()
+    private var commitCount = 0
+
+    func commit(_ data: Data, to destinationURL: URL) throws {
+        lock.lock()
+        commitCount += 1
+        let current = commitCount
+        lock.unlock()
+        if current == 3 || current == 4 {
+            throw TestFailure.injectedCommitFailure
+        }
+        try data.write(to: destinationURL, options: [.atomic])
+    }
+}
+
+private final class FailOnceStagedObjectRemovalFileManager: FileManager, @unchecked Sendable {
+    private let failureLock = NSLock()
+    private var shouldFail = true
+
+    override func removeItem(at URL: URL) throws {
+        failureLock.lock()
+        let isStagedObject = URL.deletingLastPathComponent().lastPathComponent == "objects"
+        let fail = shouldFail && isStagedObject
+        if fail { shouldFail = false }
+        failureLock.unlock()
+        if fail { throw TestFailure.injectedCleanupFailure }
+        try super.removeItem(at: URL)
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerExceptionCleanupFailureLeavesRecoverableUnreferencedObject() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let fileManager = FailOnceStagedObjectRemovalFileManager()
+        let store = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: FixedCapacityProvider(capacity: 10_000),
+            digestFactory: TestDigestFactory(shouldFail: false),
+            fileManager: fileManager
+        )
+        let repository = try JSONInventoryRepository(
+            directoryURL: inventoryRoot,
+            snapshotCommitter: FailTwiceSnapshotCommitter()
+        )
+        let selection = DocumentSelection(
+            displayName: "exception-cleanup.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([9, 8, 7, 6])])
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: store,
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+
+        let result = try await manager.importBatch(
+            selections: [selection],
+            policy: testPolicy(single: 100, batch: 100)
+        )
+
+        XCTAssertEqual(result.batch.status, .failed)
+        XCTAssertEqual(result.materials.first?.transferStatus, .failed)
+        XCTAssertNil(result.materials.first?.stagedObjectID)
+        let objectFiles = try FileManager.default.contentsOfDirectory(
+            at: stagingRoot.appendingPathComponent("objects"),
+            includingPropertiesForKeys: nil
+        )
+        XCTAssertEqual(objectFiles.count, 1)
+        let orphanURL = try XCTUnwrap(objectFiles.first)
+        XCTAssertTrue(try repository.referencedStagedObjectIDs().isDisjoint(with: [
+            try XCTUnwrap(UUID(uuidString: orphanURL.lastPathComponent))
+        ]))
+
+        try fileManager.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
+            ofItemAtPath: orphanURL.path
+        )
+        let recovered = try store.recoverOrphanedObjects(
+            referencedIDsProvider: { try repository.referencedStagedObjectIDs() },
+            minimumOrphanAge: 0
+        )
+        XCTAssertEqual(recovered.removedOrphanCount, 1)
+        XCTAssertFalse(fileManager.fileExists(atPath: orphanURL.path))
+    }
+}

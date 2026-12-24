@@ -234,7 +234,7 @@ public actor ImportManager {
             } catch InventoryRepositoryError.cancellationRequested {
                 cancellation.cancel()
                 if let objectID = unreferencedStagedObjectID {
-                    try? stagingStore.remove(objectID: objectID)
+                    discardUnreferencedStagedObject(objectID)
                     unreferencedStagedObjectID = nil
                 }
                 try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
@@ -250,7 +250,7 @@ public actor ImportManager {
                 break
             } catch StagingStoreError.cancelled {
                 if let objectID = unreferencedStagedObjectID {
-                    try? stagingStore.remove(objectID: objectID)
+                    discardUnreferencedStagedObject(objectID)
                 }
                 try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
                 let material = cancelledMaterial(
@@ -266,7 +266,7 @@ public actor ImportManager {
                 break
             } catch {
                 if let objectID = unreferencedStagedObjectID {
-                    try? stagingStore.remove(objectID: objectID)
+                    discardUnreferencedStagedObject(objectID)
                 }
                 let cancellationWasPersisted = try hasPersistentCancellation(
                     batchID: batch.id, generation: batch.generation
@@ -405,6 +405,19 @@ public actor ImportManager {
             } catch {
                 throw firstError
             }
+        }
+    }
+
+    /// Best-effort compensation for an object that has not been published.
+    /// Re-read manifest references before deletion: a failed/ambiguous commit may
+    /// have published the object even when the caller observed an error.
+    /// If either the reference read or deletion fails, leave the object for orphan recovery.
+    private func discardUnreferencedStagedObject(_ objectID: UUID) {
+        do {
+            guard try !repository.referencedStagedObjectIDs().contains(objectID) else { return }
+            try stagingStore.remove(objectID: objectID)
+        } catch {
+            // Fail closed. The recovery pass will re-check manifest references and age.
         }
     }
 
