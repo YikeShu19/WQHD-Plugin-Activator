@@ -3457,3 +3457,116 @@ extension ImportCoreTests {
         )
     }
 }
+
+
+private final class OutcomeSignallingInventoryRepository: InventoryRepository, @unchecked Sendable {
+    private let base: any InventoryRepository
+    private let onOutcomeCommitted: @Sendable () -> Void
+
+    init(
+        base: any InventoryRepository,
+        onOutcomeCommitted: @escaping @Sendable () -> Void
+    ) {
+        self.base = base
+        self.onOutcomeCommitted = onOutcomeCommitted
+    }
+
+    func loadSnapshot() throws -> InventorySnapshot {
+        try base.loadSnapshot()
+    }
+
+    func beginBatchAndAcquireActivity(_ batch: ImportBatchRecord) throws -> InventoryBatchActivityLease {
+        try base.beginBatchAndAcquireActivity(batch)
+    }
+
+    func reconcileInterruptedBatches() throws -> Int {
+        try base.reconcileInterruptedBatches()
+    }
+
+    func requestCancellation(
+        batchID: UUID,
+        generation: UUID,
+        requestID: UUID
+    ) throws -> CancellationRequestResult {
+        try base.requestCancellation(batchID: batchID, generation: generation, requestID: requestID)
+    }
+
+    func commitOutcome(
+        _ material: ImportedMaterialRecord,
+        issue: ImportIssueRecord?,
+        generation: UUID
+    ) throws {
+        try base.commitOutcome(material, issue: issue, generation: generation)
+        onOutcomeCommitted()
+    }
+
+    func commitCancelledOutcome(_ material: ImportedMaterialRecord, generation: UUID) throws {
+        try base.commitCancelledOutcome(material, generation: generation)
+    }
+
+    func commitTerminalBatch(
+        batchID: UUID,
+        generation: UUID,
+        status: ImportBatchStatus
+    ) throws {
+        try base.commitTerminalBatch(batchID: batchID, generation: generation, status: status)
+    }
+
+    func removeMaterial(id: UUID) throws -> RemovalResult {
+        try base.removeMaterial(id: id)
+    }
+
+    func referencedStagedObjectIDs() throws -> Set<UUID> {
+        try base.referencedStagedObjectIDs()
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerCancellationAfterLastMaterialPublicationWinsFinalTerminalGate() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let batchID = UUID()
+        let selection = DocumentSelection(
+            displayName: "final-gate.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([4, 3, 2, 1])])
+        let store = try makeStore(at: root.appendingPathComponent("staging"))
+        let baseRepository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let outcomeCommitted = DispatchSemaphore(value: 0)
+        let repository = OutcomeSignallingInventoryRepository(
+            base: baseRepository,
+            onOutcomeCommitted: { outcomeCommitted.signal() }
+        )
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: store,
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+        let task = Task {
+            try await manager.importBatch(
+                selections: [selection],
+                policy: testPolicy(single: 100, batch: 100),
+                batchID: batchID
+            )
+        }
+
+        XCTAssertEqual(outcomeCommitted.wait(timeout: .now() + 3), .success)
+        await manager.cancel(batchID: batchID)
+        let result = try await task.value
+
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.count, 1)
+        XCTAssertEqual(result.materials.first?.transferStatus, .staged)
+        XCTAssertNotNil(result.batch.cancellationRequestID)
+        XCTAssertEqual(result.batch.terminalOutcome?.status, .cancelled)
+        XCTAssertEqual(result.batch.terminalOutcome?.materialIDs, result.materials.map(\.id))
+        XCTAssertEqual(try baseRepository.loadSnapshot().materials, result.materials)
+        XCTAssertEqual(
+            try store.withReadOnlyData(objectID: try XCTUnwrap(result.materials.first?.stagedObjectID)) { $0 },
+            Data([4, 3, 2, 1])
+        )
+    }
+}
