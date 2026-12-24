@@ -3062,12 +3062,11 @@ extension ImportCoreTests {
 
         let attributesProvider: (String) throws -> [FileAttributeKey: Any] = { path in
             var attributes = try FileManager.default.attributesOfItem(atPath: path)
-            if path == orphanURL.path {
-                attributes.removeValue(forKey: .modificationDate)
-            }
+            attributes.removeValue(forKey: .modificationDate)
             return attributes
         }
-        XCTAssertNil(try attributesProvider(orphanURL.path)[.modificationDate])
+        let injectedAttributes = try attributesProvider(orphanURL.path)
+        XCTAssertNil(injectedAttributes[.modificationDate])
 
         let guardedStore = try LocalStagingStore(
             rootURL: root,
