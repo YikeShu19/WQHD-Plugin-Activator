@@ -59,7 +59,7 @@ final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
 
         let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root)
 
-        XCTAssertEqual(result.failure, .manifestOpenFailed)
+        XCTAssertEqual(result.failure, .manifestNotRegular)
         XCTAssertEqual(result.plan.status, .blockedFailClosed)
         XCTAssertEqual(result.plan.candidateCount, 0)
     }
@@ -113,6 +113,44 @@ final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
         let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: link)
 
         XCTAssertEqual(result.failure, .rootUnavailable)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
+
+    func testFIFOMManifestIsRejectedWithoutBlocking() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fifo = root.appendingPathComponent("inventory-v1.json")
+        let status = fifo.path.withCString { path in
+            mkfifo(path, mode_t(0o600))
+        }
+        XCTAssertEqual(status, 0)
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root)
+
+        XCTAssertEqual(result.failure, .manifestNotRegular)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
+    func testSymlinkLockEntryIsRejectedWithoutFollowingIt() throws {
+        let root = try makeTemporaryDirectory()
+        let outside = try makeTemporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        let outsideFile = outside.appendingPathComponent("external.lock")
+        try Data().write(to: outsideFile)
+        let link = root.appendingPathComponent(
+            ".wqhd-batch-\\(UUID().uuidString.lowercased()).lock"
+        )
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outsideFile)
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root)
+
+        XCTAssertEqual(result.failure, .lockEntryNotRegular)
         XCTAssertEqual(result.plan.status, .blockedFailClosed)
         XCTAssertEqual(result.plan.candidateCount, 0)
     }

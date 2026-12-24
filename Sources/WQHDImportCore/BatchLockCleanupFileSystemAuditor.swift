@@ -70,8 +70,24 @@ public enum BatchLockCleanupFileSystemAuditor {
             return blocked(.lockEntryInspectionFailed, directoryEntryNames: directoryNames)
         }
 
+        var manifestEntryMetadata = stat()
+        let manifestEntryStatus = manifestFileName.withCString { name in
+            fstatat(rootDescriptor, name, &manifestEntryMetadata, AT_SYMLINK_NOFOLLOW)
+        }
+        guard manifestEntryStatus == 0 else {
+            if errno == ENOENT {
+                return blocked(.manifestMissing, directoryEntryNames: directoryNames)
+            }
+            return blocked(.manifestOpenFailed, directoryEntryNames: directoryNames)
+        }
+        guard (manifestEntryMetadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            return blocked(.manifestNotRegular, directoryEntryNames: directoryNames)
+        }
+
+        // O_NONBLOCK prevents a raced replacement with a FIFO from hanging the audit.
+        // It has no blocking effect on a regular file.
         let manifestDescriptor = manifestFileName.withCString { name in
-            openat(rootDescriptor, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            openat(rootDescriptor, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         }
         guard manifestDescriptor >= 0 else {
             if errno == ENOENT {
