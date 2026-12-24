@@ -3648,9 +3648,8 @@ extension ImportCoreTests {
         )
         XCTAssertEqual(objectFiles.count, 1)
         let orphanURL = try XCTUnwrap(objectFiles.first)
-        XCTAssertTrue(try repository.referencedStagedObjectIDs().isDisjoint(with: [
-            try XCTUnwrap(UUID(uuidString: orphanURL.lastPathComponent))
-        ]))
+        let orphanID = try XCTUnwrap(UUID(uuidString: orphanURL.lastPathComponent))
+        XCTAssertFalse(try repository.referencedStagedObjectIDs().contains(orphanID))
 
         try fileManager.setAttributes(
             [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],

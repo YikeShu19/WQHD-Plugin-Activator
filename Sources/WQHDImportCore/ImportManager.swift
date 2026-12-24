@@ -158,7 +158,7 @@ public actor ImportManager {
                 )
                 if cancellation.isCancelled || Task.isCancelled || cancellationWasPersisted {
                     cancellation.cancel()
-                    try? stagingStore.remove(objectID: receipt.stagedObjectID)
+                    discardUnreferencedStagedObject(receipt.stagedObjectID)
                     unreferencedStagedObjectID = nil
                     throw StagingStoreError.cancelled
                 }
@@ -414,7 +414,8 @@ public actor ImportManager {
     /// If either the reference read or deletion fails, leave the object for orphan recovery.
     private func discardUnreferencedStagedObject(_ objectID: UUID) {
         do {
-            guard try !repository.referencedStagedObjectIDs().contains(objectID) else { return }
+            let referencedIDs = try repository.referencedStagedObjectIDs()
+            guard !referencedIDs.contains(objectID) else { return }
             try stagingStore.remove(objectID: objectID)
         } catch {
             // Fail closed. The recovery pass will re-check manifest references and age.
