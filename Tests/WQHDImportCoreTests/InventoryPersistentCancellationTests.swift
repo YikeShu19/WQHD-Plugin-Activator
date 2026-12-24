@@ -135,6 +135,82 @@ final class InventoryPersistentCancellationTests: XCTestCase {
         XCTAssertEqual(try repository.loadSnapshot(), before)
     }
 
+    func testFailedObjectDeletionAfterManifestRemovalFallsBackToOrphanRecovery() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let repository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let fileManager = PersistentFailOnceObjectRemovalFileManager()
+        let store = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: PersistentTestCapacityProvider(),
+            digestFactory: PersistentTestDigestFactory(),
+            fileManager: fileManager
+        )
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 9, requestedItemCount: 1)
+        )
+        defer { lease.release() }
+
+        let bytes = Data([0xcf, 0xfa, 0xed, 0xfe])
+        var budget = try BatchBudget(policy: ImportPolicy(
+            version: 1,
+            maxSingleItemBytes: 100,
+            maxBatchItems: 1,
+            maxBatchBytes: 100,
+            minimumFreeSpaceReserveBytes: 0,
+            copyChunkBytes: 4096,
+            maxConcurrentCopies: 1
+        ))
+        let receipt = try store.stage(
+            from: PersistentTestByteReader(data: bytes, state: PersistentTestReaderState()),
+            expectedSourceBytes: Int64(bytes.count),
+            policy: ImportPolicy(
+                version: 1,
+                maxSingleItemBytes: 100,
+                maxBatchItems: 1,
+                maxBatchBytes: 100,
+                minimumFreeSpaceReserveBytes: 0,
+                copyChunkBytes: 4096,
+                maxConcurrentCopies: 1
+            ),
+            budget: &budget
+        )
+        let material = ImportedMaterialRecord(
+            batchID: lease.batch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 9,
+            safeDisplayName: "delete-fallback.bin",
+            declaredExtension: "bin",
+            byteCount: receipt.byteCount,
+            sha256: receipt.sha256,
+            stagedObjectID: receipt.stagedObjectID,
+            transferStatus: .staged,
+            inspectionStatus: .ready
+        )
+        try repository.commitOutcome(material, issue: nil, generation: lease.generation)
+
+        let removal = try repository.removeMaterial(id: material.id)
+        XCTAssertEqual(removal.stagedObjectID, receipt.stagedObjectID)
+        fileManager.failNextRemoval(of: receipt.stagedObjectID.uuidString.lowercased())
+        XCTAssertThrowsError(try store.remove(objectID: receipt.stagedObjectID))
+        XCTAssertTrue(fileManager.fileExists(
+            atPath: stagingRoot.appendingPathComponent(
+                "objects/\(receipt.stagedObjectID.uuidString.lowercased())"
+            ).path
+        ))
+        XCTAssertTrue(try repository.referencedStagedObjectIDs().isEmpty)
+
+        let recovery = try repository.recoverStagingStore(store, minimumOrphanAge: 0)
+        XCTAssertEqual(recovery.removedOrphanCount, 1)
+        XCTAssertFalse(fileManager.fileExists(
+            atPath: stagingRoot.appendingPathComponent(
+                "objects/\(receipt.stagedObjectID.uuidString.lowercased())"
+            ).path
+        ))
+    }
+
     func testTerminalCommitWinningRaceRejectsLateCancellation() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -632,6 +708,36 @@ private struct PersistentFailingByteReader: CoordinatedByteReader {
 
     func read(maxBytes: Int) throws -> Data? {
         try control.read()
+    }
+}
+
+private enum PersistentInjectedRemovalError: Error {
+    case failed
+}
+
+private final class PersistentFailOnceObjectRemovalFileManager: FileManager, @unchecked Sendable {
+    private let failureLock = NSLock()
+    private var targetName: String?
+    private var shouldFail = false
+
+    override init() {
+        super.init()
+    }
+
+    func failNextRemoval(of name: String) {
+        failureLock.lock()
+        targetName = name
+        shouldFail = true
+        failureLock.unlock()
+    }
+
+    override func removeItem(at URL: URL) throws {
+        failureLock.lock()
+        let fail = shouldFail && URL.lastPathComponent == targetName
+        if fail { shouldFail = false }
+        failureLock.unlock()
+        if fail { throw PersistentInjectedRemovalError.failed }
+        try super.removeItem(at: URL)
     }
 }
 
