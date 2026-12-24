@@ -44,7 +44,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
         let lock = root.appendingPathComponent(".wqhd-staging.lock")
         let result = lock.path.withCString { mkfifo($0, mode_t(0o600)) }
-        XCTAssertEqual(result, 0, "Could not create stable FIFO fixture; errno=\\(errno)")
+        XCTAssertEqual(result, 0, "Could not create stable FIFO fixture; errno=\(errno)")
 
         XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
             XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFileNotRegular)
@@ -228,6 +228,48 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         }
     }
 
+    func testInitializationSyscallBoundaryFailuresFailClosedAndCanRetry() throws {
+        let cases: [(POSIXDirectoryLockInitializationSyscall, POSIXDirectoryLockError, Bool)] = [
+            (.rootMetadataFstat, .rootUnavailable(EIO), false),
+            (.rootACLInspection, .aclInspectionFailed(EIO), false),
+            (.lockCreateOpenAt, .openFailed(EIO), false),
+            (.lockPermissionFchmod, .openFailed(EIO), true),
+            (.lockMetadataFstat, .openFailed(EIO), true),
+            (.lockACLInspection, .aclInspectionFailed(EIO), true),
+            (.nameIdentityFstatat, .lockFileIdentityChanged, true)
+        ]
+
+        for (operation, expectedError, lockEntryExpected) in cases {
+            let root = makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+
+            XCTAssertThrowsError(try POSIXDirectoryFileLock(
+                rootURL: root,
+                fileManager: .default,
+                initializationFailureAtSyscall: operation
+            )) { error in
+                XCTAssertEqual(error as? POSIXDirectoryLockError, expectedError, "Injected operation: \(operation)")
+            }
+
+            let lockURL = root.appendingPathComponent(".wqhd-staging.lock")
+            XCTAssertEqual(
+                FileManager.default.fileExists(atPath: lockURL.path),
+                lockEntryExpected,
+                "Unexpected lock entry state after injected operation: \(operation)"
+            )
+            if lockEntryExpected {
+                var metadata = stat()
+                XCTAssertEqual(lockURL.path.withCString { lstat($0, &metadata) }, 0)
+                XCTAssertEqual(metadata.st_mode & mode_t(S_IFMT), mode_t(S_IFREG))
+            }
+
+            let recovered = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+            let lease = try recovered.tryAcquire(exclusive: true)
+            XCTAssertNotNil(lease, "Retry failed after injected operation: \(operation)")
+            lease?.release()
+        }
+    }
+
     func testInitializationFailureAfterEntryConfigurationRetainsLockAndCanRetry() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
@@ -272,7 +314,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(result, 0, "The temporary filesystem must support POSIX access ACL fixtures; errno=\\(errno)")
+        XCTAssertEqual(result, 0, "The temporary filesystem must support POSIX access ACL fixtures; errno=\(errno)")
         XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
             XCTAssertEqual(error as? POSIXDirectoryLockError, .nonTrivialACL)
         }
@@ -289,7 +331,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(result, 0, "The temporary filesystem must support POSIX default ACL fixtures; errno=\\(errno)")
+        XCTAssertEqual(result, 0, "The temporary filesystem must support POSIX default ACL fixtures; errno=\(errno)")
         XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
             XCTAssertEqual(error as? POSIXDirectoryLockError, .nonTrivialACL)
         }
@@ -333,7 +375,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         user:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C9:Guest:201:deny:read
         """
         guard let acl = nativeACLText.withCString({ acl_from_text($0) }) else {
-            return XCTFail("Could not create the native Darwin directory ACL fixture; errno=\\(errno)")
+            return XCTFail("Could not create the native Darwin directory ACL fixture; errno=\(errno)")
         }
         defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
         XCTAssertEqual(acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED), 0)
