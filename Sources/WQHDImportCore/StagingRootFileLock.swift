@@ -3,6 +3,13 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+@_silgen_name("fgetxattr")
+private func wqhd_fgetxattr(
+    _ descriptor: Int32,
+    _ attributeName: UnsafePointer<CChar>,
+    _ value: UnsafeMutableRawPointer?,
+    _ size: Int
+) -> Int
 #endif
 
 enum POSIXDirectoryLockError: Error, Equatable {
@@ -286,7 +293,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
     #if canImport(Glibc)
     private static func validateLinuxACL(_ descriptor: Int32, attributeName: String) throws {
-        let length = attributeName.withCString { fgetxattr(descriptor, $0, nil, 0) }
+        let length = attributeName.withCString { wqhd_fgetxattr(descriptor, $0, nil, 0) }
         if length >= 0 {
             // Any extended ACL is blocked; mode bits alone are the only accepted policy.
             throw POSIXDirectoryLockError.nonTrivialACL
