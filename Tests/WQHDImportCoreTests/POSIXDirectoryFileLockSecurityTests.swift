@@ -204,7 +204,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
         let lock = root.appendingPathComponent(".wqhd-staging.lock")
         XCTAssertTrue(FileManager.default.createFile(atPath: lock.path, contents: Data(), attributes: [.posixPermissions: 0o600]))
-        let acl = makeLinuxExtendedACL(ownerPermissions: 6, namedUserPermissions: 4, groupPermissions: 0, maskPermissions: 6, otherPermissions: 0)
+        let acl = makeLinuxExtendedACL(ownerPermissions: 6, namedUserPermissions: 4, groupPermissions: 0, maskPermissions: 0, otherPermissions: 0)
         let result = lock.path.withCString { path in
             "system.posix_acl_access".withCString { name in
                 acl.withUnsafeBytes { bytes in
