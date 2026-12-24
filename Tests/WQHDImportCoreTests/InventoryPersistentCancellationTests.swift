@@ -1,0 +1,351 @@
+import XCTest
+@testable import WQHDImportCore
+
+final class InventoryPersistentCancellationTests: XCTestCase {
+    func testCancellationRequestAndTerminalOutcomeAreSharedAcrossRepositories() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let first = try JSONInventoryRepository(directoryURL: root)
+        let second = try JSONInventoryRepository(directoryURL: root)
+        let lease = try first.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        )
+        defer { lease.release() }
+
+        let requestID = UUID()
+        XCTAssertEqual(
+            try second.requestCancellation(
+                batchID: lease.batch.id,
+                generation: lease.generation,
+                requestID: requestID
+            ),
+            .accepted
+        )
+        XCTAssertEqual(
+            try first.requestCancellation(
+                batchID: lease.batch.id,
+                generation: lease.generation,
+                requestID: UUID()
+            ),
+            .alreadyRequested
+        )
+
+        let cancelled = ImportedMaterialRecord(
+            batchID: lease.batch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 1,
+            safeDisplayName: "cancelled.bin",
+            declaredExtension: "bin",
+            byteCount: 0,
+            sha256: nil,
+            stagedObjectID: nil,
+            transferStatus: .cancelled,
+            inspectionStatus: .notStarted
+        )
+        XCTAssertThrowsError(
+            try first.commitOutcome(cancelled, issue: nil, generation: lease.generation)
+        ) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .cancellationRequested)
+        }
+
+        try first.commitCancelledOutcome(cancelled, generation: lease.generation)
+        try first.commitTerminalBatch(
+            batchID: lease.batch.id,
+            generation: lease.generation,
+            status: .cancelled
+        )
+
+        let snapshot = try second.loadSnapshot()
+        let stored = try XCTUnwrap(snapshot.batches.first)
+        XCTAssertEqual(stored.status, .cancelled)
+        XCTAssertEqual(stored.cancellationRequestID, requestID)
+        XCTAssertEqual(stored.terminalOutcome?.materialIDs, [cancelled.id])
+        XCTAssertEqual(stored.terminalOutcome?.cancellationRequestID, requestID)
+        XCTAssertEqual(stored.terminalOutcome?.summaryFingerprint.count, 16)
+        XCTAssertTrue(String(decoding: stored.terminalOutcome!.canonicalSummary, as: UTF8.self).contains("cancelled.bin"))
+        let immutableOutcome = stored.terminalOutcome
+
+        // Removing a user-visible material row must not erase the historical terminal summary.
+        _ = try second.removeMaterial(id: cancelled.id)
+        XCTAssertEqual(try second.loadSnapshot().batches.first?.terminalOutcome, immutableOutcome)
+
+        // An identical terminal retry is idempotent; a late cancellation cannot
+        // change a terminal batch or replace its persisted outcome.
+        try first.commitTerminalBatch(
+            batchID: lease.batch.id,
+            generation: lease.generation,
+            status: .cancelled
+        )
+        XCTAssertEqual(
+            try second.requestCancellation(
+                batchID: lease.batch.id,
+                generation: lease.generation,
+                requestID: UUID()
+            ),
+            .alreadyTerminal
+        )
+
+        let reopened = try JSONInventoryRepository(directoryURL: root)
+        XCTAssertEqual(try reopened.loadSnapshot().batches.first?.terminalOutcome, stored.terminalOutcome)
+    }
+
+    func testTerminalCommitWinningRaceRejectsLateCancellation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let first = try JSONInventoryRepository(directoryURL: root)
+        let second = try JSONInventoryRepository(directoryURL: root)
+        let lease = try first.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 2, requestedItemCount: 0)
+        )
+        defer { lease.release() }
+
+        try first.commitTerminalBatch(
+            batchID: lease.batch.id,
+            generation: lease.generation,
+            status: .completed
+        )
+        XCTAssertEqual(
+            try second.requestCancellation(
+                batchID: lease.batch.id,
+                generation: lease.generation,
+                requestID: UUID()
+            ),
+            .alreadyTerminal
+        )
+        let stored = try XCTUnwrap(second.loadSnapshot().batches.first)
+        XCTAssertEqual(stored.status, .completed)
+        XCTAssertNotNil(stored.terminalOutcome)
+        XCTAssertNil(stored.cancellationRequestID)
+    }
+
+    func testSecondImportManagerCanPersistentlyCancelFirstManager() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let repositoryA = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let repositoryB = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let storeA = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: PersistentTestCapacityProvider(),
+            digestFactory: PersistentTestDigestFactory()
+        )
+        let storeB = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: PersistentTestCapacityProvider(),
+            digestFactory: PersistentTestDigestFactory()
+        )
+        let inspector = PersistentBlockingInspector()
+        let selection = DocumentSelection(
+            displayName: "cross-manager.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let managerA = ImportManager(
+            sourceAdapter: PersistentTestSourceAdapter(data: Data([1, 2, 3, 4])),
+            stagingStore: storeA,
+            repository: repositoryA,
+            inspector: inspector
+        )
+        let managerB = ImportManager(
+            sourceAdapter: PersistentTestSourceAdapter(data: Data([1, 2, 3, 4])),
+            stagingStore: storeB,
+            repository: repositoryB,
+            inspector: PersistentTestNoopInspector()
+        )
+        let batchID = UUID()
+        let task = Task {
+            try await managerA.importBatch(
+                selections: [selection],
+                policy: ImportPolicy(
+                    version: 1,
+                    maxSingleItemBytes: 100,
+                    maxBatchItems: 1,
+                    maxBatchBytes: 100,
+                    minimumFreeSpaceReserveBytes: 0,
+                    copyChunkBytes: 4096,
+                    maxConcurrentCopies: 1
+                ),
+                batchID: batchID
+            )
+        }
+
+        XCTAssertEqual(inspector.entered.wait(timeout: .now() + 5), .success)
+        let cancellationResult = try await managerB.requestCancellation(batchID: batchID)
+        XCTAssertEqual(cancellationResult, .accepted)
+        inspector.proceed.signal()
+
+        let result = try await task.value
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertNotNil(result.batch.cancellationRequestID)
+        XCTAssertNotNil(result.batch.terminalOutcome)
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.cancelled])
+        XCTAssertTrue(try repositoryB.referencedStagedObjectIDs().isEmpty)
+        let objects = try FileManager.default.contentsOfDirectory(
+            atPath: stagingRoot.appendingPathComponent("objects").path
+        )
+        XCTAssertTrue(objects.isEmpty)
+    }
+
+    func testPersistedCancellationSurvivesProcessRestartRecovery() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try JSONInventoryRepository(directoryURL: root)
+        let lease = try first.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 6, requestedItemCount: 1)
+        )
+        let batchID = lease.batch.id
+        let generation = lease.generation
+        XCTAssertEqual(
+            try first.requestCancellation(
+                batchID: batchID,
+                generation: generation,
+                requestID: UUID()
+            ),
+            .accepted
+        )
+        lease.release()
+
+        let restarted = try JSONInventoryRepository(directoryURL: root)
+        XCTAssertEqual(try restarted.reconcileInterruptedBatches(), 1)
+        let recovered = try XCTUnwrap(restarted.loadSnapshot().batches.first)
+        XCTAssertEqual(recovered.status, .cancelled)
+        XCTAssertNotNil(recovered.cancellationRequestID)
+        XCTAssertNotNil(recovered.terminalOutcome)
+        XCTAssertEqual(recovered.terminalOutcome?.materialIDs, [])
+    }
+
+    func testWriterProtocolEpochOneMigratesTerminalSummaries() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let completed = ImportBatchRecord(
+            createdAtMilliseconds: 4,
+            requestedItemCount: 0,
+            status: .completed
+        )
+        let cancelled = ImportBatchRecord(
+            createdAtMilliseconds: 5,
+            requestedItemCount: 0,
+            status: .cancelled
+        )
+        let legacy = InventorySnapshot(
+            schemaVersion: 2,
+            writerProtocolEpoch: 1,
+            batches: [completed, cancelled]
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(legacy).write(
+            to: root.appendingPathComponent("inventory-v1.json")
+        )
+
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let migrated = try repository.loadSnapshot()
+        XCTAssertEqual(migrated.schemaVersion, 2)
+        XCTAssertEqual(migrated.writerProtocolEpoch, 2)
+        XCTAssertEqual(migrated.batches.count, 2)
+        XCTAssertTrue(migrated.batches.allSatisfy { $0.terminalOutcome != nil })
+        XCTAssertNotNil(migrated.batches.first(where: { $0.id == cancelled.id })?.cancellationRequestID)
+        XCTAssertEqual(migrated.batches.first(where: { $0.id == completed.id })?.terminalOutcome?.requestedItemCount, 0)
+    }
+
+    func testCancellationRequestRejectsStaleGenerationWithoutChangingManifest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 3, requestedItemCount: 0)
+        )
+        defer { lease.release() }
+        let before = try repository.loadSnapshot()
+
+        XCTAssertThrowsError(
+            try repository.requestCancellation(
+                batchID: lease.batch.id,
+                generation: UUID(),
+                requestID: UUID()
+            )
+        ) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .staleGeneration)
+        }
+        XCTAssertEqual(try repository.loadSnapshot(), before)
+    }
+}
+private struct PersistentTestCapacityProvider: StorageCapacityProvider {
+    func availableBytes() throws -> Int64? { 1_000_000 }
+}
+
+private struct PersistentTestDigestFactory: DigestFactory {
+    func makeSession() -> any DigestSession { PersistentTestDigestSession() }
+}
+
+private final class PersistentTestDigestSession: DigestSession {
+    func update(_ data: Data) throws {}
+    func finalizeHexDigest() throws -> String { String(repeating: "b", count: 64) }
+}
+
+private struct PersistentTestSourceAdapter: DocumentSourceAdapter {
+    let data: Data
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        try body(PersistentTestByteReader(data: data, state: PersistentTestReaderState()))
+    }
+}
+
+private struct PersistentTestByteReader: CoordinatedByteReader {
+    let data: Data
+    let state: PersistentTestReaderState
+
+    func read(maxBytes: Int) throws -> Data? {
+        state.read(data: data)
+    }
+}
+
+private final class PersistentTestReaderState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var consumed = false
+
+    func read(data: Data) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !consumed else { return nil }
+        consumed = true
+        return data
+    }
+}
+
+private final class PersistentBlockingInspector: StagedMaterialInspector, @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let proceed = DispatchSemaphore(value: 0)
+
+    func inspect(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) throws -> InspectionStatus {
+        entered.signal()
+        guard proceed.wait(timeout: .now() + 5) == .success else {
+            throw StagingStoreError.cancelled
+        }
+        return .ready
+    }
+}
+
+private struct PersistentTestNoopInspector: StagedMaterialInspector {
+    func inspect(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) throws -> InspectionStatus { .ready }
+}
+

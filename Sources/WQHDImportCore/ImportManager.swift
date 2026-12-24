@@ -38,7 +38,22 @@ public actor ImportManager {
     }
 
     public func cancel(batchID: UUID) {
+        try? requestCancellation(batchID: batchID)
+    }
+
+    @discardableResult
+    public func requestCancellation(batchID: UUID) throws -> CancellationRequestResult {
+        let snapshot = try repository.loadSnapshot()
+        guard let batch = snapshot.batches.first(where: { $0.id == batchID }) else {
+            throw InventoryRepositoryError.missingBatch
+        }
+        let result = try repository.requestCancellation(
+            batchID: batchID,
+            generation: batch.generation,
+            requestID: UUID()
+        )
         cancellations[batchID]?.cancel()
+        return result
     }
 
     public func importBatch(
@@ -71,6 +86,12 @@ public actor ImportManager {
         defer { activityLease.release() }
 
         let cancellation = ImportCancellation()
+        cancellation.installCancellationProbe { [repository = self.repository, batchID, generation = batch.generation] in
+            guard let current = try? repository.loadSnapshot().batches.first(where: { $0.id == batchID }) else {
+                return true
+            }
+            return current.generation != generation || current.cancellationRequestID != nil
+        }
         cancellations[batchID] = cancellation
         defer { cancellations.removeValue(forKey: batchID) }
 
@@ -102,6 +123,9 @@ public actor ImportManager {
 
         for (index, selection) in selections.enumerated() {
             if Task.isCancelled { cancellation.cancel() }
+            if try hasPersistentCancellation(batchID: batch.id, generation: batch.generation) {
+                cancellation.cancel()
+            }
             if cancellation.isCancelled { break }
 
             let materialID = UUID()
@@ -127,7 +151,9 @@ public actor ImportManager {
 
                 // A cancellation that wins after object rename but before inspection
                 // removes the unreferenced object rather than publishing a stale material.
-                if cancellation.isCancelled || Task.isCancelled {
+                if cancellation.isCancelled || Task.isCancelled ||
+                    (try hasPersistentCancellation(batchID: batch.id, generation: batch.generation)) {
+                    cancellation.cancel()
                     try? stagingStore.remove(objectID: receipt.stagedObjectID)
                     unreferencedStagedObjectID = nil
                     throw StagingStoreError.cancelled
@@ -142,7 +168,9 @@ public actor ImportManager {
                         expectedSHA256: receipt.sha256
                     )
                 } catch {
-                    if cancellation.isCancelled || Task.isCancelled {
+                    if cancellation.isCancelled || Task.isCancelled ||
+                        (try hasPersistentCancellation(batchID: batch.id, generation: batch.generation)) {
+                        cancellation.cancel()
                         try? stagingStore.remove(objectID: receipt.stagedObjectID)
                         unreferencedStagedObjectID = nil
                         throw StagingStoreError.cancelled
@@ -192,16 +220,34 @@ public actor ImportManager {
                 committedMaterials.append(material)
                 batch.materialIDs.append(material.id)
                 outcomes.append(MaterialOutcome(transfer: .staged, inspection: inspection))
-            } catch StagingStoreError.cancelled {
+            } catch InventoryRepositoryError.cancellationRequested {
+                cancellation.cancel()
                 if let objectID = unreferencedStagedObjectID {
                     try? stagingStore.remove(objectID: objectID)
+                    unreferencedStagedObjectID = nil
                 }
+                try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
                 let material = cancelledMaterial(
                     id: materialID, batchID: batch.id, index: index,
                     createdAtMilliseconds: batch.createdAtMilliseconds,
                     selection: selection
                 )
-                try repository.commitOutcome(material, issue: nil, generation: batch.generation)
+                try repository.commitCancelledOutcome(material, generation: batch.generation)
+                committedMaterials.append(material)
+                batch.materialIDs.append(material.id)
+                outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
+                break
+            } catch StagingStoreError.cancelled {
+                if let objectID = unreferencedStagedObjectID {
+                    try? stagingStore.remove(objectID: objectID)
+                }
+                try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
+                let material = cancelledMaterial(
+                    id: materialID, batchID: batch.id, index: index,
+                    createdAtMilliseconds: batch.createdAtMilliseconds,
+                    selection: selection
+                )
+                try repository.commitCancelledOutcome(material, generation: batch.generation)
                 committedMaterials.append(material)
                 batch.materialIDs.append(material.id)
                 outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
@@ -213,12 +259,13 @@ public actor ImportManager {
                 }
                 if cancellation.isCancelled || Task.isCancelled {
                     cancellation.cancel()
+                    try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
                     let material = cancelledMaterial(
                         id: materialID, batchID: batch.id, index: index,
                         createdAtMilliseconds: batch.createdAtMilliseconds,
                         selection: selection
                     )
-                    try repository.commitOutcome(material, issue: nil, generation: batch.generation)
+                    try repository.commitCancelledOutcome(material, generation: batch.generation)
                     committedMaterials.append(material)
                     batch.materialIDs.append(material.id)
                     outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
@@ -261,22 +308,34 @@ public actor ImportManager {
 
         // The final batch state uses the same cancellation gate as material publication.
         // If cancellation wins before this commit, publish a cancelled state instead.
-        let completed = try cancellation.performIfNotCancelled {
-            batch.status = ImportBatchStateDeriver.derive(
-                requestedItemCount: selections.count,
-                outcomes: outcomes,
-                isCancelled: false,
-                isImporting: false
-            )
+        let completed: Bool
+        do {
+            completed = try cancellation.performIfNotCancelled {
+                batch.status = ImportBatchStateDeriver.derive(
+                    requestedItemCount: selections.count,
+                    outcomes: outcomes,
+                    isCancelled: false,
+                    isImporting: false
+                )
+                try Self.commitTerminalBatchWithSingleRetry(batch, repository: repository)
+            }
+        } catch InventoryRepositoryError.cancellationRequested {
+            cancellation.cancel()
+            try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
+            batch.status = .cancelled
             try Self.commitTerminalBatchWithSingleRetry(batch, repository: repository)
+            let persisted = try repository.loadSnapshot().batches.first(where: { $0.id == batch.id }) ?? batch
+            return ImportBatchResult(batch: persisted, materials: committedMaterials, issues: committedIssues)
         }
         if !completed {
+            try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
             batch.status = ImportBatchStatus.cancelled
             try Self.commitTerminalBatchWithSingleRetry(batch, repository: repository)
         }
 
+        let persisted = try repository.loadSnapshot().batches.first(where: { $0.id == batch.id }) ?? batch
         return ImportBatchResult(
-            batch: batch,
+            batch: persisted,
             materials: committedMaterials,
             issues: committedIssues
         )
@@ -300,6 +359,21 @@ public actor ImportManager {
                 throw firstError
             }
         }
+    }
+
+    private func hasPersistentCancellation(batchID: UUID, generation: UUID) throws -> Bool {
+        let snapshot = try repository.loadSnapshot()
+        guard let batch = snapshot.batches.first(where: { $0.id == batchID }) else {
+            throw InventoryRepositoryError.missingBatch
+        }
+        guard batch.generation == generation else { throw InventoryRepositoryError.staleGeneration }
+        return batch.cancellationRequestID != nil
+    }
+
+    private func ensurePersistentCancellation(batchID: UUID, generation: UUID) throws {
+        _ = try repository.requestCancellation(
+            batchID: batchID, generation: generation, requestID: UUID()
+        )
     }
 
     private func cancelledMaterial(

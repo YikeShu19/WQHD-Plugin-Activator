@@ -14,7 +14,7 @@ final class InventorySchemaV2Tests: XCTestCase {
         let migratedRepository = try JSONInventoryRepository(directoryURL: root)
         let migrated = try migratedRepository.loadSnapshot()
         XCTAssertEqual(migrated.schemaVersion, 2)
-        XCTAssertEqual(migrated.writerProtocolEpoch, 1)
+        XCTAssertEqual(migrated.writerProtocolEpoch, 2)
         XCTAssertEqual(migrated.batches.count, 1)
         XCTAssertEqual(migrated.batches[0].id, batchID)
         XCTAssertEqual(migrated.batches[0].status, .interrupted)
@@ -63,6 +63,14 @@ final class InventorySchemaV2Tests: XCTestCase {
         XCTAssertThrowsError(try repository.commitOutcome(material, issue: nil, generation: UUID())) {
             XCTAssertEqual($0 as? InventoryRepositoryError, .staleGeneration)
         }
+        XCTAssertEqual(
+            try repository.requestCancellation(
+                batchID: batch.id,
+                generation: batch.generation,
+                requestID: UUID()
+            ),
+            .accepted
+        )
         try repository.commitTerminalBatch(batchID: batch.id, generation: batch.generation, status: .cancelled)
         XCTAssertThrowsError(try repository.commitOutcome(material, issue: nil, generation: batch.generation)) {
             XCTAssertEqual($0 as? InventoryRepositoryError, .invalidBatchTransition)
