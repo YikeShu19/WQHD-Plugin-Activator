@@ -40,7 +40,7 @@ final class StagingRecoveryBarrierTests: XCTestCase {
             requestedItemCount: 1,
             status: .importing
         )
-        try repository.beginBatch(batch)
+        try repository.insertBatchForTesting(batch)
         let material = ImportedMaterialRecord(
             batchID: batch.id,
             selectionIndex: 0,

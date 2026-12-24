@@ -10,7 +10,7 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         let committer = FailingCommitNumbersSnapshotCommitter(failingCommitNumbers: [3])
         let repository = try JSONInventoryRepository(directoryURL: root, snapshotCommitter: committer)
         let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
-        try repository.beginBatch(batch)
+        try repository.insertBatchForTesting(batch)
 
         let materialID = UUID()
         let issue = ImportIssueRecord(

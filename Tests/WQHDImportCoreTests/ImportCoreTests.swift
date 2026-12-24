@@ -785,7 +785,7 @@ extension ImportCoreTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = try JSONInventoryRepository(directoryURL: root)
         let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 1)
-        try repository.upsertBatch(batch)
+        try repository.insertBatchForTesting(batch)
         let material = ImportedMaterialRecord(
             batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 11,
             safeDisplayName: "demo.dylib", declaredExtension: "dylib", byteCount: 4,
@@ -818,7 +818,7 @@ extension ImportCoreTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = try JSONInventoryRepository(directoryURL: root)
         let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
-        try repository.upsertBatch(batch)
+        try repository.insertBatchForTesting(batch)
         let invalid = ImportedMaterialRecord(
             batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 2,
             safeDisplayName: "bad.bin", declaredExtension: nil, byteCount: 3,
@@ -835,7 +835,7 @@ extension ImportCoreTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = try JSONInventoryRepository(directoryURL: root)
         let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
-        try repository.upsertBatch(batch)
+        try repository.insertBatchForTesting(batch)
         let objectID = UUID()
         let material = ImportedMaterialRecord(
             batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 2,
@@ -854,7 +854,7 @@ extension ImportCoreTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = try JSONInventoryRepository(directoryURL: root)
         let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 2)
-        try repository.upsertBatch(batch)
+        try repository.insertBatchForTesting(batch)
         func material(_ index: Int) -> ImportedMaterialRecord {
             ImportedMaterialRecord(
                 batchID: batch.id, selectionIndex: index, createdAtMilliseconds: 2,
@@ -915,7 +915,7 @@ extension ImportCoreTests {
         )
         let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
         let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
-        try repository.upsertBatch(batch)
+        try repository.insertBatchForTesting(batch)
         let material = ImportedMaterialRecord(
             batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 2,
             safeDisplayName: "keep.bin", declaredExtension: nil, byteCount: receipt.byteCount,
@@ -974,7 +974,7 @@ extension ImportCoreTests {
         let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
 
         let oldBatch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
-        try repository.upsertBatch(oldBatch)
+        try repository.insertBatchForTesting(oldBatch)
         let retainedBytes = Data([0xcf, 0xfa, 0xed, 0xfe, 0x01])
         var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
         let retainedReceipt = try store.stage(
@@ -1813,7 +1813,7 @@ extension ImportCoreTests {
         let manifestURL = root.appendingPathComponent("inventory-v1.json")
         let oldBytes = try Data(contentsOf: manifestURL)
 
-        XCTAssertThrowsError(try repository.upsertBatch(
+        XCTAssertThrowsError(try repository.insertBatchForTesting(
             ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 1)
         ))
         XCTAssertEqual(try Data(contentsOf: manifestURL), oldBytes)
@@ -1852,7 +1852,7 @@ extension ImportCoreTests {
         let oldBytes = try Data(contentsOf: manifestURL)
 
         do {
-            try repository.upsertBatch(
+            try repository.insertBatchForTesting(
                 ImportBatchRecord(createdAtMilliseconds: 30, requestedItemCount: 1)
             )
             XCTFail("Expected injected attribute failure")
@@ -1887,7 +1887,7 @@ extension ImportCoreTests {
         operations.resetEvents()
 
         let batch = ImportBatchRecord(createdAtMilliseconds: 20, requestedItemCount: 1)
-        try repository.upsertBatch(batch)
+        try repository.insertBatchForTesting(batch)
 
         XCTAssertEqual(operations.events, ["attributes", "replace"])
         let attributeURL = try XCTUnwrap(operations.attributeURLs.last)
@@ -1935,7 +1935,7 @@ extension ImportCoreTests {
         )
         let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 1)
 
-        XCTAssertThrowsError(try repository.upsertBatch(batch))
+        XCTAssertThrowsError(try repository.insertBatchForTesting(batch))
         let reopened = try JSONInventoryRepository(directoryURL: root)
         let snapshot = try reopened.loadSnapshot()
         XCTAssertTrue(snapshot.batches.isEmpty)
@@ -2020,7 +2020,7 @@ extension ImportCoreTests {
         let store = try makeStore(at: stagingRoot)
         let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
         let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 2)
-        try repository.upsertBatch(batch)
+        try repository.insertBatchForTesting(batch)
 
         let validBytes = Data([0xcf, 0xfa, 0xed, 0xfe])
         var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
@@ -2170,7 +2170,7 @@ extension ImportCoreTests {
 
         // Crash point C: manifest committed; a reopened process preserves the referenced object.
         let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 2)
-        try secondRepository.upsertBatch(batch)
+        try secondRepository.insertBatchForTesting(batch)
         let validBytes = Data([0xcf, 0xfa, 0xed, 0xfe])
         var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
         let receipt = try secondStore.stage(
@@ -2458,7 +2458,7 @@ extension ImportCoreTests {
         }
 
         DispatchQueue.concurrentPerform(iterations: repositories.count) { index in
-            try? repositories[index].upsertBatch(batches[index])
+            try? repositories[index].beginBatch(batches[index])
         }
 
         let reopened = try JSONInventoryRepository(directoryURL: root)

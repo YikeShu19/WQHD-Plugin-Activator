@@ -58,15 +58,16 @@ public actor ImportManager {
         // ImportManager actor isolation serializes this one-time staging recovery before any new copy starts.
         try ensureStagingRecoveryCompleted()
 
-        let batch = ImportBatchRecord(
+        let requestedBatch = ImportBatchRecord(
             id: batchID,
             createdAtMilliseconds: createdAtMilliseconds,
             requestedItemCount: selections.count,
             status: .importing
         )
-        // Reserve the batch ID and acquire a process-visible activity lease before work starts.
-        // The lease remains held across actor reentrancy and is released on every return/throw path.
-        let activityLease = try repository.beginBatchAndAcquireActivity(batch)
+        // The repository creates and persists the generation in the same exclusive snapshot
+        // transaction that changes the batch to importing.
+        let activityLease = try repository.beginBatchAndAcquireActivity(requestedBatch)
+        let batch = activityLease.batch
         defer { activityLease.release() }
 
         let cancellation = ImportCancellation()
@@ -175,7 +176,7 @@ public actor ImportManager {
                 // Cancellation and manifest reference publication are serialized by
                 // ImportCancellation's gate. If cancellation wins, remove the object.
                 let published = try cancellation.performIfNotCancelled {
-                    try repository.commitOutcome(material, issue: pendingIssue)
+                    try repository.commitOutcome(material, issue: pendingIssue, generation: batch.generation)
                 }
                 guard published else {
                     try? stagingStore.remove(objectID: receipt.stagedObjectID)
@@ -200,7 +201,7 @@ public actor ImportManager {
                     createdAtMilliseconds: batch.createdAtMilliseconds,
                     selection: selection
                 )
-                try repository.commitOutcome(material, issue: nil)
+                try repository.commitOutcome(material, issue: nil, generation: batch.generation)
                 committedMaterials.append(material)
                 batch.materialIDs.append(material.id)
                 outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
@@ -217,7 +218,7 @@ public actor ImportManager {
                         createdAtMilliseconds: batch.createdAtMilliseconds,
                         selection: selection
                     )
-                    try repository.commitOutcome(material, issue: nil)
+                    try repository.commitOutcome(material, issue: nil, generation: batch.generation)
                     committedMaterials.append(material)
                     batch.materialIDs.append(material.id)
                     outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
@@ -245,7 +246,7 @@ public actor ImportManager {
                     transferStatus: .failed,
                     inspectionStatus: .notStarted
                 )
-                try repository.commitOutcome(material, issue: issue)
+                try repository.commitOutcome(material, issue: issue, generation: batch.generation)
                 committedIssues.append(issue)
                 batch.issueIDs.append(issue.id)
                 committedMaterials.append(material)
@@ -267,11 +268,11 @@ public actor ImportManager {
                 isCancelled: false,
                 isImporting: false
             )
-            try Self.upsertTerminalBatchWithSingleRetry(batch, repository: repository)
+            try Self.commitTerminalBatchWithSingleRetry(batch, repository: repository)
         }
         if !completed {
             batch.status = ImportBatchStatus.cancelled
-            try Self.upsertTerminalBatchWithSingleRetry(batch, repository: repository)
+            try Self.commitTerminalBatchWithSingleRetry(batch, repository: repository)
         }
 
         return ImportBatchResult(
@@ -281,17 +282,20 @@ public actor ImportManager {
         )
     }
 
-    private static func upsertTerminalBatchWithSingleRetry(
+    private static func commitTerminalBatchWithSingleRetry(
         _ batch: ImportBatchRecord,
         repository: any InventoryRepository
     ) throws {
         do {
-            try repository.upsertBatch(batch)
+            try repository.commitTerminalBatch(
+                batchID: batch.id, generation: batch.generation, status: batch.status
+            )
         } catch {
             let firstError = error
             do {
-                // upsertBatch replaces by batch ID and is safe to retry after an atomic manifest failure.
-                try repository.upsertBatch(batch)
+                try repository.commitTerminalBatch(
+                    batchID: batch.id, generation: batch.generation, status: batch.status
+                )
             } catch {
                 throw firstError
             }
