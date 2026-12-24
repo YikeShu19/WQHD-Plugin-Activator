@@ -2973,3 +2973,71 @@ extension ImportCoreTests {
         ).isEmpty)
     }
 }
+
+
+extension ImportCoreTests {
+    func testRecoveryReferenceSnapshotFailureLeavesStoreUntouchedAndReleasesBarrier() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let partialID = UUID()
+        let partialURL = root.appendingPathComponent("tmp")
+            .appendingPathComponent(partialID.uuidString.lowercased() + ".partial")
+        let orphanID = UUID()
+        let orphanURL = root.appendingPathComponent("objects")
+            .appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: partialURL.path, contents: Data([1])))
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([2])))
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
+            ofItemAtPath: orphanURL.path
+        )
+
+        XCTAssertThrowsError(try store.recoverOrphanedObjects(
+            referencedIDsProvider: { throw TestFailure.injectedReadFailure },
+            minimumOrphanAge: 0
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partialURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanURL.path))
+
+        let recovered = try store.recoverOrphanedObjects(
+            referencedIDsProvider: { Set<UUID>() },
+            minimumOrphanAge: 0
+        )
+        XCTAssertEqual(recovered.removedPartialCount, 1)
+        XCTAssertEqual(recovered.removedOrphanCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
+    }
+
+    func testRecoveryRejectsInvalidOrphanGracePeriodsWithoutMutation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let orphanID = UUID()
+        let orphanURL = root.appendingPathComponent("objects")
+            .appendingPathComponent(orphanID.uuidString.lowercased())
+        XCTAssertTrue(FileManager.default.createFile(atPath: orphanURL.path, contents: Data([3])))
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
+            ofItemAtPath: orphanURL.path
+        )
+
+        for invalidAge in [-1, Double.infinity, Double.nan] {
+            XCTAssertThrowsError(try store.recoverOrphanedObjects(
+                referencedIDsProvider: { Set<UUID>() },
+                minimumOrphanAge: invalidAge
+            )) {
+                XCTAssertEqual($0 as? StagingStoreError, .invalidOrphanGracePeriod)
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: orphanURL.path))
+        }
+
+        let recovered = try store.recoverOrphanedObjects(
+            referencedIDsProvider: { Set<UUID>() },
+            minimumOrphanAge: 0
+        )
+        XCTAssertEqual(recovered.removedOrphanCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
+    }
+}
