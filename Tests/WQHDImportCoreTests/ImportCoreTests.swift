@@ -3291,3 +3291,70 @@ extension ImportCoreTests {
         XCTAssertEqual(completed.batches.first?.terminalOutcome?.cancellationRequestID, requestID)
     }
 }
+
+
+extension ImportCoreTests {
+    func testCancelledTerminalCommitFailurePreservesImportingStateAndCanRetry() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(
+            directoryURL: root,
+            snapshotCommitter: FailOnceSnapshotCommitter(failingCommitIndex: 5)
+        )
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 70, requestedItemCount: 1)
+        )
+        defer { lease.release() }
+        let requestID = UUID()
+        XCTAssertEqual(
+            try repository.requestCancellation(
+                batchID: lease.batch.id,
+                generation: lease.generation,
+                requestID: requestID
+            ),
+            .accepted
+        )
+        let cancelled = ImportedMaterialRecord(
+            batchID: lease.batch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 70,
+            safeDisplayName: "cancelled-terminal.bin",
+            declaredExtension: "bin",
+            byteCount: 0,
+            sha256: nil,
+            stagedObjectID: nil,
+            transferStatus: .cancelled,
+            inspectionStatus: .notStarted
+        )
+        try repository.commitCancelledOutcome(cancelled, generation: lease.generation)
+        let manifestURL = root.appendingPathComponent("inventory-v1.json")
+        let beforeTerminal = try Data(contentsOf: manifestURL)
+
+        XCTAssertThrowsError(try repository.commitTerminalBatch(
+            batchID: lease.batch.id,
+            generation: lease.generation,
+            status: .cancelled
+        )) {
+            XCTAssertEqual($0 as? TestFailure, .injectedCommitFailure)
+        }
+        XCTAssertEqual(try Data(contentsOf: manifestURL), beforeTerminal)
+
+        let afterFailure = try JSONInventoryRepository(directoryURL: root)
+        let failedSnapshot = try afterFailure.loadSnapshot()
+        XCTAssertEqual(failedSnapshot.batches.first?.status, .importing)
+        XCTAssertEqual(failedSnapshot.batches.first?.cancellationRequestID, requestID)
+        XCTAssertNil(failedSnapshot.batches.first?.terminalOutcome)
+        XCTAssertEqual(failedSnapshot.materials, [cancelled])
+
+        let retryRepository = try JSONInventoryRepository(directoryURL: root)
+        try retryRepository.commitTerminalBatch(
+            batchID: lease.batch.id,
+            generation: lease.generation,
+            status: .cancelled
+        )
+        let completed = try retryRepository.loadSnapshot()
+        XCTAssertEqual(completed.batches.first?.status, .cancelled)
+        XCTAssertEqual(completed.batches.first?.terminalOutcome?.cancellationRequestID, requestID)
+        XCTAssertEqual(completed.batches.first?.terminalOutcome?.materialIDs, [cancelled.id])
+    }
+}
