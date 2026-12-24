@@ -118,7 +118,7 @@ final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
     }
 
 
-    func testFIFOMManifestIsRejectedWithoutBlocking() throws {
+    func testFIFOManifestIsRejectedWithoutBlocking() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let fifo = root.appendingPathComponent("inventory-v1.json")
