@@ -38,6 +38,22 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default))
     }
 
+
+    func testRejectsStableFIFOWithoutBlockingOrOpeningItAsALock() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let lock = root.appendingPathComponent(".wqhd-staging.lock")
+        let result = lock.path.withCString { mkfifo($0, mode_t(0o600)) }
+        XCTAssertEqual(result, 0, "Could not create stable FIFO fixture; errno=\\(errno)")
+
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFileNotRegular)
+        }
+        var metadata = stat()
+        XCTAssertEqual(lock.path.withCString { lstat($0, &metadata) }, 0)
+        XCTAssertEqual(metadata.st_mode & mode_t(S_IFMT), mode_t(S_IFIFO))
+    }
+
     func testRejectsHardLinkedLockEntry() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
@@ -297,6 +313,27 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         """
         guard let acl = nativeACLText.withCString({ acl_from_text($0) }) else {
             return XCTFail("Could not create the native Darwin extended ACL fixture; errno=\(errno)")
+        }
+        defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
+        XCTAssertEqual(acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED), 0)
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .nonTrivialACL)
+        }
+    }
+
+    func testRejectsExplicitDarwinExtendedACLOnRootDirectory() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let descriptor = root.path.withCString { open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) }
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        defer { _ = close(descriptor) }
+
+        let nativeACLText = """
+        !#acl 1
+        user:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C9:Guest:201:deny:read
+        """
+        guard let acl = nativeACLText.withCString({ acl_from_text($0) }) else {
+            return XCTFail("Could not create the native Darwin directory ACL fixture; errno=\\(errno)")
         }
         defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
         XCTAssertEqual(acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED), 0)

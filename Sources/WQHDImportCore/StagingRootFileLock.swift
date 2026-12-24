@@ -221,8 +221,15 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             }
         }
 
-        // Reject non-regular entries before opening them. O_NONBLOCK prevents FIFO hangs,
-        // but preflight also avoids opening device nodes with potentially observable effects.
+        // Best-effort special-file preflight only: fstatat(AT_SYMLINK_NOFOLLOW) and the
+        // following openat are separate operations. O_NONBLOCK prevents FIFO hangs, but it
+        // does not make opening a raced-in device node side-effect-free or bind the opened
+        // descriptor's type atomically to the preflight result.
+        //
+        // Security boundary: the caller must supply a trusted lock directory whose namespace
+        // cannot be modified concurrently by an untrusted same-UID process. Post-open and
+        // post-flock inode/metadata checks detect replacement before a lease is returned, but
+        // they do not eliminate every side effect in the preflight-to-open window.
         try Self.validateNamedEntryBeforeOpen(lockFileName, in: rootDescriptor)
         let descriptor = lockFileName.withCString { name in
             openat(rootDescriptor, name, flags)
