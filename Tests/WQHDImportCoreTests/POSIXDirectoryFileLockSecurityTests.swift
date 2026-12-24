@@ -75,6 +75,64 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         }
     }
 
+    func testOwnerAndModePoliciesAreExplicitAndTestable() {
+        let current = geteuid()
+        XCTAssertTrue(POSIXDirectoryFileLock.ownerMatches(current, expected: current))
+        XCTAssertFalse(POSIXDirectoryFileLock.ownerMatches(current, expected: current &+ 1))
+
+        XCTAssertTrue(POSIXDirectoryFileLock.rootModeIsSafe(mode_t(0o755)))
+        XCTAssertFalse(POSIXDirectoryFileLock.rootModeIsSafe(mode_t(0o775)))
+        XCTAssertFalse(POSIXDirectoryFileLock.rootModeIsSafe(mode_t(0o777)))
+
+        XCTAssertTrue(POSIXDirectoryFileLock.lockModeIsPrivate(mode_t(0o600)))
+        XCTAssertFalse(POSIXDirectoryFileLock.lockModeIsPrivate(mode_t(0o644)))
+        XCTAssertFalse(POSIXDirectoryFileLock.lockModeIsPrivate(mode_t(0o4600)))
+    }
+
+    func testFileProtectionResponseParserRequiresExactCompleteBuffer() {
+        XCTAssertTrue(POSIXDirectoryFileLock.fileProtectionResponseIsValid(
+            totalLength: 8, protectionClass: 1, bufferCapacity: 8, expectedClass: 1
+        ))
+        XCTAssertFalse(POSIXDirectoryFileLock.fileProtectionResponseIsValid(
+            totalLength: 4, protectionClass: 1, bufferCapacity: 8, expectedClass: 1
+        ))
+        XCTAssertFalse(POSIXDirectoryFileLock.fileProtectionResponseIsValid(
+            totalLength: 12, protectionClass: 1, bufferCapacity: 8, expectedClass: 1
+        ))
+        XCTAssertFalse(POSIXDirectoryFileLock.fileProtectionResponseIsValid(
+            totalLength: 8, protectionClass: 2, bufferCapacity: 8, expectedClass: 1
+        ))
+        XCTAssertFalse(POSIXDirectoryFileLock.fileProtectionResponseIsValid(
+            totalLength: 8, protectionClass: 1, bufferCapacity: 7, expectedClass: 1
+        ))
+    }
+
+    func testRootSymlinkIsResolvedToCanonicalTarget() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = parent.appendingPathComponent("root", isDirectory: true)
+        let alias = parent.appendingPathComponent("root-alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+
+        let coordinator = try POSIXDirectoryFileLock(rootURL: alias, fileManager: .default)
+        let lease = try coordinator.acquire(exclusive: true)
+        lease.release()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(".wqhd-staging.lock").path))
+    }
+
+    func testAcquireRejectsLockModeChangedAfterInitialization() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let coordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let lockPath = root.appendingPathComponent(".wqhd-staging.lock")
+        XCTAssertEqual(lockPath.path.withCString { chmod($0, mode_t(0o644)) }, 0)
+
+        XCTAssertThrowsError(try coordinator.acquire(exclusive: true)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFilePermissionsUnsafe)
+        }
+    }
+
     private func makeTemporaryDirectory() -> URL {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let root = parent.appendingPathComponent("root", isDirectory: true)

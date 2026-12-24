@@ -108,6 +108,9 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                     do {
                         // Recheck the directory entry after locking to avoid returning a lease
                         // for an inode that has already been replaced at the lock-file name.
+                        // Revalidate metadata after flock succeeds: a waiter must not
+                        // receive a lease based only on checks performed before waiting.
+                        try Self.validateLockDescriptor(descriptor)
                         try Self.validateNameStillReferences(descriptor, name: lockFileName, in: rootDescriptor)
                         return POSIXFileLockLease(fileDescriptor: descriptor)
                     } catch {
@@ -156,6 +159,29 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         return (descriptor, false)
     }
 
+    static func ownerMatches(_ actual: uid_t, expected: uid_t) -> Bool {
+        actual == expected
+    }
+
+    static func rootModeIsSafe(_ mode: mode_t) -> Bool {
+        (mode & mode_t(0o022)) == 0
+    }
+
+    static func lockModeIsPrivate(_ mode: mode_t) -> Bool {
+        (mode & mode_t(0o7777)) == mode_t(0o600)
+    }
+
+    static func fileProtectionResponseIsValid(
+        totalLength: UInt32,
+        protectionClass: UInt32,
+        bufferCapacity: Int,
+        expectedClass: UInt32
+    ) -> Bool {
+        totalLength == UInt32(MemoryLayout<UInt32>.size * 2)
+            && Int(totalLength) <= bufferCapacity
+            && protectionClass == expectedClass
+    }
+
     private static func isSinglePathComponent(_ value: String) -> Bool {
         !value.isEmpty
             && value != "."
@@ -197,12 +223,12 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
             throw POSIXDirectoryLockError.rootNotDirectory
         }
-        guard metadata.st_uid == geteuid() else {
+        guard ownerMatches(metadata.st_uid, expected: geteuid()) else {
             throw POSIXDirectoryLockError.rootOwnerMismatch
         }
         // Read/execute for other users may be normal for app-support directories. Writes
         // by group/other users are not acceptable for a lock namespace.
-        guard (metadata.st_mode & mode_t(0o022)) == 0 else {
+        guard rootModeIsSafe(metadata.st_mode) else {
             throw POSIXDirectoryLockError.rootPermissionsUnsafe
         }
         try validateACL(descriptor, isDirectory: true)
@@ -216,13 +242,13 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw POSIXDirectoryLockError.lockFileNotRegular
         }
-        guard metadata.st_uid == geteuid() else {
+        guard ownerMatches(metadata.st_uid, expected: geteuid()) else {
             throw POSIXDirectoryLockError.lockFileOwnerMismatch
         }
         guard metadata.st_nlink == 1 else {
             throw POSIXDirectoryLockError.lockFileHardLinked
         }
-        guard (metadata.st_mode & mode_t(0o7777)) == mode_t(0o600) else {
+        guard lockModeIsPrivate(metadata.st_mode) else {
             // Existing files are never silently repaired: unsafe metadata is a hard failure.
             throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
         }
@@ -237,13 +263,13 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw POSIXDirectoryLockError.lockFileNotRegular
         }
-        guard metadata.st_uid == geteuid() else {
+        guard ownerMatches(metadata.st_uid, expected: geteuid()) else {
             throw POSIXDirectoryLockError.lockFileOwnerMismatch
         }
         guard metadata.st_nlink == 1 else {
             throw POSIXDirectoryLockError.lockFileHardLinked
         }
-        guard (metadata.st_mode & mode_t(0o7777)) == mode_t(0o600) else {
+        guard lockModeIsPrivate(metadata.st_mode) else {
             throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
         }
     }
@@ -274,8 +300,9 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         #if canImport(Darwin)
         guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
             let failure = errno
-            // Darwin reports ENOENT when a valid vnode has no extended ACL.
-            // Unsupported ACL retrieval and every other error remain fail-closed.
+            // Apple Libc implementations report ENOENT for a valid vnode with no
+            // extended ACL. Other NULL results, including unsupported ACL retrieval,
+            // remain fail-closed; verify this behavior on the supported Darwin runner.
             if failure == ENOENT { return }
             throw POSIXDirectoryLockError.aclInspectionFailed(failure)
         }
@@ -341,8 +368,12 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         guard result == 0 else {
             throw POSIXDirectoryLockError.fileProtectionFailed(errno)
         }
-        guard values[0] >= UInt32(MemoryLayout<UInt32>.size * 2),
-              values[1] == completeProtectionClass else {
+        guard fileProtectionResponseIsValid(
+            totalLength: values[0],
+            protectionClass: values[1],
+            bufferCapacity: buffer.count,
+            expectedClass: completeProtectionClass
+        ) else {
             throw POSIXDirectoryLockError.fileProtectionMismatch
         }
     }
