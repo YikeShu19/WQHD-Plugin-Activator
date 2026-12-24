@@ -182,6 +182,7 @@ public enum InventoryRepositoryError: Error, Equatable {
     case staleGeneration
     case terminalBatchConflict
     case activeBatchBlocksMigration
+    case migrationSnapshotChanged
     case unsupportedWriterProtocolEpoch(Int)
 }
 
@@ -321,13 +322,15 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         )
         let barrierLease = try batchActivityBarrierLock.acquire(exclusive: true)
         defer { barrierLease.release() }
-        let lease = try directoryLock.acquire(exclusive: true)
-        defer { lease.release() }
-        try? cleanupManifestPartials()
         if !fileManager.fileExists(atPath: manifestURL.path) {
-            try write(InventorySnapshot(), to: manifestURL)
+            let lease = try directoryLock.acquire(exclusive: true)
+            defer { lease.release() }
+            try? cleanupManifestPartials()
+            if !fileManager.fileExists(atPath: manifestURL.path) {
+                try write(InventorySnapshot(), to: manifestURL)
+            }
         } else {
-            try migrateManifestIfNeededUnlocked()
+            try migrateManifestWithBarrierExclusive()
         }
     }
 
@@ -351,18 +354,53 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         return snapshot
     }
 
-    private func migrateManifestIfNeededUnlocked() throws {
-        let data = try Data(contentsOf: manifestURL)
-        let header = try JSONDecoder().decode(InventorySnapshotHeader.self, from: data)
-        guard header.schemaVersion == 1 || header.schemaVersion == InventorySnapshot.currentSchemaVersion else {
-            throw InventoryRepositoryError.unsupportedSchema(header.schemaVersion)
+    /// Migration lock order is barrier -> importing batch locks -> inventory lock.
+    /// This prevents a live legacy writer holding a batch lock while waiting for the inventory lock.
+    private func migrateManifestWithBarrierExclusive() throws {
+        let initialData = try Data(contentsOf: manifestURL)
+        let initialHeader = try JSONDecoder().decode(InventorySnapshotHeader.self, from: initialData)
+        guard initialHeader.schemaVersion == 1 || initialHeader.schemaVersion == InventorySnapshot.currentSchemaVersion else {
+            throw InventoryRepositoryError.unsupportedSchema(initialHeader.schemaVersion)
         }
-        guard header.schemaVersion == 1 else {
+        if initialHeader.schemaVersion == InventorySnapshot.currentSchemaVersion {
+            let inventoryLease = try directoryLock.acquire(exclusive: false)
+            defer { inventoryLease.release() }
             _ = try loadSnapshotUnlocked()
             return
         }
 
-        let legacy = try JSONDecoder().decode(LegacyV1InventorySnapshot.self, from: data)
+        let initialLegacy = try JSONDecoder().decode(LegacyV1InventorySnapshot.self, from: initialData)
+        let importingIDs = initialLegacy.batches.filter { $0.status == .importing }.map(\.id)
+        var activityLeases: [POSIXFileLockLease] = []
+        activityLeases.reserveCapacity(importingIDs.count)
+        defer { activityLeases.forEach { $0.release() } }
+
+        for batchID in importingIDs {
+            let activityLock = try batchActivityLock(for: batchID)
+            guard let activityLease = try activityLock.tryAcquire(exclusive: true) else {
+                throw InventoryRepositoryError.activeBatchBlocksMigration
+            }
+            activityLeases.append(activityLease)
+        }
+
+        let inventoryLease = try directoryLock.acquire(exclusive: true)
+        defer { inventoryLease.release() }
+        let currentData = try Data(contentsOf: manifestURL)
+        let currentHeader = try JSONDecoder().decode(InventorySnapshotHeader.self, from: currentData)
+        guard currentHeader.schemaVersion == 1 || currentHeader.schemaVersion == InventorySnapshot.currentSchemaVersion else {
+            throw InventoryRepositoryError.unsupportedSchema(currentHeader.schemaVersion)
+        }
+        if currentHeader.schemaVersion == InventorySnapshot.currentSchemaVersion {
+            _ = try loadSnapshotUnlocked()
+            return
+        }
+
+        let legacy = try JSONDecoder().decode(LegacyV1InventorySnapshot.self, from: currentData)
+        let lockedIDs = Set(importingIDs)
+        guard legacy.batches.filter({ $0.status == .importing }).allSatisfy({ lockedIDs.contains($0.id) }) else {
+            throw InventoryRepositoryError.migrationSnapshotChanged
+        }
+
         var issues = legacy.issues
         var batches: [ImportBatchRecord] = []
         batches.reserveCapacity(legacy.batches.count)
@@ -370,11 +408,6 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             var status = old.status
             var issueIDs = old.issueIDs
             if status == .importing {
-                let activityLock = try batchActivityLock(for: old.id)
-                guard let staleLease = try activityLock.tryAcquire(exclusive: true) else {
-                    throw InventoryRepositoryError.activeBatchBlocksMigration
-                }
-                staleLease.release()
                 status = .interrupted
                 let recoveryIssue = ImportIssueRecord(
                     batchID: old.id,
@@ -404,6 +437,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             materials: legacy.materials,
             issues: issues
         )
+        try? cleanupManifestPartials()
         try writeValidated(migrated, to: manifestURL)
     }
 
