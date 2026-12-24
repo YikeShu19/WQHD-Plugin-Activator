@@ -189,6 +189,72 @@ final class InventoryPersistentCancellationTests: XCTestCase {
         XCTAssertTrue(objects.isEmpty)
     }
 
+    func testSecondManagerCancellationIsObservedAtCopyChunkBoundary() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let repositoryA = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let repositoryB = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let storeA = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: PersistentTestCapacityProvider(),
+            digestFactory: PersistentTestDigestFactory()
+        )
+        let storeB = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: PersistentTestCapacityProvider(),
+            digestFactory: PersistentTestDigestFactory()
+        )
+        let control = PersistentChunkReadControl()
+        let managerA = ImportManager(
+            sourceAdapter: PersistentChunkBlockingSourceAdapter(control: control),
+            stagingStore: storeA,
+            repository: repositoryA,
+            inspector: PersistentTestNoopInspector()
+        )
+        let managerB = ImportManager(
+            sourceAdapter: PersistentTestSourceAdapter(data: Data([1, 2, 3, 4])),
+            stagingStore: storeB,
+            repository: repositoryB,
+            inspector: PersistentTestNoopInspector()
+        )
+        let batchID = UUID()
+        let task = Task {
+            try await managerA.importBatch(
+                selections: [DocumentSelection(
+                    displayName: "copy-boundary.bin",
+                    declaredExtension: "bin",
+                    reportedSize: 8
+                )],
+                policy: ImportPolicy(
+                    version: 1,
+                    maxSingleItemBytes: 100,
+                    maxBatchItems: 1,
+                    maxBatchBytes: 100,
+                    minimumFreeSpaceReserveBytes: 0,
+                    copyChunkBytes: 4096,
+                    maxConcurrentCopies: 1
+                ),
+                batchID: batchID
+            )
+        }
+
+        XCTAssertEqual(control.entered.wait(timeout: .now() + 5), .success)
+        let cancellationResult = try await managerB.requestCancellation(batchID: batchID)
+        XCTAssertEqual(cancellationResult, .accepted)
+        control.proceed.signal()
+
+        let result = try await task.value
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.cancelled])
+        XCTAssertTrue(try repositoryB.referencedStagedObjectIDs().isEmpty)
+        let objects = try FileManager.default.contentsOfDirectory(
+            atPath: stagingRoot.appendingPathComponent("objects").path
+        )
+        XCTAssertTrue(objects.isEmpty)
+    }
+
     func testPersistedCancellationSurvivesProcessRestartRecovery() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -347,5 +413,50 @@ private struct PersistentTestNoopInspector: StagedMaterialInspector {
         expectedByteCount: Int64,
         expectedSHA256: String
     ) throws -> InspectionStatus { .ready }
+}
+
+private final class PersistentChunkReadControl: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let proceed = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var readIndex = 0
+
+    func read() throws -> Data? {
+        lock.lock()
+        let index = readIndex
+        readIndex += 1
+        lock.unlock()
+        switch index {
+        case 0:
+            return Data([1, 2, 3, 4])
+        case 1:
+            entered.signal()
+            guard proceed.wait(timeout: .now() + 5) == .success else {
+                throw StagingStoreError.cancelled
+            }
+            return Data([5, 6, 7, 8])
+        default:
+            return nil
+        }
+    }
+}
+
+private struct PersistentChunkBlockingSourceAdapter: DocumentSourceAdapter {
+    let control: PersistentChunkReadControl
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        try body(PersistentChunkBlockingByteReader(control: control))
+    }
+}
+
+private struct PersistentChunkBlockingByteReader: CoordinatedByteReader {
+    let control: PersistentChunkReadControl
+
+    func read(maxBytes: Int) throws -> Data? {
+        try control.read()
+    }
 }
 
