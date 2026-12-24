@@ -5,7 +5,7 @@ import Darwin
 import Glibc
 #endif
 
-public enum BatchLockCleanupFileSystemAuditFailure: String, Sendable, Codable, Equatable {
+public enum BatchLockCleanupFileSystemAuditFailure: String, Error, Sendable, Codable, Equatable {
     case rootUnavailable
     case manifestMissing
     case manifestOpenFailed
