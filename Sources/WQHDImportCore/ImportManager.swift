@@ -263,7 +263,10 @@ public actor ImportManager {
                 if let objectID = unreferencedStagedObjectID {
                     try? stagingStore.remove(objectID: objectID)
                 }
-                if cancellation.isCancelled || Task.isCancelled {
+                let cancellationWasPersisted = try hasPersistentCancellation(
+                    batchID: batch.id, generation: batch.generation
+                )
+                if cancellation.isCancelled || Task.isCancelled || cancellationWasPersisted {
                     cancellation.cancel()
                     try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
                     let material = cancelledMaterial(
@@ -299,7 +302,22 @@ public actor ImportManager {
                     transferStatus: .failed,
                     inspectionStatus: .notStarted
                 )
-                try repository.commitOutcome(material, issue: issue, generation: batch.generation)
+                do {
+                    try repository.commitOutcome(material, issue: issue, generation: batch.generation)
+                } catch InventoryRepositoryError.cancellationRequested {
+                    cancellation.cancel()
+                    try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
+                    let cancelled = cancelledMaterial(
+                        id: materialID, batchID: batch.id, index: index,
+                        createdAtMilliseconds: batch.createdAtMilliseconds,
+                        selection: selection
+                    )
+                    try repository.commitCancelledOutcome(cancelled, generation: batch.generation)
+                    committedMaterials.append(cancelled)
+                    batch.materialIDs.append(cancelled.id)
+                    outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
+                    break
+                }
                 committedIssues.append(issue)
                 batch.issueIDs.append(issue.id)
                 committedMaterials.append(material)

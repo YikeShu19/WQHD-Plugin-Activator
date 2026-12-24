@@ -267,6 +267,68 @@ final class InventoryPersistentCancellationTests: XCTestCase {
         XCTAssertTrue(objects.isEmpty)
     }
 
+    func testPersistentCancellationWinsAgainstConcurrentSourceReadFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let repositoryA = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let repositoryB = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let storeA = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: PersistentTestCapacityProvider(),
+            digestFactory: PersistentTestDigestFactory()
+        )
+        let storeB = try LocalStagingStore(
+            rootURL: stagingRoot,
+            capacityProvider: PersistentTestCapacityProvider(),
+            digestFactory: PersistentTestDigestFactory()
+        )
+        let control = PersistentFailingReadControl()
+        let managerA = ImportManager(
+            sourceAdapter: PersistentFailingSourceAdapter(control: control),
+            stagingStore: storeA,
+            repository: repositoryA,
+            inspector: PersistentTestNoopInspector()
+        )
+        let managerB = ImportManager(
+            sourceAdapter: PersistentTestSourceAdapter(data: Data([1, 2, 3, 4])),
+            stagingStore: storeB,
+            repository: repositoryB,
+            inspector: PersistentTestNoopInspector()
+        )
+        let batchID = UUID()
+        let task = Task {
+            try await managerA.importBatch(
+                selections: [DocumentSelection(
+                    displayName: "read-failure.bin",
+                    declaredExtension: "bin",
+                    reportedSize: 4
+                )],
+                policy: ImportPolicy(
+                    version: 1,
+                    maxSingleItemBytes: 100,
+                    maxBatchItems: 1,
+                    maxBatchBytes: 100,
+                    minimumFreeSpaceReserveBytes: 0,
+                    copyChunkBytes: 4096,
+                    maxConcurrentCopies: 1
+                ),
+                batchID: batchID
+            )
+        }
+
+        XCTAssertEqual(control.entered.wait(timeout: .now() + 5), .success)
+        let cancellationResult = try await managerB.requestCancellation(batchID: batchID)
+        XCTAssertEqual(cancellationResult, .accepted)
+        control.proceed.signal()
+
+        let result = try await task.value
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.cancelled])
+        XCTAssertTrue(try repositoryB.referencedStagedObjectIDs().isEmpty)
+    }
+
     func testPersistedCancellationSurvivesProcessRestartRecovery() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -293,6 +355,38 @@ final class InventoryPersistentCancellationTests: XCTestCase {
         XCTAssertNotNil(recovered.cancellationRequestID)
         XCTAssertNotNil(recovered.terminalOutcome)
         XCTAssertEqual(recovered.terminalOutcome?.materialIDs, [])
+    }
+
+    func testWriterProtocolEpochMigrationBlocksAnActiveLegacyWriter() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try JSONInventoryRepository(directoryURL: root)
+        let lease = try first.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 7, requestedItemCount: 1)
+        )
+        let active = try first.loadSnapshot()
+        let legacy = InventorySnapshot(
+            schemaVersion: 2,
+            writerProtocolEpoch: 1,
+            batches: active.batches,
+            materials: active.materials,
+            issues: active.issues
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let manifestURL = root.appendingPathComponent("inventory-v1.json")
+        try encoder.encode(legacy).write(to: manifestURL)
+        let before = try Data(contentsOf: manifestURL)
+
+        XCTAssertThrowsError(try JSONInventoryRepository(directoryURL: root)) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .activeBatchBlocksMigration)
+        }
+        XCTAssertEqual(try Data(contentsOf: manifestURL), before)
+
+        lease.release()
+        let migrated = try JSONInventoryRepository(directoryURL: root).loadSnapshot()
+        XCTAssertEqual(migrated.batches.first?.status, .interrupted)
+        XCTAssertEqual(migrated.issues.first?.code, "writer_protocol_migration_interrupted")
     }
 
     func testWriterProtocolEpochOneMigratesTerminalSummaries() throws {
@@ -466,6 +560,42 @@ private struct PersistentChunkBlockingSourceAdapter: DocumentSourceAdapter {
 
 private struct PersistentChunkBlockingByteReader: CoordinatedByteReader {
     let control: PersistentChunkReadControl
+
+    func read(maxBytes: Int) throws -> Data? {
+        try control.read()
+    }
+}
+
+private enum PersistentTestSourceError: Error {
+    case failed
+}
+
+private final class PersistentFailingReadControl: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let proceed = DispatchSemaphore(value: 0)
+
+    func read() throws -> Data? {
+        entered.signal()
+        guard proceed.wait(timeout: .now() + 5) == .success else {
+            throw PersistentTestSourceError.failed
+        }
+        throw PersistentTestSourceError.failed
+    }
+}
+
+private struct PersistentFailingSourceAdapter: DocumentSourceAdapter {
+    let control: PersistentFailingReadControl
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        try body(PersistentFailingByteReader(control: control))
+    }
+}
+
+private struct PersistentFailingByteReader: CoordinatedByteReader {
+    let control: PersistentFailingReadControl
 
     func read(maxBytes: Int) throws -> Data? {
         try control.read()
