@@ -210,7 +210,12 @@ public actor ImportManager {
                 // Cancellation and manifest reference publication are serialized by
                 // ImportCancellation's gate. If cancellation wins, remove the object.
                 let published = try cancellation.performIfNotCancelled {
-                    try repository.commitOutcome(material, issue: pendingIssue, generation: batch.generation)
+                    try Self.commitOutcomeWithSingleRetry(
+                        material,
+                        issue: pendingIssue,
+                        generation: batch.generation,
+                        repository: repository
+                    )
                 }
                 guard published else {
                     try? stagingStore.remove(objectID: receipt.stagedObjectID)
@@ -379,6 +384,24 @@ public actor ImportManager {
                 try repository.commitTerminalBatch(
                     batchID: batch.id, generation: batch.generation, status: batch.status
                 )
+            } catch {
+                throw firstError
+            }
+        }
+    }
+
+    private static func commitOutcomeWithSingleRetry(
+        _ material: ImportedMaterialRecord,
+        issue: ImportIssueRecord?,
+        generation: UUID,
+        repository: any InventoryRepository
+    ) throws {
+        do {
+            try repository.commitOutcome(material, issue: issue, generation: generation)
+        } catch {
+            let firstError = error
+            do {
+                try repository.commitOutcome(material, issue: issue, generation: generation)
             } catch {
                 throw firstError
             }
