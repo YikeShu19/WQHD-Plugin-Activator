@@ -312,7 +312,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             if failure == ENOENT { return }
             throw POSIXDirectoryLockError.aclInspectionFailed(failure)
         }
-        defer { _ = acl_free(acl) }
+        defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
         // A non-null ACL_TYPE_EXTENDED result means explicit ACL metadata is
         // present. Reject it conservatively rather than relying on a
         // non-portable triviality helper unavailable in the Darwin SDK.

@@ -245,9 +245,10 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         let descriptor = lock.path.withCString { open($0, O_RDWR | O_CLOEXEC | O_NOFOLLOW) }
         XCTAssertGreaterThanOrEqual(descriptor, 0)
         defer { _ = close(descriptor) }
-        let acl = "user::rw-,group::---,other::---".withCString { acl_from_text($0) }
-        XCTAssertNotNil(acl)
-        defer { _ = acl_free(acl) }
+        guard let acl = "user::rw-,group::---,other::---".withCString({ acl_from_text($0) }) else {
+            return XCTFail("Could not create the explicit ACL fixture.")
+        }
+        defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
         XCTAssertEqual(acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED), 0)
         XCTAssertThrowsError(try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)) { error in
             XCTAssertEqual(error as? POSIXDirectoryLockError, .nonTrivialACL)
