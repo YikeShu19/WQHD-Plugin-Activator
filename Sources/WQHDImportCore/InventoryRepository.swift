@@ -363,8 +363,9 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             throw InventoryRepositoryError.unsupportedSchema(initialHeader.schemaVersion)
         }
         if initialHeader.schemaVersion == InventorySnapshot.currentSchemaVersion {
-            let inventoryLease = try directoryLock.acquire(exclusive: false)
+            let inventoryLease = try directoryLock.acquire(exclusive: true)
             defer { inventoryLease.release() }
+            try? cleanupManifestPartials()
             _ = try loadSnapshotUnlocked()
             return
         }
@@ -391,6 +392,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             throw InventoryRepositoryError.unsupportedSchema(currentHeader.schemaVersion)
         }
         if currentHeader.schemaVersion == InventorySnapshot.currentSchemaVersion {
+            try? cleanupManifestPartials()
             _ = try loadSnapshotUnlocked()
             return
         }
