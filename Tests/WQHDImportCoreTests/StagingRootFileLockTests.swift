@@ -111,10 +111,11 @@ final class POSIXDirectoryFileLockTests: XCTestCase {
         let lockPath = root.appendingPathComponent(".wqhd-staging.lock")
         try FileManager.default.createDirectory(at: lockPath, withIntermediateDirectories: false)
 
-        let coordinator = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
-        XCTAssertThrowsError(try coordinator.acquire(exclusive: true)) { error in
-            guard case POSIXDirectoryLockError.openFailed = error else {
-                return XCTFail("Expected POSIX open failure, received \(error)")
+        XCTAssertThrowsError(
+            try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        ) { error in
+            guard case POSIXDirectoryLockError.lockFileNotRegular = error else {
+                return XCTFail("Expected early non-regular lock rejection, received \(error)")
             }
         }
     }
