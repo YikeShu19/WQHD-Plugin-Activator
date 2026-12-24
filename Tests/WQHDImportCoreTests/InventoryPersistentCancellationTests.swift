@@ -43,8 +43,20 @@ final class InventoryPersistentCancellationTests: XCTestCase {
             transferStatus: .cancelled,
             inspectionStatus: .notStarted
         )
+        let blocked = ImportedMaterialRecord(
+            batchID: lease.batch.id,
+            selectionIndex: 0,
+            createdAtMilliseconds: 1,
+            safeDisplayName: "blocked.bin",
+            declaredExtension: "bin",
+            byteCount: 0,
+            sha256: nil,
+            stagedObjectID: nil,
+            transferStatus: .failed,
+            inspectionStatus: .notStarted
+        )
         XCTAssertThrowsError(
-            try first.commitOutcome(cancelled, issue: nil, generation: lease.generation)
+            try first.commitOutcome(blocked, issue: nil, generation: lease.generation)
         ) {
             XCTAssertEqual($0 as? InventoryRepositoryError, .cancellationRequested)
         }

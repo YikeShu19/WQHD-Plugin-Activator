@@ -38,6 +38,8 @@ public actor ImportManager {
     }
 
     public func cancel(batchID: UUID) {
+        // Preserve immediate in-process cancellation even if persistence is temporarily unavailable.
+        cancellations[batchID]?.cancel()
         _ = try? requestCancellation(batchID: batchID)
     }
 
