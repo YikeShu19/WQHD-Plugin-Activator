@@ -6,6 +6,9 @@ on:
       - work/p2-mvp1-import
     paths:
       - ".github/workflows/swift-darwin-intel-fallback.yml"
+      - "Sources/WQHDImportCore/**"
+      - "Tests/WQHDImportCoreTests/**"
+      - "Package.swift"
 
 permissions:
   contents: read
@@ -20,12 +23,12 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 45
     env:
-      EXPECTED_SOURCE_SHA: 4f4ce52cd2c5e34bfcc5c0863daa52350bb122ac
+      EXPECTED_SOURCE_SHA: ${{ github.sha }}
     steps:
       - name: Check out exact source under test
         uses: actions/checkout@v4
         with:
-          ref: 4f4ce52cd2c5e34bfcc5c0863daa52350bb122ac
+          ref: ${{ github.sha }}
 
       - name: Assert exact source revision
         shell: bash

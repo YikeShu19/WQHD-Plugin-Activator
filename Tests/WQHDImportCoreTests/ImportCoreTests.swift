@@ -3060,18 +3060,24 @@ extension ImportCoreTests {
             ofItemAtPath: orphanURL.path
         )
 
-        let metadataHidingManager = MissingModificationDateFileManager(
-            targetPath: orphanURL.path
-        )
+        let attributesProvider: (String) throws -> [FileAttributeKey: Any] = { path in
+            var attributes = try FileManager.default.attributesOfItem(atPath: path)
+            if path == orphanURL.path {
+                attributes.removeValue(forKey: .modificationDate)
+            }
+            return attributes
+        }
+        XCTAssertNil(try attributesProvider(orphanURL.path)[.modificationDate])
+
         let guardedStore = try LocalStagingStore(
             rootURL: root,
             capacityProvider: FixedCapacityProvider(capacity: 10_000),
-            digestFactory: TestDigestFactory(shouldFail: false),
-            fileManager: metadataHidingManager
+            digestFactory: TestDigestFactory(shouldFail: false)
         )
         let guarded = try guardedStore.recoverOrphanedObjects(
             referencedIDsProvider: { Set<UUID>() },
-            minimumOrphanAge: 0
+            minimumOrphanAge: 0,
+            attributesProvider: attributesProvider
         )
         XCTAssertEqual(guarded.removedOrphanCount, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: orphanURL.path))

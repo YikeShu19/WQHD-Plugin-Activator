@@ -320,6 +320,19 @@ public final class LocalStagingStore: @unchecked Sendable {
         referencedIDsProvider: () throws -> Set<UUID>,
         minimumOrphanAge: TimeInterval = 24 * 60 * 60
     ) throws -> RecoverySummary {
+        try recoverOrphanedObjects(
+            referencedIDsProvider: referencedIDsProvider,
+            minimumOrphanAge: minimumOrphanAge,
+            attributesProvider: { try fileManager.attributesOfItem(atPath: $0) }
+        )
+    }
+
+    /// Internal injection seam for deterministic recovery-metadata tests.
+    func recoverOrphanedObjects(
+        referencedIDsProvider: () throws -> Set<UUID>,
+        minimumOrphanAge: TimeInterval,
+        attributesProvider: (String) throws -> [FileAttributeKey: Any]
+    ) throws -> RecoverySummary {
         guard minimumOrphanAge.isFinite, minimumOrphanAge >= 0 else {
             throw StagingStoreError.invalidOrphanGracePeriod
         }
@@ -356,7 +369,7 @@ public final class LocalStagingStore: @unchecked Sendable {
                 continue
             }
             if !referencedIDs.contains(id) {
-                let attributes = try fileManager.attributesOfItem(atPath: url.path)
+                let attributes = try attributesProvider(url.path)
                 guard let modifiedAt = attributes[.modificationDate] as? Date else {
                     // Missing metadata is not proof that the object is old enough to delete.
                     continue
