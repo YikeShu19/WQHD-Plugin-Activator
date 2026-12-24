@@ -273,16 +273,17 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     private static func validateACL(_ descriptor: Int32, isDirectory: Bool) throws {
         #if canImport(Darwin)
         guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
-            throw POSIXDirectoryLockError.aclInspectionFailed(errno)
+            let failure = errno
+            // Darwin reports ENOENT when a valid vnode has no extended ACL.
+            // Unsupported ACL retrieval and every other error remain fail-closed.
+            if failure == ENOENT { return }
+            throw POSIXDirectoryLockError.aclInspectionFailed(failure)
         }
-        defer { _ = acl_free(acl) }
-        var trivial: Int32 = 0
-        guard acl_is_trivial_np(acl, &trivial) == 0 else {
-            throw POSIXDirectoryLockError.aclInspectionFailed(errno)
-        }
-        guard trivial == 1 else {
-            throw POSIXDirectoryLockError.nonTrivialACL
-        }
+        defer { _ = acl_free(acl.rawValue) }
+        // A non-null ACL_TYPE_EXTENDED result means explicit ACL metadata is
+        // present. Reject it conservatively rather than relying on a
+        // non-portable triviality helper unavailable in the Darwin SDK.
+        throw POSIXDirectoryLockError.nonTrivialACL
         #elseif canImport(Glibc)
         try validateLinuxACL(descriptor, attributeName: "system.posix_acl_access")
         if isDirectory {
