@@ -3161,3 +3161,46 @@ private final class FailOnceOrphanRemovalFileManager: FileManager, @unchecked Se
         try super.removeItem(at: URL)
     }
 }
+
+
+extension ImportCoreTests {
+    func testPersistentCancellationCommitFailureDoesNotPublishAcceptanceAndCanRetry() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(
+            directoryURL: root,
+            snapshotCommitter: FailingAfterInitialSnapshotCommitter()
+        )
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 50, requestedItemCount: 1)
+        )
+        defer { lease.release() }
+        let manifestURL = root.appendingPathComponent("inventory-v1.json")
+        let before = try Data(contentsOf: manifestURL)
+        let requestID = UUID()
+
+        XCTAssertThrowsError(try repository.requestCancellation(
+            batchID: lease.batch.id,
+            generation: lease.generation,
+            requestID: requestID
+        )) {
+            XCTAssertEqual($0 as? TestFailure, .injectedCommitFailure)
+        }
+        XCTAssertEqual(try Data(contentsOf: manifestURL), before)
+
+        let afterFailure = try JSONInventoryRepository(directoryURL: root)
+        let persistedBeforeRetry = try afterFailure.loadSnapshot()
+        XCTAssertNil(persistedBeforeRetry.batches.first?.cancellationRequestID)
+
+        let retryRepository = try JSONInventoryRepository(directoryURL: root)
+        XCTAssertEqual(try retryRepository.requestCancellation(
+            batchID: lease.batch.id,
+            generation: lease.generation,
+            requestID: requestID
+        ), .accepted)
+        XCTAssertEqual(
+            try retryRepository.loadSnapshot().batches.first?.cancellationRequestID,
+            requestID
+        )
+    }
+}
