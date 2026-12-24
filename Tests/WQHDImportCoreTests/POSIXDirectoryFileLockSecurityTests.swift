@@ -291,9 +291,12 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         defer { _ = close(descriptor) }
         // Darwin ACL_TYPE_EXTENDED uses Apple's native ACE text format, not POSIX.1e text.
         // This stable fixture is adapted from libarchive's macOS ACL test data.
-        let nativeACLText = "!#acl 1\\nuser:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C9:Guest:201:deny:read\\n"
+        let nativeACLText = """
+        !#acl 1
+        user:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C9:Guest:201:deny:read
+        """
         guard let acl = nativeACLText.withCString({ acl_from_text($0) }) else {
-            return XCTFail("Could not create the native Darwin extended ACL fixture; errno=\\(errno)")
+            return XCTFail("Could not create the native Darwin extended ACL fixture; errno=\(errno)")
         }
         defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
         XCTAssertEqual(acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED), 0)
