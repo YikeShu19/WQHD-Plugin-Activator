@@ -102,6 +102,39 @@ final class InventoryPersistentCancellationTests: XCTestCase {
         XCTAssertEqual(try reopened.loadSnapshot().batches.first?.terminalOutcome, stored.terminalOutcome)
     }
 
+    func testPersistentCancellationAlsoBlocksStandaloneIssueCommit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(createdAtMilliseconds: 8, requestedItemCount: 1)
+        )
+        defer { lease.release() }
+        XCTAssertEqual(
+            try repository.requestCancellation(
+                batchID: lease.batch.id,
+                generation: lease.generation,
+                requestID: UUID()
+            ),
+            .accepted
+        )
+        let issue = ImportIssueRecord(
+            batchID: lease.batch.id,
+            materialID: nil,
+            code: "late_issue",
+            stage: "COPY",
+            message: "迟到的独立问题记录不得越过持久取消请求。",
+            retryable: true
+        )
+        let before = try repository.loadSnapshot()
+        XCTAssertThrowsError(
+            try repository.commitIssue(issue, generation: lease.generation)
+        ) {
+            XCTAssertEqual($0 as? InventoryRepositoryError, .cancellationRequested)
+        }
+        XCTAssertEqual(try repository.loadSnapshot(), before)
+    }
+
     func testTerminalCommitWinningRaceRejectsLateCancellation() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
