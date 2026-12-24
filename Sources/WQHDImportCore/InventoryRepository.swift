@@ -999,7 +999,11 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
     }
 
-    static func validateSnapshotForCleanupAudit(_ snapshot: InventorySnapshot) throws {\n        try validate(snapshot)\n    }\n\n    private static func validate(_ snapshot: InventorySnapshot) throws {
+    static func validateSnapshotForCleanupAudit(_ snapshot: InventorySnapshot) throws {
+        try validate(snapshot)
+    }
+
+    private static func validate(_ snapshot: InventorySnapshot) throws {
         guard snapshot.schemaVersion == InventorySnapshot.currentSchemaVersion else {
             throw InventoryRepositoryError.unsupportedSchema(snapshot.schemaVersion)
         }
