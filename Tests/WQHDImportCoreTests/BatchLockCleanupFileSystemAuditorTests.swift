@@ -274,6 +274,13 @@ final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("wqhd-cleanup-audit-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-        return url.resolvingSymlinksInPath()
+        // Foundation's URL symlink resolver may preserve platform aliases on Darwin.
+        // realpath gives this fixture the physical absolute path; production input is
+        // still checked component-by-component and is never canonicalized by the auditor.
+        guard let physicalPath = url.path.withCString({ realpath($0, nil) }) else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { free(physicalPath) }
+        return URL(fileURLWithPath: String(cString: physicalPath), isDirectory: true)
     }
 }
