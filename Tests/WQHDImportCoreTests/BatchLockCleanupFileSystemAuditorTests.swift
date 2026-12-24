@@ -117,6 +117,31 @@ final class BatchLockCleanupFileSystemAuditorTests: XCTestCase {
         XCTAssertEqual(result.plan.candidateCount, 0)
     }
 
+
+    func testSymlinkLockEntryBlocksEntirePlan() throws {
+        let root = try makeTemporaryDirectory()
+        let outside = try makeTemporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        try JSONEncoder().encode(InventorySnapshot()).write(
+            to: root.appendingPathComponent("inventory-v1.json")
+        )
+        let outsideFile = outside.appendingPathComponent("external.lock")
+        try Data().write(to: outsideFile)
+        let lockLink = root.appendingPathComponent(
+            ".wqhd-batch-\(UUID().uuidString.lowercased()).lock"
+        )
+        try FileManager.default.createSymbolicLink(at: lockLink, withDestinationURL: outsideFile)
+
+        let result = BatchLockCleanupFileSystemAuditor.inspect(directoryURL: root)
+
+        XCTAssertEqual(result.failure, .lockEntryNotRegular)
+        XCTAssertEqual(result.plan.status, .blockedFailClosed)
+        XCTAssertEqual(result.plan.candidateCount, 0)
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("wqhd-cleanup-audit-\(UUID().uuidString)", isDirectory: true)

@@ -15,6 +15,8 @@ public enum BatchLockCleanupFileSystemAuditFailure: String, Sendable, Codable, E
     case manifestInvalid
     case directoryEnumerationFailed
     case directoryEntryLimitExceeded
+    case lockEntryInspectionFailed
+    case lockEntryNotRegular
 }
 
 public struct BatchLockCleanupFileSystemAuditResult: Sendable, Equatable {
@@ -60,6 +62,14 @@ public enum BatchLockCleanupFileSystemAuditor {
             return blocked(.directoryEnumerationFailed, directoryEntryNames: [])
         }
 
+        do {
+            try validateLockLikeEntries(directoryNames, in: rootDescriptor)
+        } catch let failure as BatchLockCleanupFileSystemAuditFailure {
+            return blocked(failure, directoryEntryNames: directoryNames)
+        } catch {
+            return blocked(.lockEntryInspectionFailed, directoryEntryNames: directoryNames)
+        }
+
         let manifestDescriptor = manifestFileName.withCString { name in
             openat(rootDescriptor, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         }
@@ -89,6 +99,8 @@ public enum BatchLockCleanupFileSystemAuditor {
                 from: manifestDescriptor,
                 maximumBytes: maximumManifestBytes
             )
+        } catch let failure as BatchLockCleanupFileSystemAuditFailure {
+            return blocked(failure, directoryEntryNames: directoryNames)
         } catch {
             return blocked(.manifestReadFailed, directoryEntryNames: directoryNames)
         }
@@ -126,6 +138,21 @@ public enum BatchLockCleanupFileSystemAuditor {
             directoryEntryNames: directoryEntryNames
         )
         return BatchLockCleanupFileSystemAuditResult(plan: plan, failure: failure)
+    }
+
+    private static func validateLockLikeEntries(_ names: [String], in descriptor: Int32) throws {
+        for name in names where name.hasPrefix(".wqhd-batch-") {
+            var metadata = stat()
+            let result = name.withCString { entryName in
+                fstatat(descriptor, entryName, &metadata, AT_SYMLINK_NOFOLLOW)
+            }
+            guard result == 0 else {
+                throw BatchLockCleanupFileSystemAuditFailure.lockEntryInspectionFailed
+            }
+            guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+                throw BatchLockCleanupFileSystemAuditFailure.lockEntryNotRegular
+            }
+        }
     }
 
     private static func readDirectoryEntryNames(from descriptor: Int32) throws -> [String] {
