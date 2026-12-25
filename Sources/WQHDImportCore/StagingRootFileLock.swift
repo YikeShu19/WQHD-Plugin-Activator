@@ -115,6 +115,7 @@ struct POSIXDirectoryLockCloseSyscalls: @unchecked Sendable {
 
 enum POSIXDirectoryLockDiagnosticOperation: Equatable, Sendable {
     case leaseUnlock
+    case acquirePostLockUnlock
     case leaseClose
     case rootTraversalClose
     case initializationLockClose
@@ -395,7 +396,16 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                             diagnosticHandler: diagnosticHandler
                         )
                     } catch {
-                        _ = flockSyscalls.flockCall(descriptor, LOCK_UN)
+                        let unlockResult = flockSyscalls.flockCall(descriptor, LOCK_UN)
+                        if unlockResult.returnValue != 0 {
+                            diagnosticHandler?(POSIXDirectoryLockDiagnostic(
+                                operation: .acquirePostLockUnlock,
+                                resource: .lockFileDescriptor,
+                                errorCode: unlockResult.errorCode
+                            ))
+                        }
+                        // Preserve the metadata-validation error. The outer catch owns
+                        // the descriptor and performs its single close attempt.
                         throw error
                     }
                 }
