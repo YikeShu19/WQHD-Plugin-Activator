@@ -136,12 +136,11 @@ struct POSIXDirectoryLockDiagnostic: Equatable, Sendable {
 }
 
 /// Receives synchronous, non-throwing diagnostics for POSIX directory-lock cleanup failures.
-
+///
 /// The handler may be invoked on the calling thread during root traversal, failed initialization,
 /// failed acquisition cleanup, lease release, or coordinator/lease deinitialization. A callback
 /// can therefore occur before initialization returns or while an object is being destroyed.
 ///
-
 /// Because the handler is `@Sendable`, its captured state must be safe for concurrent access.
 /// Keep it fast and non-blocking. Do not call back into the lock/lease, acquire or re-enter
 /// external locks that may already be held by the caller, or depend on an object whose
@@ -149,7 +148,6 @@ struct POSIXDirectoryLockDiagnostic: Equatable, Sendable {
 /// after the lease's internal state lock has been released; this does not imply that callers
 /// hold no unrelated locks.
 ///
-
 /// Passing `nil` (the default) discards diagnostic events; no default logging or user-visible
 /// observability is provided. Handler behavior must not throw, block, or change the original
 /// operation's error propagation or cleanup sequence.
