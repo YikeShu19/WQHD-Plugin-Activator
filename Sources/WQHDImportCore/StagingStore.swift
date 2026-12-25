@@ -244,6 +244,7 @@ public final class LocalStagingStore: @unchecked Sendable {
             }
             // Both directories are children of the same root volume. The final name is an opaque UUID.
             try objectCommitter.moveItem(from: partialURL, to: finalURL)
+            try validateRootPathIdentity()
             committed = true
             try budget.finishItem()
             itemStarted = false
