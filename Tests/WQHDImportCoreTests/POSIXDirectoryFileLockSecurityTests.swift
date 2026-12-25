@@ -19,6 +19,47 @@ private func wqhd_setxattr(
 #endif
 
 final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
+
+    func testSharedDirectoryHandleClosesRootDescriptorAfterLastLockReferenceOnce() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let closeCount = POSIXDirectoryLockCloseCallCounter()
+        var rootDescriptor: Int32 = -1
+        let closeSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
+            if descriptor == rootDescriptor { closeCount.increment() }
+            return .capture { close(descriptor) }
+        }
+        var handle: POSIXDirectoryHandle? = try POSIXDirectoryHandle(
+            rootURL: root,
+            closeSyscalls: closeSyscalls
+        )
+        rootDescriptor = try XCTUnwrap(handle?.descriptor)
+        var inventoryLock: POSIXDirectoryFileLock? = try POSIXDirectoryFileLock(
+            directoryHandle: XCTUnwrap(handle),
+            lockFileName: ".shared-inventory.lock",
+            fileManager: .default,
+            closeSyscalls: closeSyscalls
+        )
+        var barrierLock: POSIXDirectoryFileLock? = try POSIXDirectoryFileLock(
+            directoryHandle: XCTUnwrap(handle),
+            lockFileName: ".shared-barrier.lock",
+            fileManager: .default,
+            closeSyscalls: closeSyscalls
+        )
+
+        handle = nil
+        inventoryLock = nil
+        XCTAssertEqual(closeCount.value, 0)
+        XCTAssertGreaterThanOrEqual(fcntl(rootDescriptor, F_GETFD), 0)
+
+        barrierLock = nil
+        XCTAssertEqual(closeCount.value, 1)
+        errno = 0
+        XCTAssertEqual(fcntl(rootDescriptor, F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF)
+        withExtendedLifetime((inventoryLock, barrierLock)) {}
+    }
+
     func testFlockWouldBlockReturnsNilAndClosesDescriptor() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }

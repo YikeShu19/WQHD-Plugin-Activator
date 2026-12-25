@@ -305,6 +305,7 @@ public protocol InventoryRepository: Sendable {
 public final class JSONInventoryRepository: InventoryRepository, @unchecked Sendable {
     private let directoryURL: URL
     private let manifestURL: URL
+    private let directoryHandle: POSIXDirectoryHandle
     private let fileManager: FileManager
     private let snapshotCommitter: any InventorySnapshotCommitter
     private let directoryLock: POSIXDirectoryFileLock
@@ -320,13 +321,15 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         self.fileManager = fileManager
         self.snapshotCommitter = snapshotCommitter ?? AtomicInventorySnapshotCommitter(fileManager: fileManager)
         try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let directoryHandle = try POSIXDirectoryHandle(rootURL: directoryURL)
+        self.directoryHandle = directoryHandle
         self.directoryLock = try POSIXDirectoryFileLock(
-            rootURL: directoryURL,
+            directoryHandle: directoryHandle,
             lockFileName: ".wqhd-inventory.lock",
             fileManager: fileManager
         )
         self.batchActivityBarrierLock = try POSIXDirectoryFileLock(
-            rootURL: directoryURL,
+            directoryHandle: directoryHandle,
             lockFileName: ".wqhd-batch-activity.lock",
             fileManager: fileManager
         )
@@ -909,7 +912,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
 
     private func batchActivityLock(for batchID: UUID) throws -> POSIXDirectoryFileLock {
         try POSIXDirectoryFileLock(
-            rootURL: directoryURL,
+            directoryHandle: directoryHandle,
             lockFileName: ".wqhd-batch-\(batchID.uuidString.lowercased()).lock",
             fileManager: fileManager
         )

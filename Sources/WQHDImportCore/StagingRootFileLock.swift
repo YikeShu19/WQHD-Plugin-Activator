@@ -123,6 +123,7 @@ enum POSIXDirectoryLockDiagnosticOperation: Equatable, Sendable {
     case acquireBusyClose
     case acquireErrorClose
     case coordinatorDeinitClose
+    case directoryHandleDeinitClose
 }
 
 enum POSIXDirectoryLockDiagnosticResource: Equatable, Sendable {
@@ -221,10 +222,62 @@ struct POSIXDirectoryLockInitializationState {
     }
 }
 
+
+/// Shared capability for one already-opened repository directory.
+/// The descriptor has one owner; lock coordinators borrow this object and never close its fd.
+final class POSIXDirectoryHandle: @unchecked Sendable {
+    let descriptor: Int32
+    private let closeSyscalls: POSIXDirectoryLockCloseSyscalls
+    private let diagnosticHandler: POSIXDirectoryLockDiagnosticHandler?
+
+    init(
+        rootURL: URL,
+        closeSyscalls: POSIXDirectoryLockCloseSyscalls = .live,
+        diagnosticHandler: POSIXDirectoryLockDiagnosticHandler? = nil
+    ) throws {
+        let opened = POSIXDirectoryFileLock.openRootDirectory(
+            rootURL,
+            syscalls: .live,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: diagnosticHandler
+        )
+        guard opened.returnValue >= 0 else {
+            throw POSIXDirectoryLockError.rootUnavailable(opened.errorCode)
+        }
+        descriptor = opened.returnValue
+        self.closeSyscalls = closeSyscalls
+        self.diagnosticHandler = diagnosticHandler
+        do {
+            try POSIXDirectoryFileLock.validateRootDirectory(descriptor)
+        } catch {
+            POSIXDirectoryFileLock.closeDescriptor(
+                descriptor,
+                operation: .initializationRootClose,
+                resource: .rootDirectoryDescriptor,
+                closeSyscalls: closeSyscalls,
+                diagnosticHandler: diagnosticHandler
+            )
+            throw error
+        }
+    }
+
+    deinit {
+        POSIXDirectoryFileLock.closeDescriptor(
+            descriptor,
+            operation: .directoryHandleDeinitClose,
+            resource: .rootDirectoryDescriptor,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: diagnosticHandler
+        )
+    }
+}
+
 /// Advisory lock whose directory and lock entry are always resolved through file descriptors.
 /// The lock file is deliberately persistent: unlinking it could split waiters across inodes.
 final class POSIXDirectoryFileLock: @unchecked Sendable {
     private var rootDescriptor: Int32
+    private let sharedDirectoryHandle: POSIXDirectoryHandle?
+    private var directoryDescriptor: Int32 { sharedDirectoryHandle?.descriptor ?? rootDescriptor }
     private let lockFileName: String
     private let beforeBlockingLock: (@Sendable () -> Void)?
     private let flockSyscalls: POSIXDirectoryLockFlockSyscalls
@@ -265,6 +318,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         }
         let descriptor = rootOpenResult.returnValue
         self.rootDescriptor = descriptor
+        self.sharedDirectoryHandle = nil
         self.lockFileName = lockFileName
         self.beforeBlockingLock = beforeBlockingLock
         self.flockSyscalls = flockSyscalls
@@ -344,6 +398,61 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         }
     }
 
+    /// Creates a coordinator borrowing the repository's shared directory capability.
+    init(
+        directoryHandle: POSIXDirectoryHandle,
+        lockFileName: String,
+        fileManager: FileManager,
+        beforeBlockingLock: (@Sendable () -> Void)? = nil,
+        flockSyscalls: POSIXDirectoryLockFlockSyscalls = .live,
+        closeSyscalls: POSIXDirectoryLockCloseSyscalls = .live,
+        diagnosticHandler: POSIXDirectoryLockDiagnosticHandler? = nil
+    ) throws {
+        _ = fileManager
+        guard Self.isSinglePathComponent(lockFileName) else {
+            throw POSIXDirectoryLockError.invalidLockFileName
+        }
+        self.rootDescriptor = -1
+        self.sharedDirectoryHandle = directoryHandle
+        self.lockFileName = lockFileName
+        self.beforeBlockingLock = beforeBlockingLock
+        self.flockSyscalls = flockSyscalls
+        self.closeSyscalls = closeSyscalls
+        self.diagnosticHandler = diagnosticHandler
+
+        try Self.validateRootDirectory(directoryHandle.descriptor)
+        let (lockDescriptor, created) = try openLockFile(createIfMissing: true)
+        defer {
+            Self.closeDescriptor(
+                lockDescriptor,
+                operation: .initializationLockClose,
+                resource: .lockFileDescriptor,
+                closeSyscalls: closeSyscalls,
+                diagnosticHandler: diagnosticHandler
+            )
+        }
+        if created {
+            let chmodResult = POSIXDirectoryLockSyscallResult.capture {
+                fchmod(lockDescriptor, mode_t(0o600))
+            }
+            guard chmodResult.returnValue == 0 else {
+                throw POSIXDirectoryLockError.openFailed(chmodResult.errorCode)
+            }
+            #if os(iOS)
+            try Self.setCompleteProtection(on: lockDescriptor)
+            #endif
+        }
+        try Self.validateLockDescriptor(lockDescriptor)
+        try Self.validateNameStillReferences(
+            lockDescriptor,
+            name: lockFileName,
+            in: directoryHandle.descriptor
+        )
+        #if os(iOS)
+        try Self.verifyCompleteProtection(on: lockDescriptor)
+        #endif
+    }
+
     deinit {
         guard rootDescriptor >= 0 else { return }
         Self.closeDescriptor(
@@ -368,11 +477,11 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     }
 
     private func acquireLock(exclusive: Bool, nonblocking: Bool) throws -> POSIXFileLockLease? {
-        try Self.validateRootDirectory(rootDescriptor)
+        try Self.validateRootDirectory(directoryDescriptor)
         let descriptor = try openLockFile(createIfMissing: false).descriptor
         do {
             try Self.validateLockDescriptor(descriptor)
-            try Self.validateNameStillReferences(descriptor, name: lockFileName, in: rootDescriptor)
+            try Self.validateNameStillReferences(descriptor, name: lockFileName, in: directoryDescriptor)
             #if os(iOS)
             try Self.verifyCompleteProtection(on: descriptor)
             #endif
@@ -388,7 +497,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                         // Revalidate metadata after flock succeeds: a waiter must not
                         // receive a lease based only on checks performed before waiting.
                         try Self.validateLockDescriptor(descriptor)
-                        try Self.validateNameStillReferences(descriptor, name: lockFileName, in: rootDescriptor)
+                        try Self.validateNameStillReferences(descriptor, name: lockFileName, in: directoryDescriptor)
                         return POSIXFileLockLease(
                             fileDescriptor: descriptor,
                             flockSyscalls: flockSyscalls,
@@ -446,7 +555,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                 throw POSIXDirectoryLockError.openFailed(EIO)
             }
             let createResult = lockFileName.withCString { name in
-                syscalls.openatCall(rootDescriptor, name, flags | O_CREAT | O_EXCL, mode_t(0o600))
+                syscalls.openatCall(directoryDescriptor, name, flags | O_CREAT | O_EXCL, mode_t(0o600))
             }
             if createResult.returnValue >= 0 {
                 return (createResult.returnValue, true)
@@ -466,9 +575,9 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         // cannot be modified concurrently by an untrusted same-UID process. Post-open and
         // post-flock inode/metadata checks detect replacement before a lease is returned, but
         // they do not eliminate every side effect in the preflight-to-open window.
-        try Self.validateNamedEntryBeforeOpen(lockFileName, in: rootDescriptor, syscalls: syscalls)
+        try Self.validateNamedEntryBeforeOpen(lockFileName, in: directoryDescriptor, syscalls: syscalls)
         let openResult = lockFileName.withCString { name in
-            syscalls.openatCall(rootDescriptor, name, flags, mode_t(0))
+            syscalls.openatCall(directoryDescriptor, name, flags, mode_t(0))
         }
         guard openResult.returnValue >= 0 else {
             throw POSIXDirectoryLockError.openFailed(openResult.errorCode)
@@ -515,7 +624,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             && !value.contains("\0")
     }
 
-    private static func openRootDirectory(
+    fileprivate static func openRootDirectory(
         _ rootURL: URL,
         syscalls: POSIXRootDirectoryOpenSyscalls,
         closeSyscalls: POSIXDirectoryLockCloseSyscalls,
@@ -560,7 +669,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         return descriptor
     }
 
-    private static func closeDescriptor(
+    fileprivate static func closeDescriptor(
         _ descriptor: Int32,
         operation: POSIXDirectoryLockDiagnosticOperation,
         resource: POSIXDirectoryLockDiagnosticResource,
@@ -576,7 +685,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         ))
     }
 
-    private static func validateRootDirectory(
+    fileprivate static func validateRootDirectory(
         _ descriptor: Int32,
         injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
         syscalls: POSIXDirectoryLockSyscalls = .live,
