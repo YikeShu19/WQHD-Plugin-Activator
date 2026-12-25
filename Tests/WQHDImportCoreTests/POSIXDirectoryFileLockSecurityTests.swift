@@ -706,7 +706,16 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
             operationsLock.unlock()
             return .capture { flock(fd, operation) }
         }
-        let lease = POSIXFileLockLease(fileDescriptor: descriptor, flockSyscalls: syscalls)
+        let closeCount = POSIXDirectoryLockCloseCallCounter()
+        let closeSyscalls = POSIXDirectoryLockCloseSyscalls { fd in
+            closeCount.increment()
+            return .capture { close(fd) }
+        }
+        let lease = POSIXFileLockLease(
+            fileDescriptor: descriptor,
+            flockSyscalls: syscalls,
+            closeSyscalls: closeSyscalls
+        )
 
         DispatchQueue.concurrentPerform(iterations: 16) { _ in
             lease.release()
@@ -718,6 +727,58 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         let recordedOperations = operations
         operationsLock.unlock()
         XCTAssertEqual(recordedOperations, [LOCK_UN])
+        XCTAssertEqual(closeCount.value, 1, "Concurrent and repeated release must close exactly once")
+        errno = 0
+        XCTAssertEqual(fcntl(descriptor, F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF)
+    }
+
+
+    func testLeaseRecordsUnlockAndCloseErrorsWithoutRetryingClose() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let lockPath = root.appendingPathComponent("lease-diagnostic-test.lock")
+        let descriptor = lockPath.path.withCString {
+            open($0, O_RDWR | O_CREAT | O_CLOEXEC, mode_t(0o600))
+        }
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+
+        let flockSyscalls = POSIXDirectoryLockFlockSyscalls { _, _ in
+            .init(returnValue: -1, errorCode: EIO)
+        }
+        let closeCount = POSIXDirectoryLockCloseCallCounter()
+        let closeSyscalls = POSIXDirectoryLockCloseSyscalls { fd in
+            closeCount.increment()
+            let actualClose = POSIXDirectoryLockSyscallResult.capture { close(fd) }
+            XCTAssertEqual(actualClose.returnValue, 0)
+            // Synthetic adapter result: the real close above succeeded, while the
+            // adapter reports EINTR to verify policy without asserting kernel semantics.
+            return .init(returnValue: -1, errorCode: EINTR)
+        }
+        let diagnostics = POSIXDirectoryLockDiagnosticRecorder()
+        let lease = POSIXFileLockLease(
+            fileDescriptor: descriptor,
+            flockSyscalls: flockSyscalls,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: { diagnostics.append($0) }
+        )
+
+        lease.release()
+        lease.release()
+
+        XCTAssertEqual(closeCount.value, 1)
+        XCTAssertEqual(diagnostics.values, [
+            POSIXDirectoryLockDiagnostic(
+                operation: .leaseUnlock,
+                resource: .lockFileDescriptor,
+                errorCode: EIO
+            ),
+            POSIXDirectoryLockDiagnostic(
+                operation: .leaseClose,
+                resource: .lockFileDescriptor,
+                errorCode: EINTR
+            )
+        ])
         errno = 0
         XCTAssertEqual(fcntl(descriptor, F_GETFD), -1)
         XCTAssertEqual(errno, EBADF)
@@ -757,6 +818,40 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
 
 }
 
+
+private final class POSIXDirectoryLockCloseCallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+}
+
+private final class POSIXDirectoryLockDiagnosticRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [POSIXDirectoryLockDiagnostic] = []
+
+    var values: [POSIXDirectoryLockDiagnostic] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func append(_ diagnostic: POSIXDirectoryLockDiagnostic) {
+        lock.lock()
+        stored.append(diagnostic)
+        lock.unlock()
+    }
+}
 
 private final class LockAttemptErrorBox: @unchecked Sendable {
     private let lock = NSLock()

@@ -105,6 +105,31 @@ struct POSIXDirectoryLockFlockSyscalls: @unchecked Sendable {
     }
 }
 
+struct POSIXDirectoryLockCloseSyscalls: @unchecked Sendable {
+    var closeCall: (Int32) -> POSIXDirectoryLockSyscallResult
+
+    static let live = POSIXDirectoryLockCloseSyscalls { descriptor in
+        .capture { close(descriptor) }
+    }
+}
+
+enum POSIXDirectoryLockDiagnosticOperation: Equatable, Sendable {
+    case leaseUnlock
+    case leaseClose
+}
+
+enum POSIXDirectoryLockDiagnosticResource: Equatable, Sendable {
+    case lockFileDescriptor
+}
+
+struct POSIXDirectoryLockDiagnostic: Equatable, Sendable {
+    let operation: POSIXDirectoryLockDiagnosticOperation
+    let resource: POSIXDirectoryLockDiagnosticResource
+    let errorCode: Int32
+}
+
+typealias POSIXDirectoryLockDiagnosticHandler = @Sendable (POSIXDirectoryLockDiagnostic) -> Void
+
 struct POSIXRootDirectoryOpenSyscalls: @unchecked Sendable {
     var openRootCall: (Int32) -> POSIXDirectoryLockSyscallResult
     var openatCall: (Int32, UnsafePointer<CChar>, Int32) -> POSIXDirectoryLockSyscallResult
@@ -179,6 +204,8 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     private let lockFileName: String
     private let beforeBlockingLock: (@Sendable () -> Void)?
     private let flockSyscalls: POSIXDirectoryLockFlockSyscalls
+    private let closeSyscalls: POSIXDirectoryLockCloseSyscalls
+    private let diagnosticHandler: POSIXDirectoryLockDiagnosticHandler?
 
     init(
         rootURL: URL,
@@ -191,6 +218,8 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         rootDirectoryOpenSyscalls: POSIXRootDirectoryOpenSyscalls = .live,
         aclInspector: POSIXDirectoryLockACLInspector = .live,
         flockSyscalls: POSIXDirectoryLockFlockSyscalls = .live,
+        closeSyscalls: POSIXDirectoryLockCloseSyscalls = .live,
+        diagnosticHandler: POSIXDirectoryLockDiagnosticHandler? = nil,
         initializationPhaseObserver: ((POSIXDirectoryLockInitializationPhase) -> Void)? = nil
     ) throws {
         _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
@@ -210,6 +239,8 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         self.lockFileName = lockFileName
         self.beforeBlockingLock = beforeBlockingLock
         self.flockSyscalls = flockSyscalls
+        self.closeSyscalls = closeSyscalls
+        self.diagnosticHandler = diagnosticHandler
 
         func advanceInitialization(to phase: POSIXDirectoryLockInitializationPhase) throws {
             try initializationState.advance(to: phase)
@@ -304,7 +335,12 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                         // receive a lease based only on checks performed before waiting.
                         try Self.validateLockDescriptor(descriptor)
                         try Self.validateNameStillReferences(descriptor, name: lockFileName, in: rootDescriptor)
-                        return POSIXFileLockLease(fileDescriptor: descriptor, flockSyscalls: flockSyscalls)
+                        return POSIXFileLockLease(
+                            fileDescriptor: descriptor,
+                            flockSyscalls: flockSyscalls,
+                            closeSyscalls: closeSyscalls,
+                            diagnosticHandler: diagnosticHandler
+                        )
                     } catch {
                         _ = flockSyscalls.flockCall(descriptor, LOCK_UN)
                         throw error
@@ -627,19 +663,56 @@ final class POSIXFileLockLease: @unchecked Sendable {
     private let stateLock = NSLock()
     private var fileDescriptor: Int32
     private let flockSyscalls: POSIXDirectoryLockFlockSyscalls
+    private let closeSyscalls: POSIXDirectoryLockCloseSyscalls
+    private let diagnosticHandler: POSIXDirectoryLockDiagnosticHandler?
 
-    init(fileDescriptor: Int32, flockSyscalls: POSIXDirectoryLockFlockSyscalls = .live) {
+    init(
+        fileDescriptor: Int32,
+        flockSyscalls: POSIXDirectoryLockFlockSyscalls = .live,
+        closeSyscalls: POSIXDirectoryLockCloseSyscalls = .live,
+        diagnosticHandler: POSIXDirectoryLockDiagnosticHandler? = nil
+    ) {
         self.fileDescriptor = fileDescriptor
         self.flockSyscalls = flockSyscalls
+        self.closeSyscalls = closeSyscalls
+        self.diagnosticHandler = diagnosticHandler
     }
 
     func release() {
+        var diagnostics: [POSIXDirectoryLockDiagnostic] = []
         stateLock.lock()
-        defer { stateLock.unlock() }
-        guard fileDescriptor >= 0 else { return }
-        _ = flockSyscalls.flockCall(fileDescriptor, LOCK_UN)
-        _ = close(fileDescriptor)
+        guard fileDescriptor >= 0 else {
+            stateLock.unlock()
+            return
+        }
+
+        let descriptor = fileDescriptor
+        let unlockResult = flockSyscalls.flockCall(descriptor, LOCK_UN)
+        if unlockResult.returnValue < 0 {
+            diagnostics.append(POSIXDirectoryLockDiagnostic(
+                operation: .leaseUnlock,
+                resource: .lockFileDescriptor,
+                errorCode: unlockResult.errorCode
+            ))
+        }
+
+        // close is deliberately invoked exactly once. Its error does not establish
+        // whether the descriptor remains open on every supported platform.
+        let closeResult = closeSyscalls.closeCall(descriptor)
+        if closeResult.returnValue < 0 {
+            diagnostics.append(POSIXDirectoryLockDiagnostic(
+                operation: .leaseClose,
+                resource: .lockFileDescriptor,
+                errorCode: closeResult.errorCode
+            ))
+        }
         fileDescriptor = -1
+        stateLock.unlock()
+
+        // Do not call external diagnostics while holding the lease state lock.
+        for diagnostic in diagnostics {
+            diagnosticHandler?(diagnostic)
+        }
     }
 
     deinit {
