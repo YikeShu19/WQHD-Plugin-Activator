@@ -390,6 +390,58 @@ extension ImportCoreTests {
         XCTAssertFalse(root.path.contains(receipt.stagedObjectID.uuidString))
     }
 
+    func testStagingStoreFailsClosedWhenRootPathIsReplacedAfterInitialization() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = parent.appendingPathComponent("P")
+        let moved = parent.appendingPathComponent("Q")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = try makeStore(at: root)
+
+        try FileManager.default.moveItem(at: root, to: moved)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("tmp"), withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("objects"), withIntermediateDirectories: true
+        )
+
+        let data = Data([1, 2, 3, 4])
+        let policy = testPolicy(single: 64, batch: 100, reserve: 0)
+        var budget = try BatchBudget(policy: policy)
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: data, chunkSize: 2),
+            expectedSourceBytes: Int64(data.count),
+            policy: policy,
+            budget: &budget
+        )) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(ESTALE))
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent("tmp"), includingPropertiesForKeys: nil
+        ).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent("objects"), includingPropertiesForKeys: nil
+        ).isEmpty)
+
+        // Reopening through the moved path pins the original directory and remains usable.
+        let reopened = try makeStore(at: moved)
+        var reopenedBudget = try BatchBudget(policy: policy)
+        let receipt = try reopened.stage(
+            from: ChunkReader(data: data, chunkSize: 2),
+            expectedSourceBytes: Int64(data.count),
+            policy: policy,
+            budget: &reopenedBudget
+        )
+        XCTAssertEqual(
+            try reopened.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 },
+            data
+        )
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(
+            at: moved.appendingPathComponent("objects"), includingPropertiesForKeys: nil
+        ).count, 1)
+    }
+
     func testStagingStoreRejectsEmptyInputAndCleansPartial() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

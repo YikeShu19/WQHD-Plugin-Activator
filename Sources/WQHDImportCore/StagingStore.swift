@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public protocol CoordinatedByteReader {
     func read(maxBytes: Int) throws -> Data?
@@ -108,6 +113,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     private let digestFactory: any DigestFactory
     private let fileManager: FileManager
     private let objectCommitter: any StagingObjectCommitter
+    private let rootDirectoryHandle: POSIXDirectoryHandle
     private let rootLock: POSIXDirectoryFileLock
     private let recoveryBarrierLock: POSIXDirectoryFileLock
 
@@ -127,12 +133,19 @@ public final class LocalStagingStore: @unchecked Sendable {
         self.objectCommitter = objectCommitter ?? FileManagerStagingObjectCommitter(fileManager: fileManager)
         try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: objectsURL, withIntermediateDirectories: true)
-        self.rootLock = try POSIXDirectoryFileLock(rootURL: rootURL, fileManager: fileManager)
+        let directoryHandle = try POSIXDirectoryHandle(rootURL: rootURL)
+        self.rootDirectoryHandle = directoryHandle
+        self.rootLock = try POSIXDirectoryFileLock(
+            directoryHandle: directoryHandle,
+            lockFileName: ".wqhd-staging.lock",
+            fileManager: fileManager
+        )
         self.recoveryBarrierLock = try POSIXDirectoryFileLock(
-            rootURL: rootURL,
+            directoryHandle: directoryHandle,
             lockFileName: ".wqhd-recovery-barrier.lock",
             fileManager: fileManager
         )
+        try validateRootPathIdentity()
     }
 
     public func stage(
@@ -147,6 +160,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         defer { recoveryLease.release() }
         let rootLease = try acquireRootLock(exclusive: true)
         defer { rootLease.release() }
+        try validateRootPathIdentity()
         var handle: FileHandle?
         let temporaryID = UUID()
         let partialURL = temporaryURL.appendingPathComponent(temporaryID.uuidString.lowercased() + ".partial")
@@ -223,6 +237,8 @@ public final class LocalStagingStore: @unchecked Sendable {
             try handle?.close()
             handle = nil
 
+            // Recheck after the potentially long copy before resolving either display path.
+            try validateRootPathIdentity()
             guard !fileManager.fileExists(atPath: finalURL.path) else {
                 throw StagingStoreError.objectAlreadyExists
             }
@@ -234,8 +250,13 @@ public final class LocalStagingStore: @unchecked Sendable {
             return StagingReceipt(stagedObjectID: stagedID, byteCount: totalBytes, sha256: hex)
         } catch {
             try? handle?.close()
-            if committed { try? fileManager.removeItem(at: finalURL) }
-            else { try? fileManager.removeItem(at: partialURL) }
+            // Never clean up through a path that now names a different directory object.
+            // A concurrent hostile rename remains outside the trusted-ancestor namespace
+            // contract; this detects a completed rename/replacement.
+            if (try? validateRootPathIdentity()) != nil {
+                if committed { try? fileManager.removeItem(at: finalURL) }
+                else { try? fileManager.removeItem(at: partialURL) }
+            }
             if itemStarted { budget.abortCurrentItem() }
             throw error
         }
@@ -247,6 +268,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     ) throws -> Result {
         let rootLease = try acquireRootLock(exclusive: false)
         defer { rootLease.release() }
+        try validateRootPathIdentity()
         let url = objectURL(objectID)
         let data = try Data(contentsOf: url, options: [.mappedIfSafe])
         return try body(data)
@@ -260,6 +282,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     ) throws -> Result {
         let rootLease = try rootLock.acquire(exclusive: false)
         defer { rootLease.release() }
+        try validateRootPathIdentity()
         let url = objectURL(objectID)
         guard fileManager.fileExists(atPath: url.path) else {
             throw StagedObjectIntegrityError.objectMissing
@@ -286,6 +309,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     public func remove(objectID: UUID) throws {
         let rootLease = try rootLock.acquire(exclusive: true)
         defer { rootLease.release() }
+        try validateRootPathIdentity()
         let url = objectURL(objectID)
         if fileManager.fileExists(atPath: url.path) {
             try fileManager.removeItem(at: url)
@@ -341,6 +365,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         let referencedIDs = try referencedIDsProvider()
         let rootLease = try acquireRootLock(exclusive: true)
         defer { rootLease.release() }
+        try validateRootPathIdentity()
         let partials = try fileManager.contentsOfDirectory(at: temporaryURL, includingPropertiesForKeys: nil)
         var removedPartial = 0
         for url in partials {
@@ -352,6 +377,7 @@ public final class LocalStagingStore: @unchecked Sendable {
                 // Only remove partials created by this store's UUID naming scheme.
                 continue
             }
+            try validateRootPathIdentity()
             try fileManager.removeItem(at: url)
             removedPartial += 1
         }
@@ -364,6 +390,7 @@ public final class LocalStagingStore: @unchecked Sendable {
             guard let id = UUID(uuidString: name),
                   id.uuidString.lowercased() == name else {
                 // Non-canonical names cannot be addressed by objectURL(_:); remove them as invalid store entries.
+                try validateRootPathIdentity()
                 try fileManager.removeItem(at: url)
                 removedOrphans += 1
                 continue
@@ -377,11 +404,33 @@ public final class LocalStagingStore: @unchecked Sendable {
                 guard recoveryTime.timeIntervalSince(modifiedAt) >= minimumOrphanAge else {
                     continue
                 }
+                try validateRootPathIdentity()
                 try fileManager.removeItem(at: url)
                 removedOrphans += 1
             }
         }
         return RecoverySummary(removedPartialCount: removedPartial, removedOrphanCount: removedOrphans)
+    }
+
+    /// Path-based staging operations are allowed only while rootURL still resolves to
+    /// the directory object pinned by the shared lock handle. This detects a completed
+    /// rename/replacement but does not eliminate a concurrent namespace TOCTOU, which
+    /// remains outside the trusted-ancestor namespace contract.
+    private func validateRootPathIdentity() throws {
+        var held = stat()
+        guard fstat(rootDirectoryHandle.descriptor, &held) == 0 else {
+            throw StagingStoreError.coordinationFailed(errno)
+        }
+        var named = stat()
+        let result = rootURL.path.withCString { stat($0, &named) }
+        guard result == 0 else {
+            throw StagingStoreError.coordinationFailed(errno)
+        }
+        guard (named.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              named.st_dev == held.st_dev,
+              named.st_ino == held.st_ino else {
+            throw StagingStoreError.coordinationFailed(ESTALE)
+        }
     }
 
     private func acquireRecoveryBarrier(exclusive: Bool) throws -> POSIXFileLockLease {
