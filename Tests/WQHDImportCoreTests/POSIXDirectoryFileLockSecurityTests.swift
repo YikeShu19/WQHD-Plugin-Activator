@@ -98,7 +98,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         }
         let closeSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
             if descriptor == observedDescriptor { closeCount.increment() }
-            .capture { close(descriptor) }
+            return .capture { close(descriptor) }
         }
         let lock = try POSIXDirectoryFileLock(
             rootURL: root,
