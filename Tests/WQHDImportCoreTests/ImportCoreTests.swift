@@ -3806,3 +3806,27 @@ extension ImportCoreTests {
         XCTAssertEqual(scope.stops, 0)
     }
 }
+
+extension ImportCoreTests {
+    func testURLAdapterCancellationThrownFromSynchronousBodyStillReleasesScope() async {
+        let selection = DocumentSelection(displayName: "synthetic.bin", declaredExtension: nil, reportedSize: nil)
+        let scope = URLScopeSpy()
+        let adapter = makeURLAdapter(selection: selection, scope: scope, coordinator: URLCoordinatorSpy(.invoke))
+        let task = Task {
+            try adapter.withCoordinatedRead(selection: selection) { _ -> Bool in
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw CancellationError()
+            }
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {
+            // Expected: synchronous accessor unwinds before the security scope is stopped.
+        } catch {
+            XCTFail("Unexpected error: \\(error)")
+        }
+        XCTAssertEqual(scope.starts, 1)
+        XCTAssertEqual(scope.stops, 1)
+    }
+}
