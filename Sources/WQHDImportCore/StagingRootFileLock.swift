@@ -72,8 +72,9 @@ struct POSIXACLInspectionResult {
     let errorCode: Int32
 }
 
-/// Narrow seam for platform ACL metadata reads.
-struct POSIXDirectoryLockACLInspector {
+/// Narrow seam for platform ACL metadata reads. The inspector is invoked synchronously
+/// during lock initialization and is not retained by the lock after initialization.
+struct POSIXDirectoryLockACLInspector: @unchecked Sendable {
     var inspectCall: (Int32, String) -> POSIXACLInspectionResult
 
     static let live = POSIXDirectoryLockACLInspector { descriptor, attribute in
