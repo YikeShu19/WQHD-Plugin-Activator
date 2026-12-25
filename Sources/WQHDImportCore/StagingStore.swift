@@ -439,8 +439,11 @@ public final class LocalStagingStore: @unchecked Sendable {
         guard fstat(handle.descriptor, &held) == 0 else {
             throw StagingStoreError.coordinationFailed(errno)
         }
+        // lstat rejects a symlink substituted at the pinned directory's final path
+        // component. stat would follow that symlink and could report the original inode,
+        // incorrectly treating the substituted namespace entry as unchanged.
         var named = stat()
-        let result = url.path.withCString { stat($0, &named) }
+        let result = url.path.withCString { lstat($0, &named) }
         guard result == 0 else {
             throw StagingStoreError.coordinationFailed(errno)
         }
