@@ -74,6 +74,36 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         XCTAssertEqual(operations.last, LOCK_UN)
     }
 
+    func testFlockSuccessFollowedByMetadataRevalidationFailureUnlocksAndClosesDescriptor() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let lockPath = root.appendingPathComponent(".wqhd-staging.lock")
+        var observedDescriptor: Int32 = -1
+        var operations: [Int32] = []
+        let syscalls = POSIXDirectoryLockFlockSyscalls { descriptor, operation in
+            observedDescriptor = descriptor
+            operations.append(operation)
+            let result = POSIXDirectoryLockSyscallResult.capture { flock(descriptor, operation) }
+            if result.returnValue == 0 && operation == (LOCK_EX | LOCK_NB) {
+                // Mutate metadata only after the kernel has granted the lock. The
+                // acquire path must detect this on its post-flock validation.
+                let chmodResult = lockPath.path.withCString { chmod($0, mode_t(0o644)) }
+                XCTAssertEqual(chmodResult, 0)
+            }
+            return result
+        }
+        let lock = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default, flockSyscalls: syscalls)
+
+        XCTAssertThrowsError(try lock.tryAcquire(exclusive: true)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFilePermissionsUnsafe)
+        }
+        XCTAssertEqual(operations, [LOCK_EX | LOCK_NB, LOCK_UN])
+        XCTAssertGreaterThanOrEqual(observedDescriptor, 0)
+        errno = 0
+        XCTAssertEqual(fcntl(observedDescriptor, F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF)
+    }
+
     func testACLInspectorPropagatesRootAndLockReadFailuresAndCanRetry() throws {
         let cases: [(String, POSIXDirectoryLockError)] = [
             ("root", .aclInspectionFailed(EACCES)),
