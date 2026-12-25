@@ -3668,3 +3668,141 @@ extension ImportCoreTests {
         XCTAssertFalse(fileManager.fileExists(atPath: orphanURL.path))
     }
 }
+
+
+private final class URLScopeSpy: SecurityScopedURLAccessing, @unchecked Sendable {
+    let allowsStart: Bool
+    private(set) var starts = 0
+    private(set) var stops = 0
+    init(allowsStart: Bool = true) { self.allowsStart = allowsStart }
+    func startAccessing(_ url: URL) -> Bool { starts += 1; return allowsStart }
+    func stopAccessing(_ url: URL) { stops += 1 }
+}
+
+private final class URLCoordinatorSpy: SynchronousFileReadCoordinating, @unchecked Sendable {
+    enum Behavior { case invoke, skip, fail(Int) }
+    let behavior: Behavior
+    private(set) var calls = 0
+    init(_ behavior: Behavior) { self.behavior = behavior }
+    func coordinateRead(at url: URL, accessor: (URL) -> Void) throws -> Bool {
+        calls += 1
+        switch behavior {
+        case .invoke:
+            accessor(url)
+            return true
+        case .skip:
+            return false
+        case .fail(let code):
+            throw NSError(domain: "private-test-domain", code: code, userInfo: [NSLocalizedDescriptionKey: "PRIVATE PATH / SECRET"])
+        }
+    }
+}
+
+extension ImportCoreTests {
+    private func makeURLAdapter(
+        selection: DocumentSelection,
+        scope: URLScopeSpy,
+        coordinator: URLCoordinatorSpy,
+        reader: @escaping (URL) throws -> any CoordinatedByteReader = { _ in ChunkReader(data: Data([1, 2, 3]), chunkSize: 2) }
+    ) -> URLDocumentSourceAdapter {
+        URLDocumentSourceAdapter(
+            selections: [selection.id: URL(fileURLWithPath: "/synthetic/private-source")],
+            securityScope: scope,
+            coordinator: coordinator,
+            makeReader: reader
+        )
+    }
+
+    func testURLAdapterStartFailureSkipsCoordinatorAndReader() {
+        let selection = DocumentSelection(displayName: "synthetic.bin", declaredExtension: "bin", reportedSize: nil)
+        let scope = URLScopeSpy(allowsStart: false)
+        let coordinator = URLCoordinatorSpy(.invoke)
+        var readerCalls = 0
+        let adapter = makeURLAdapter(selection: selection, scope: scope, coordinator: coordinator) { _ in
+            readerCalls += 1
+            return ChunkReader(data: Data([1]), chunkSize: 1)
+        }
+        XCTAssertThrowsError(try adapter.withCoordinatedRead(selection: selection) { _ in true }) {
+            XCTAssertEqual($0 as? DocumentSourceAccessError, .accessDenied)
+        }
+        XCTAssertEqual(scope.starts, 1)
+        XCTAssertEqual(scope.stops, 0)
+        XCTAssertEqual(coordinator.calls, 0)
+        XCTAssertEqual(readerCalls, 0)
+    }
+
+    func testURLAdapterCoordinationFailurePreservesOnlyNumericCodeAndStopsScope() {
+        let selection = DocumentSelection(displayName: "synthetic.bin", declaredExtension: nil, reportedSize: nil)
+        let scope = URLScopeSpy()
+        let coordinator = URLCoordinatorSpy(.fail(731))
+        let adapter = makeURLAdapter(selection: selection, scope: scope, coordinator: coordinator)
+        XCTAssertThrowsError(try adapter.withCoordinatedRead(selection: selection) { _ in true }) {
+            XCTAssertEqual($0 as? DocumentSourceAccessError, .coordinationFailed(731))
+            XCTAssertFalse(String(describing: $0).contains("PRIVATE PATH"))
+        }
+        XCTAssertEqual(scope.stops, 1)
+    }
+
+    func testURLAdapterAccessorNotInvokedFailsClosedAndStopsScope() {
+        let selection = DocumentSelection(displayName: "synthetic.bin", declaredExtension: nil, reportedSize: nil)
+        let scope = URLScopeSpy()
+        let coordinator = URLCoordinatorSpy(.skip)
+        var readerCalls = 0
+        let adapter = makeURLAdapter(selection: selection, scope: scope, coordinator: coordinator) { _ in
+            readerCalls += 1
+            return ChunkReader(data: Data([1]), chunkSize: 1)
+        }
+        XCTAssertThrowsError(try adapter.withCoordinatedRead(selection: selection) { _ in true }) {
+            XCTAssertEqual($0 as? DocumentSourceAccessError, .coordinationFailed(nil))
+        }
+        XCTAssertEqual(readerCalls, 0)
+        XCTAssertEqual(scope.stops, 1)
+    }
+
+    func testURLAdapterReaderBodySuccessAndFailureBothCloseScope() throws {
+        let selection = DocumentSelection(displayName: "synthetic.bin", declaredExtension: nil, reportedSize: nil)
+        let successScope = URLScopeSpy()
+        let success = makeURLAdapter(selection: selection, scope: successScope, coordinator: URLCoordinatorSpy(.invoke))
+        let byteCount = try success.withCoordinatedRead(selection: selection) { reader in
+            var count = 0
+            while let data = try reader.read(maxBytes: 2) { count += data.count }
+            return count
+        }
+        XCTAssertEqual(byteCount, 3)
+        XCTAssertEqual(successScope.stops, 1)
+
+        let failureScope = URLScopeSpy()
+        let failure = makeURLAdapter(selection: selection, scope: failureScope, coordinator: URLCoordinatorSpy(.invoke))
+        XCTAssertThrowsError(try failure.withCoordinatedRead(selection: selection) { _ in
+            throw TestFailure.injectedReadFailure
+        }) { XCTAssertEqual($0 as? TestFailure, .injectedReadFailure) }
+        XCTAssertEqual(failureScope.stops, 1)
+    }
+
+    func testURLAdapterRepeatedReadsAcquireAndReleaseIndependentScopes() throws {
+        let selection = DocumentSelection(displayName: "synthetic.bin", declaredExtension: nil, reportedSize: nil)
+        let scope = URLScopeSpy()
+        let coordinator = URLCoordinatorSpy(.invoke)
+        let adapter = makeURLAdapter(selection: selection, scope: scope, coordinator: coordinator)
+        for _ in 0..<2 {
+            _ = try adapter.withCoordinatedRead(selection: selection) { try $0.read(maxBytes: 8)?.count ?? 0 }
+        }
+        XCTAssertEqual(scope.starts, 2)
+        XCTAssertEqual(scope.stops, 2)
+        XCTAssertEqual(coordinator.calls, 2)
+    }
+
+    func testURLAdapterMissingSelectionDoesNotStartSecurityScope() {
+        let selection = DocumentSelection(displayName: "not-mapped.bin", declaredExtension: nil, reportedSize: nil)
+        let scope = URLScopeSpy()
+        let adapter = URLDocumentSourceAdapter(
+            selections: [:], securityScope: scope, coordinator: URLCoordinatorSpy(.invoke),
+            makeReader: { _ in ChunkReader(data: Data(), chunkSize: 1) }
+        )
+        XCTAssertThrowsError(try adapter.withCoordinatedRead(selection: selection) { _ in true }) {
+            XCTAssertEqual($0 as? DocumentSourceAccessError, .selectionUnavailable)
+        }
+        XCTAssertEqual(scope.starts, 0)
+        XCTAssertEqual(scope.stops, 0)
+    }
+}

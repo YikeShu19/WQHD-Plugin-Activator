@@ -474,7 +474,7 @@ public actor ImportManager {
             switch sourceError {
             case .accessDenied: return "access_denied"
             case .selectionUnavailable: return "source_unavailable"
-            case .coordinationFailed: return "read_failed"
+            case .coordinationFailed(_): return "read_failed"
             }
         }
         if let budgetError = error as? ImportBudgetError {
