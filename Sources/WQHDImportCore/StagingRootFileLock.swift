@@ -67,6 +67,34 @@ struct POSIXDirectoryLockSyscalls: @unchecked Sendable {
     )
 }
 
+struct POSIXACLInspectionResult {
+    let hasExtendedACL: Bool
+    let errorCode: Int32
+}
+
+/// Narrow seam for platform ACL metadata reads.
+struct POSIXDirectoryLockACLInspector {
+    var inspectCall: (Int32, String) -> POSIXACLInspectionResult
+
+    static let live = POSIXDirectoryLockACLInspector { descriptor, attribute in
+        #if canImport(Darwin)
+        guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
+            let failure = errno
+            return POSIXACLInspectionResult(hasExtendedACL: false, errorCode: failure == ENOENT ? 0 : failure)
+        }
+        _ = acl_free(UnsafeMutableRawPointer(acl))
+        return POSIXACLInspectionResult(hasExtendedACL: true, errorCode: 0)
+        #elseif canImport(Glibc)
+        let name = attribute == "default" ? "system.posix_acl_default" : "system.posix_acl_access"
+        let length = name.withCString { wqhd_fgetxattr(descriptor, $0, nil, 0) }
+        if length >= 0 { return POSIXACLInspectionResult(hasExtendedACL: true, errorCode: 0) }
+        let failure = errno
+        return POSIXACLInspectionResult(hasExtendedACL: false, errorCode: failure == ENODATA ? 0 : failure)
+        #else
+        return POSIXACLInspectionResult(hasExtendedACL: false, errorCode: ENOTSUP)
+        #endif
+    }
+}
 struct POSIXRootDirectoryOpenSyscalls: @unchecked Sendable {
     var openRootCall: (Int32) -> POSIXDirectoryLockSyscallResult
     var openatCall: (Int32, UnsafePointer<CChar>, Int32) -> POSIXDirectoryLockSyscallResult
@@ -150,6 +178,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         initializationFailureAtSyscall: POSIXDirectoryLockInitializationSyscall? = nil,
         initializationSyscalls: POSIXDirectoryLockSyscalls = .live,
         rootDirectoryOpenSyscalls: POSIXRootDirectoryOpenSyscalls = .live,
+        aclInspector: POSIXDirectoryLockACLInspector = .live,
         initializationPhaseObserver: ((POSIXDirectoryLockInitializationPhase) -> Void)? = nil
     ) throws {
         _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
@@ -179,7 +208,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
         do {
             try advanceInitialization(to: .rootOpened)
-            try Self.validateRootDirectory(descriptor, injectedFailureAt: initializationFailureAtSyscall, syscalls: initializationSyscalls)
+            try Self.validateRootDirectory(descriptor, injectedFailureAt: initializationFailureAtSyscall, syscalls: initializationSyscalls, aclInspector: aclInspector)
             try advanceInitialization(to: .rootValidated)
 
             let (lockDescriptor, created) = try openLockFile(
@@ -202,7 +231,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                 #endif
                 try advanceInitialization(to: .entryConfigured)
             }
-            try Self.validateLockDescriptor(lockDescriptor, injectedFailureAt: initializationFailureAtSyscall, syscalls: initializationSyscalls)
+            try Self.validateLockDescriptor(lockDescriptor, injectedFailureAt: initializationFailureAtSyscall, syscalls: initializationSyscalls, aclInspector: aclInspector)
             try advanceInitialization(to: .lockMetadataValidated)
             try Self.validateNameStillReferences(
                 lockDescriptor,
@@ -396,7 +425,8 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     private static func validateRootDirectory(
         _ descriptor: Int32,
         injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
-        syscalls: POSIXDirectoryLockSyscalls = .live
+        syscalls: POSIXDirectoryLockSyscalls = .live,
+        aclInspector: POSIXDirectoryLockACLInspector = .live
     ) throws {
         if injectedFailureAt == .rootMetadataFstat {
             throw POSIXDirectoryLockError.rootUnavailable(EIO)
@@ -418,14 +448,16 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         try validateACL(
             descriptor,
             isDirectory: true,
-            injectedFailureAt: injectedFailureAt == .rootACLInspection ? .rootACLInspection : nil
+            injectedFailureAt: injectedFailureAt == .rootACLInspection ? .rootACLInspection : nil,
+            inspector: aclInspector
         )
     }
 
     private static func validateLockDescriptor(
         _ descriptor: Int32,
         injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
-        syscalls: POSIXDirectoryLockSyscalls = .live
+        syscalls: POSIXDirectoryLockSyscalls = .live,
+        aclInspector: POSIXDirectoryLockACLInspector = .live
     ) throws {
         if injectedFailureAt == .lockMetadataFstat {
             throw POSIXDirectoryLockError.openFailed(EIO)
@@ -449,7 +481,8 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         try validateACL(
             descriptor,
             isDirectory: false,
-            injectedFailureAt: injectedFailureAt == .lockACLInspection ? .lockACLInspection : nil
+            injectedFailureAt: injectedFailureAt == .lockACLInspection ? .lockACLInspection : nil,
+            inspector: aclInspector
         )
     }
 
@@ -511,44 +544,21 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     private static func validateACL(
         _ descriptor: Int32,
         isDirectory: Bool,
-        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil
+        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
+        inspector: POSIXDirectoryLockACLInspector = .live
     ) throws {
-        if injectedFailureAt != nil {
-            throw POSIXDirectoryLockError.aclInspectionFailed(EIO)
-        }
-        #if canImport(Darwin)
-        guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
-            let failure = errno
-            // Apple Libc implementations report ENOENT for a valid vnode with no
-            // extended ACL. Other NULL results, including unsupported ACL retrieval,
-            // remain fail-closed; verify this behavior on the supported Darwin runner.
-            if failure == ENOENT { return }
-            throw POSIXDirectoryLockError.aclInspectionFailed(failure)
-        }
-        defer { _ = acl_free(UnsafeMutableRawPointer(acl)) }
-        // A non-null ACL_TYPE_EXTENDED result means explicit ACL metadata is
-        // present. Reject it conservatively rather than relying on a
-        // non-portable triviality helper unavailable in the Darwin SDK.
-        throw POSIXDirectoryLockError.nonTrivialACL
-        #elseif canImport(Glibc)
-        try validateLinuxACL(descriptor, attributeName: "system.posix_acl_access")
+        if injectedFailureAt != nil { throw POSIXDirectoryLockError.aclInspectionFailed(EIO) }
+        let access = inspector.inspectCall(descriptor, "access")
+        guard access.errorCode == 0 else { throw POSIXDirectoryLockError.aclInspectionFailed(access.errorCode) }
+        guard !access.hasExtendedACL else { throw POSIXDirectoryLockError.nonTrivialACL }
+        #if canImport(Glibc)
         if isDirectory {
-            try validateLinuxACL(descriptor, attributeName: "system.posix_acl_default")
+            let defaults = inspector.inspectCall(descriptor, "default")
+            guard defaults.errorCode == 0 else { throw POSIXDirectoryLockError.aclInspectionFailed(defaults.errorCode) }
+            guard !defaults.hasExtendedACL else { throw POSIXDirectoryLockError.nonTrivialACL }
         }
         #endif
     }
-
-    #if canImport(Glibc)
-    private static func validateLinuxACL(_ descriptor: Int32, attributeName: String) throws {
-        let length = attributeName.withCString { wqhd_fgetxattr(descriptor, $0, nil, 0) }
-        if length >= 0 {
-            // Any extended ACL is blocked; mode bits alone are the only accepted policy.
-            throw POSIXDirectoryLockError.nonTrivialACL
-        }
-        if errno == ENODATA { return }
-        throw POSIXDirectoryLockError.aclInspectionFailed(errno)
-    }
-    #endif
 
     #if os(iOS)
     private static let completeProtectionClass: UInt32 = 1 // PROTECTION_CLASS_A

@@ -19,6 +19,60 @@ private func wqhd_setxattr(
 #endif
 
 final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
+    func testACLInspectorPropagatesRootAndLockReadFailuresAndCanRetry() throws {
+        let cases: [(String, POSIXDirectoryLockError)] = [
+            ("root", .aclInspectionFailed(EACCES)),
+            ("lock", .aclInspectionFailed(EIO))
+        ]
+        for (point, expected) in cases {
+            let root = makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+            var invocation = 0
+            let inspector = POSIXDirectoryLockACLInspector { _, _ in
+                invocation += 1
+                if point == "root" && invocation == 1 {
+                    return POSIXACLInspectionResult(hasExtendedACL: false, errorCode: EACCES)
+                }
+                if point == "lock" && invocation > 1 {
+                    return POSIXACLInspectionResult(hasExtendedACL: false, errorCode: EIO)
+                }
+                return POSIXACLInspectionResult(hasExtendedACL: false, errorCode: 0)
+            }
+            XCTAssertThrowsError(try POSIXDirectoryFileLock(
+                rootURL: root, fileManager: .default, aclInspector: inspector
+            )) { error in
+                XCTAssertEqual(error as? POSIXDirectoryLockError, expected)
+            }
+            let recovered = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+            let lease = try recovered.tryAcquire(exclusive: true)
+            XCTAssertNotNil(lease)
+            lease?.release()
+        }
+    }
+
+    #if os(Linux)
+    func testACLInspectorPropagatesDefaultACLReadFailure() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        var seen: [String] = []
+        let inspector = POSIXDirectoryLockACLInspector { _, attribute in
+            seen.append(attribute)
+            return attribute == "default"
+                ? POSIXACLInspectionResult(hasExtendedACL: false, errorCode: EACCES)
+                : POSIXACLInspectionResult(hasExtendedACL: false, errorCode: 0)
+        }
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(
+            rootURL: root, fileManager: .default, aclInspector: inspector
+        )) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .aclInspectionFailed(EACCES))
+        }
+        XCTAssertEqual(seen, ["access", "default"])
+        let recovered = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let lease = try recovered.tryAcquire(exclusive: true)
+        XCTAssertNotNil(lease)
+        lease?.release()
+    }
+    #endif
     func testRootDirectoryOpenSyscallFailuresPropagateAndClosePreviousDescriptor() throws {
         let cases: [(String, POSIXDirectoryLockError, Int)] = [
             ("root-open", .rootUnavailable(EACCES), 0),
