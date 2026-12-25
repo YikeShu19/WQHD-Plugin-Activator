@@ -4023,12 +4023,12 @@ extension ImportCoreTests {
         XCTAssertEqual(result.batch.terminalOutcome?.status, .cancelled)
         XCTAssertEqual(
             result.batch.terminalOutcome?.materialIDs,
-            result.materials.map(\\.id)
+            result.materials.map(\.id)
         )
         XCTAssertEqual(try baseRepository.loadSnapshot().materials, result.materials)
         XCTAssertEqual(
             try baseRepository.referencedStagedObjectIDs(),
-            Set(result.materials.compactMap(\\.stagedObjectID))
+            Set(result.materials.compactMap(\.stagedObjectID))
         )
     }
 }
