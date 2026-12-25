@@ -60,6 +60,47 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         withExtendedLifetime((inventoryLock, barrierLock)) {}
     }
 
+
+    func testSharedDirectoryLocksResolveSameInodeAcrossPAndQButNotRecreatedP() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let originalPath = parent.appendingPathComponent("P")
+        let movedPath = parent.appendingPathComponent("Q")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try FileManager.default.createDirectory(at: originalPath, withIntermediateDirectories: true)
+        let originalHandle = try POSIXDirectoryHandle(rootURL: originalPath)
+        try FileManager.default.moveItem(at: originalPath, to: movedPath)
+        try FileManager.default.createDirectory(at: originalPath, withIntermediateDirectories: true)
+        let movedHandle = try POSIXDirectoryHandle(rootURL: movedPath)
+        let recreatedHandle = try POSIXDirectoryHandle(rootURL: originalPath)
+
+        let originalLock = try POSIXDirectoryFileLock(
+            directoryHandle: originalHandle,
+            lockFileName: ".cross-root-inventory.lock",
+            fileManager: .default
+        )
+        let movedLock = try POSIXDirectoryFileLock(
+            directoryHandle: movedHandle,
+            lockFileName: ".cross-root-inventory.lock",
+            fileManager: .default
+        )
+        let recreatedLock = try POSIXDirectoryFileLock(
+            directoryHandle: recreatedHandle,
+            lockFileName: ".cross-root-inventory.lock",
+            fileManager: .default
+        )
+
+        let held = try originalLock.acquire(exclusive: true)
+        XCTAssertNil(try movedLock.tryAcquire(exclusive: true),
+                     "P and Q must resolve the same persistent lock inode")
+        let separate = try recreatedLock.tryAcquire(exclusive: true)
+        XCTAssertNotNil(separate, "Recreated P is a distinct directory object")
+        separate?.release()
+        held.release()
+        let afterRelease = try movedLock.tryAcquire(exclusive: true)
+        XCTAssertNotNil(afterRelease)
+        afterRelease?.release()
+    }
+
     func testFlockWouldBlockReturnsNilAndClosesDescriptor() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }

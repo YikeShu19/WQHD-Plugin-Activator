@@ -17,6 +17,11 @@ final class InventorySchemaV2Tests: XCTestCase {
 
         try FileManager.default.moveItem(at: originalPath, to: movedPath)
         try FileManager.default.createDirectory(at: originalPath, withIntermediateDirectories: true)
+        let foreignPartial = originalPath.appendingPathComponent(
+            ".inventory-v1.json.\(UUID().uuidString.lowercased()).partial"
+        )
+        let foreignPartialBytes = Data("must-remain-in-recreated-directory".utf8)
+        try foreignPartialBytes.write(to: foreignPartial)
 
         // The already-opened repository continues to use the original directory object D.
         try originalRepository.beginBatch(
@@ -26,10 +31,36 @@ final class InventorySchemaV2Tests: XCTestCase {
         let snapshotAtQ = try repositoryAtQ.loadSnapshot()
         XCTAssertTrue(snapshotAtQ.batches.contains { $0.id == batchID })
         XCTAssertEqual(snapshotAtQ.batches.count, 2)
+        XCTAssertEqual(try Data(contentsOf: foreignPartial), foreignPartialBytes,
+                       "Path-based partial cleanup must fail closed when P names D2")
 
         // A new repository opened at the recreated P sees D2, not the old repository's data.
         let repositoryAtRecreatedP = try JSONInventoryRepository(directoryURL: originalPath)
         XCTAssertTrue(try repositoryAtRecreatedP.loadSnapshot().batches.isEmpty)
+    }
+
+
+    func testFDRelativeCommitFailurePreservesTargetAndLeavesPartialForLaterRecovery() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appendingPathComponent("manifest.json")
+        let marker = destination.appendingPathComponent("keep.txt")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let original = Data("preserve-existing-directory-content".utf8)
+        try original.write(to: marker)
+
+        let handle = try POSIXDirectoryHandle(rootURL: root)
+        let committer = AtomicInventorySnapshotCommitter(fileManager: .default)
+        XCTAssertThrowsError(try committer.commit(
+            Data("replacement".utf8),
+            directoryHandle: handle,
+            destinationName: "manifest.json"
+        ))
+        XCTAssertEqual(try Data(contentsOf: marker), original)
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            .filter { $0.hasPrefix(".manifest.json.") && $0.hasSuffix(".partial") }
+        XCTAssertEqual(leftovers.count, 1,
+                       "The fd-relative failure path must not add unlink/unlinkat cleanup")
     }
 
     func testV1ImportingBatchMigratesOnceToV2AndBecomesInterrupted() throws {

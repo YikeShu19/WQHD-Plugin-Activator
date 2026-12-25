@@ -1177,6 +1177,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     private func readManifestData() throws -> Data {
+        guard try manifestExists() else { throw POSIXDirectoryLockError.openFailed(ENOENT) }
         let descriptor = manifestURL.lastPathComponent.withCString {
             openat(
                 directoryHandle.descriptor,
