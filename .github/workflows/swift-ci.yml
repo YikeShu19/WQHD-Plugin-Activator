@@ -7,6 +7,7 @@ on:
     paths:
       - "Package.swift"
       - "Sources/**/*.swift"
+      - "Sources/WQHDImportCore/**"
       - "Tests/**/*.swift"
       - ".github/workflows/swift-ci.yml"
       - ".github/workflows/swift-darwin-ci.yml"
