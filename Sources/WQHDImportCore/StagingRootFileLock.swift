@@ -32,6 +32,41 @@ enum POSIXDirectoryLockError: Error, Equatable {
     case initializationStateInvalidTransition
 }
 
+
+struct POSIXDirectoryLockSyscallResult {
+    let returnValue: Int32
+    let errorCode: Int32
+
+    static func capture(_ operation: () -> Int32) -> Self {
+        let result = operation()
+        return Self(returnValue: result, errorCode: result < 0 ? errno : 0)
+    }
+}
+
+/// Narrow initialization-only syscall seam. Production uses native POSIX calls;
+/// tests can return a syscall result and errno without mutating process-global errno.
+struct POSIXDirectoryLockSyscalls: @unchecked Sendable {
+    var fstatCall: (Int32, UnsafeMutablePointer<stat>) -> POSIXDirectoryLockSyscallResult
+    var fchmodCall: (Int32, mode_t) -> POSIXDirectoryLockSyscallResult
+    var openatCall: (Int32, UnsafePointer<CChar>, Int32, mode_t) -> POSIXDirectoryLockSyscallResult
+    var fstatatCall: (Int32, UnsafePointer<CChar>, UnsafeMutablePointer<stat>, Int32) -> POSIXDirectoryLockSyscallResult
+
+    static let live = POSIXDirectoryLockSyscalls(
+        fstatCall: { descriptor, metadata in
+            .capture { fstat(descriptor, metadata) }
+        },
+        fchmodCall: { descriptor, mode in
+            .capture { fchmod(descriptor, mode) }
+        },
+        openatCall: { directory, name, flags, mode in
+            .capture { openat(directory, name, flags, mode) }
+        },
+        fstatatCall: { directory, name, metadata, flags in
+            .capture { fstatat(directory, name, metadata, flags) }
+        }
+    )
+}
+
 enum POSIXDirectoryLockInitializationSyscall: Equatable {
     case rootMetadataFstat
     case rootACLInspection
@@ -101,6 +136,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         beforeBlockingLock: (@Sendable () -> Void)? = nil,
         initializationFailureAtPhase: POSIXDirectoryLockInitializationPhase? = nil,
         initializationFailureAtSyscall: POSIXDirectoryLockInitializationSyscall? = nil,
+        initializationSyscalls: POSIXDirectoryLockSyscalls = .live,
         initializationPhaseObserver: ((POSIXDirectoryLockInitializationPhase) -> Void)? = nil
     ) throws {
         _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
@@ -129,12 +165,13 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
         do {
             try advanceInitialization(to: .rootOpened)
-            try Self.validateRootDirectory(descriptor, injectedFailureAt: initializationFailureAtSyscall)
+            try Self.validateRootDirectory(descriptor, syscalls: initializationSyscalls, injectedFailureAt: initializationFailureAtSyscall)
             try advanceInitialization(to: .rootValidated)
 
             let (lockDescriptor, created) = try openLockFile(
                 createIfMissing: true,
-                injectedFailureAt: initializationFailureAtSyscall
+                injectedFailureAt: initializationFailureAtSyscall,
+                syscalls: initializationSyscalls
             )
             defer { _ = close(lockDescriptor) }
             try advanceInitialization(to: .lockEntryOpened)
@@ -142,20 +179,22 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                 if initializationFailureAtSyscall == .lockPermissionFchmod {
                     throw POSIXDirectoryLockError.openFailed(EIO)
                 }
-                guard fchmod(lockDescriptor, mode_t(0o600)) == 0 else {
-                    throw POSIXDirectoryLockError.openFailed(errno)
+                let chmodResult = initializationSyscalls.fchmodCall(lockDescriptor, mode_t(0o600))
+                guard chmodResult.returnValue == 0 else {
+                    throw POSIXDirectoryLockError.openFailed(chmodResult.errorCode)
                 }
                 #if os(iOS)
                 try Self.setCompleteProtection(on: lockDescriptor)
                 #endif
                 try advanceInitialization(to: .entryConfigured)
             }
-            try Self.validateLockDescriptor(lockDescriptor, injectedFailureAt: initializationFailureAtSyscall)
+            try Self.validateLockDescriptor(lockDescriptor, syscalls: initializationSyscalls, injectedFailureAt: initializationFailureAtSyscall)
             try advanceInitialization(to: .lockMetadataValidated)
             try Self.validateNameStillReferences(
                 lockDescriptor,
                 name: lockFileName,
                 in: descriptor,
+                syscalls: initializationSyscalls,
                 injectedFailureAt: initializationFailureAtSyscall
             )
             try advanceInitialization(to: .nameIdentityValidated)
@@ -230,20 +269,21 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
     private func openLockFile(
         createIfMissing: Bool,
-        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil
+        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
+        syscalls: POSIXDirectoryLockSyscalls = .live
     ) throws -> (descriptor: Int32, created: Bool) {
         let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
         if createIfMissing {
             if injectedFailureAt == .lockCreateOpenAt {
                 throw POSIXDirectoryLockError.openFailed(EIO)
             }
-            let createdDescriptor = lockFileName.withCString { name in
-                openat(rootDescriptor, name, flags | O_CREAT | O_EXCL, mode_t(0o600))
+            let createResult = lockFileName.withCString { name in
+                syscalls.openatCall(rootDescriptor, name, flags | O_CREAT | O_EXCL, mode_t(0o600))
             }
-            if createdDescriptor >= 0 {
-                return (createdDescriptor, true)
+            if createResult.returnValue >= 0 {
+                return (createResult.returnValue, true)
             }
-            let failure = errno
+            let failure = createResult.errorCode
             guard failure == EEXIST else {
                 throw POSIXDirectoryLockError.openFailed(failure)
             }
@@ -258,14 +298,14 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         // cannot be modified concurrently by an untrusted same-UID process. Post-open and
         // post-flock inode/metadata checks detect replacement before a lease is returned, but
         // they do not eliminate every side effect in the preflight-to-open window.
-        try Self.validateNamedEntryBeforeOpen(lockFileName, in: rootDescriptor)
-        let descriptor = lockFileName.withCString { name in
-            openat(rootDescriptor, name, flags)
+        try Self.validateNamedEntryBeforeOpen(lockFileName, in: rootDescriptor, syscalls: syscalls)
+        let openResult = lockFileName.withCString { name in
+            syscalls.openatCall(rootDescriptor, name, flags, mode_t(0))
         }
-        guard descriptor >= 0 else {
-            throw POSIXDirectoryLockError.openFailed(errno)
+        guard openResult.returnValue >= 0 else {
+            throw POSIXDirectoryLockError.openFailed(openResult.errorCode)
         }
-        return (descriptor, false)
+        return (openResult.returnValue, false)
     }
 
     static func ownerMatches(_ actual: uid_t, expected: uid_t) -> Bool {
@@ -334,14 +374,16 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
     private static func validateRootDirectory(
         _ descriptor: Int32,
-        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil
+        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
+        syscalls: POSIXDirectoryLockSyscalls = .live
     ) throws {
         if injectedFailureAt == .rootMetadataFstat {
             throw POSIXDirectoryLockError.rootUnavailable(EIO)
         }
         var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0 else {
-            throw POSIXDirectoryLockError.rootUnavailable(errno)
+        let result = syscalls.fstatCall(descriptor, &metadata)
+        guard result.returnValue == 0 else {
+            throw POSIXDirectoryLockError.rootUnavailable(result.errorCode)
         }
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
             throw POSIXDirectoryLockError.rootNotDirectory
@@ -361,14 +403,16 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
     private static func validateLockDescriptor(
         _ descriptor: Int32,
-        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil
+        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
+        syscalls: POSIXDirectoryLockSyscalls = .live
     ) throws {
         if injectedFailureAt == .lockMetadataFstat {
             throw POSIXDirectoryLockError.openFailed(EIO)
         }
         var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0 else {
-            throw POSIXDirectoryLockError.openFailed(errno)
+        let result = syscalls.fstatCall(descriptor, &metadata)
+        guard result.returnValue == 0 else {
+            throw POSIXDirectoryLockError.openFailed(result.errorCode)
         }
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw POSIXDirectoryLockError.lockFileNotRegular
@@ -388,10 +432,17 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         )
     }
 
-    private static func validateNamedEntryBeforeOpen(_ name: String, in rootDescriptor: Int32) throws {
+    private static func validateNamedEntryBeforeOpen(
+        _ name: String,
+        in rootDescriptor: Int32,
+        syscalls: POSIXDirectoryLockSyscalls = .live
+    ) throws {
         var metadata = stat()
-        guard name.withCString({ fstatat(rootDescriptor, $0, &metadata, AT_SYMLINK_NOFOLLOW) }) == 0 else {
-            throw POSIXDirectoryLockError.openFailed(errno)
+        let result = name.withCString {
+            syscalls.fstatatCall(rootDescriptor, $0, &metadata, AT_SYMLINK_NOFOLLOW)
+        }
+        guard result.returnValue == 0 else {
+            throw POSIXDirectoryLockError.openFailed(result.errorCode)
         }
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw POSIXDirectoryLockError.lockFileNotRegular
@@ -409,18 +460,23 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         _ descriptor: Int32,
         name: String,
         in rootDescriptor: Int32,
-        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil
+        injectedFailureAt: POSIXDirectoryLockInitializationSyscall? = nil,
+        syscalls: POSIXDirectoryLockSyscalls = .live
     ) throws {
         if injectedFailureAt == .nameIdentityFstatat {
             throw POSIXDirectoryLockError.lockFileIdentityChanged
         }
         var namedMetadata = stat()
-        guard name.withCString({ fstatat(rootDescriptor, $0, &namedMetadata, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+        let namedResult = name.withCString {
+            syscalls.fstatatCall(rootDescriptor, $0, &namedMetadata, AT_SYMLINK_NOFOLLOW)
+        }
+        guard namedResult.returnValue == 0 else {
             throw POSIXDirectoryLockError.lockFileIdentityChanged
         }
         var openedMetadata = stat()
-        guard fstat(descriptor, &openedMetadata) == 0 else {
-            throw POSIXDirectoryLockError.openFailed(errno)
+        let openedResult = syscalls.fstatCall(descriptor, &openedMetadata)
+        guard openedResult.returnValue == 0 else {
+            throw POSIXDirectoryLockError.openFailed(openedResult.errorCode)
         }
         guard (namedMetadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
               namedMetadata.st_dev == openedMetadata.st_dev,

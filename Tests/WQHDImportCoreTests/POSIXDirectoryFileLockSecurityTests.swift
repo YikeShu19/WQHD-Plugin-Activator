@@ -270,6 +270,107 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         }
     }
 
+    func testInitializationSyscallAdapterPropagatesNativeErrorResultsAndCanRetry() throws {
+        enum FailurePoint: Equatable {
+            case rootFstat, createOpenAt, chmod, lockFstat, preflightFstatAt, existingOpenAt, identityFstatAt
+        }
+        let points: [(FailurePoint, POSIXDirectoryLockError, Bool)] = [
+            (.rootFstat, .rootUnavailable(EACCES), false),
+            (.createOpenAt, .openFailed(EMFILE), false),
+            (.chmod, .openFailed(EPERM), true),
+            (.lockFstat, .openFailed(EIO), true),
+            (.preflightFstatAt, .openFailed(EACCES), true),
+            (.existingOpenAt, .openFailed(EMFILE), true),
+            (.identityFstatAt, .lockFileIdentityChanged, true)
+        ]
+
+        for (point, expectedError, expectsLockEntry) in points {
+            let root = makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+            let lockURL = root.appendingPathComponent(".wqhd-staging.lock")
+            if point == .preflightFstatAt || point == .existingOpenAt {
+                XCTAssertTrue(FileManager.default.createFile(atPath: lockURL.path, contents: Data(),
+                    attributes: [.posixPermissions: 0o600]))
+            }
+
+            var calls = 0
+            var rootDescriptor: Int32 = -1
+            var lockDescriptor: Int32 = -1
+            var syscalls = POSIXDirectoryLockSyscalls.live
+            let liveFstat = syscalls.fstatCall
+            syscalls.fstatCall = { descriptor, metadata in
+                if rootDescriptor < 0 { rootDescriptor = descriptor }
+                else { lockDescriptor = descriptor }
+                return liveFstat(descriptor, metadata)
+            }
+            switch point {
+            case .rootFstat:
+                syscalls.fstatCall = { descriptor, _ in
+                    rootDescriptor = descriptor
+                    return .init(returnValue: -1, errorCode: EACCES)
+                }
+            case .createOpenAt:
+                syscalls.openatCall = { _, _, _, _ in .init(returnValue: -1, errorCode: EMFILE) }
+            case .chmod:
+                syscalls.fchmodCall = { descriptor, _ in
+                    lockDescriptor = descriptor
+                    return .init(returnValue: -1, errorCode: EPERM)
+                }
+            case .lockFstat:
+                syscalls.fstatCall = { descriptor, metadata in
+                    calls += 1
+                    if calls == 1 { rootDescriptor = descriptor }
+                    else { lockDescriptor = descriptor }
+                    return calls == 1
+                        ? .capture { fstat(descriptor, metadata) }
+                        : .init(returnValue: -1, errorCode: EIO)
+                }
+            case .preflightFstatAt:
+                syscalls.fstatatCall = { _, _, _, _ in .init(returnValue: -1, errorCode: EACCES) }
+            case .existingOpenAt:
+                syscalls.openatCall = { _, _, _, _ in
+                    calls += 1
+                    return calls == 1
+                        ? .init(returnValue: -1, errorCode: EEXIST)
+                        : .init(returnValue: -1, errorCode: EMFILE)
+                }
+            case .identityFstatAt:
+                syscalls.fstatatCall = { _, _, _, _ in .init(returnValue: -1, errorCode: EIO) }
+            }
+
+            XCTAssertThrowsError(try POSIXDirectoryFileLock(
+                rootURL: root, fileManager: .default, initializationSyscalls: syscalls
+            )) { error in
+                XCTAssertEqual(error as? POSIXDirectoryLockError, expectedError, "Failure point: \(point)")
+            }
+
+            var metadata = stat()
+            let statResult = lockURL.path.withCString { lstat($0, &metadata) }
+            if expectsLockEntry {
+                XCTAssertEqual(statResult, 0)
+                XCTAssertEqual(metadata.st_mode & mode_t(S_IFMT), mode_t(S_IFREG))
+                XCTAssertEqual(metadata.st_mode & mode_t(0o7777), mode_t(0o600))
+            } else {
+                XCTAssertEqual(statResult, -1)
+                XCTAssertEqual(errno, ENOENT)
+            }
+
+            if rootDescriptor >= 0 {
+                XCTAssertEqual(fcntl(rootDescriptor, F_GETFD), -1, "Root descriptor leaked after \(point)")
+                XCTAssertEqual(errno, EBADF)
+            }
+            if lockDescriptor >= 0 {
+                XCTAssertEqual(fcntl(lockDescriptor, F_GETFD), -1, "Lock descriptor leaked after \(point)")
+                XCTAssertEqual(errno, EBADF)
+            }
+
+            let recovered = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+            let lease = try recovered.tryAcquire(exclusive: true)
+            XCTAssertNotNil(lease, "Recovery failed after \(point)")
+            lease?.release()
+        }
+    }
+
     func testInitializationFailureAfterEntryConfigurationRetainsLockAndCanRetry() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
