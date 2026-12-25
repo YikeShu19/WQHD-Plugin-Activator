@@ -73,12 +73,21 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
                   node.id == "\(format.rawValue):\(node.path)" else {
                 throw StaticInspectionError.malformed("归档树路径、节点ID无效或存在重复路径")
             }
-            let components = node.path.split(separator: "/", omittingEmptySubsequences: false)
-            guard components.count <= Self.maximumDepth,
-                  !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
-                throw StaticInspectionError.malformed("归档树路径深度或组件无效")
+            if let sourceIndex = node.sourceIndex, sourceIndex < 0 {
+                throw StaticInspectionError.malformed("归档树来源顺序索引无效")
+            }
+            let expectedScope = format == .zip
+                ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容。"
+                : "仅列出ar外层成员与长度；未解包control/data归档或执行任何脚本。"
+            guard scopeDescription == expectedScope else {
+                throw StaticInspectionError.malformed("归档树范围说明无效")
             }
             if format == .zip {
+                let components = node.path.split(separator: "/", omittingEmptySubsequences: false)
+                guard components.count <= Self.maximumDepth,
+                      !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+                    throw StaticInspectionError.malformed("归档树路径深度或组件无效")
+                }
                 if let parent = node.parentPath {
                     guard directories.contains(parent) else {
                         throw StaticInspectionError.malformed("归档树父目录缺失或不是目录")

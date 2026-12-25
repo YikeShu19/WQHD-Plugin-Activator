@@ -957,8 +957,8 @@ final class StaticInspectorTests: XCTestCase {
     }
 
     func testARDebTreeListsOnlyOuterMembersWithoutUnpackingNestedTar() throws {
-        var bytes = Array("!<arch>\\n".utf8)
-        bytes += makeARMember(name: "debian-binary", payload: Array("2.0\\n".utf8))
+        var bytes = Array("!<arch>\n".utf8)
+        bytes += makeARMember(name: "debian-binary", payload: Array("2.0\n".utf8))
         bytes += makeARMember(name: "control.tar.xz", payload: [0x1f, 0x8b, 0x08, 0x00])
         bytes += makeARMember(name: "data.tar.xz", payload: [0xfd, 0x37, 0x7a, 0x58])
         let report = try StaticInspector().inspect(data: Data(bytes), fileName: "sample.deb")
