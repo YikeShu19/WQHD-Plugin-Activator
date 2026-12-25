@@ -165,7 +165,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
         do {
             try advanceInitialization(to: .rootOpened)
-            try Self.validateRootDirectory(descriptor, syscalls: initializationSyscalls, injectedFailureAt: initializationFailureAtSyscall)
+            try Self.validateRootDirectory(descriptor, injectedFailureAt: initializationFailureAtSyscall, syscalls: initializationSyscalls)
             try advanceInitialization(to: .rootValidated)
 
             let (lockDescriptor, created) = try openLockFile(
@@ -188,14 +188,14 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                 #endif
                 try advanceInitialization(to: .entryConfigured)
             }
-            try Self.validateLockDescriptor(lockDescriptor, syscalls: initializationSyscalls, injectedFailureAt: initializationFailureAtSyscall)
+            try Self.validateLockDescriptor(lockDescriptor, injectedFailureAt: initializationFailureAtSyscall, syscalls: initializationSyscalls)
             try advanceInitialization(to: .lockMetadataValidated)
             try Self.validateNameStillReferences(
                 lockDescriptor,
                 name: lockFileName,
                 in: descriptor,
-                syscalls: initializationSyscalls,
-                injectedFailureAt: initializationFailureAtSyscall
+                injectedFailureAt: initializationFailureAtSyscall,
+                syscalls: initializationSyscalls
             )
             try advanceInitialization(to: .nameIdentityValidated)
             #if os(iOS)
