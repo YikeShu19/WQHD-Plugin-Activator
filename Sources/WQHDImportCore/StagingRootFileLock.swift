@@ -523,6 +523,11 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     ) -> POSIXDirectoryLockSyscallResult {
         // realpath removes platform aliases such as /var -> /private/var. The resulting
         // physical path is still opened component-by-component with O_NOFOLLOW.
+        // This walk pins each component only after its openat succeeds; realpath does not
+        // atomically pin the canonical path. The caller must trust the entire not-yet-opened
+        // ancestor namespace against concurrent mutation by an untrusted same-UID actor.
+        // Final-root owner/mode checks do not authenticate every ancestor. Once opened, each
+        // directory descriptor remains anchored even if its pathname is later renamed.
         guard let physicalPath = rootURL.path.withCString({ realpath($0, nil) }) else {
             return .init(returnValue: -1, errorCode: errno)
         }
