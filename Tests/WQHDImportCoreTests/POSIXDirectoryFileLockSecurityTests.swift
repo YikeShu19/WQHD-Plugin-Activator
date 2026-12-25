@@ -19,6 +19,61 @@ private func wqhd_setxattr(
 #endif
 
 final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
+    func testFlockWouldBlockReturnsNilAndClosesDescriptor() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        var observedDescriptor: Int32 = -1
+        let syscalls = POSIXDirectoryLockFlockSyscalls { descriptor, _ in
+            observedDescriptor = descriptor
+            return POSIXDirectoryLockSyscallResult(returnValue: -1, errorCode: EWOULDBLOCK)
+        }
+        let lock = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default, flockSyscalls: syscalls)
+        XCTAssertNil(try lock.tryAcquire(exclusive: true))
+        XCTAssertGreaterThanOrEqual(observedDescriptor, 0)
+        errno = 0
+        XCTAssertEqual(fcntl(observedDescriptor, F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF)
+    }
+
+    func testFlockUnexpectedErrorPropagatesAndClosesDescriptor() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        var observedDescriptor: Int32 = -1
+        let syscalls = POSIXDirectoryLockFlockSyscalls { descriptor, _ in
+            observedDescriptor = descriptor
+            return POSIXDirectoryLockSyscallResult(returnValue: -1, errorCode: EIO)
+        }
+        let lock = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default, flockSyscalls: syscalls)
+        XCTAssertThrowsError(try lock.tryAcquire(exclusive: true)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFailed(EIO))
+        }
+        XCTAssertGreaterThanOrEqual(observedDescriptor, 0)
+        errno = 0
+        XCTAssertEqual(fcntl(observedDescriptor, F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF)
+    }
+
+    func testFlockInterruptedCallRetriesAndSuccessfulLeaseReleases() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        var operations: [Int32] = []
+        let syscalls = POSIXDirectoryLockFlockSyscalls { descriptor, operation in
+            operations.append(operation)
+            if operations.count == 1 {
+                return POSIXDirectoryLockSyscallResult(returnValue: -1, errorCode: EINTR)
+            }
+            return .capture { flock(descriptor, operation) }
+        }
+        let lock = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default, flockSyscalls: syscalls)
+        let lease = try lock.tryAcquire(exclusive: true)
+        XCTAssertNotNil(lease)
+        XCTAssertEqual(operations.count, 2)
+        XCTAssertEqual(operations[0], LOCK_EX | LOCK_NB)
+        XCTAssertEqual(operations[1], LOCK_EX | LOCK_NB)
+        lease?.release()
+        XCTAssertEqual(operations.last, LOCK_UN)
+    }
+
     func testACLInspectorPropagatesRootAndLockReadFailuresAndCanRetry() throws {
         let cases: [(String, POSIXDirectoryLockError)] = [
             ("root", .aclInspectionFailed(EACCES)),
