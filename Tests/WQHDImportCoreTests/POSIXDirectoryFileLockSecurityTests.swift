@@ -792,7 +792,7 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         let closeSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
             closeCount.increment()
             let actual = POSIXDirectoryLockSyscallResult.capture { close(descriptor) }
-            XCTAssertEqual(actual.returnValue, 0)
+            XCTAssertEqual(actual.returnValue, 0, "Each owned descriptor must be closed exactly once")
             return .init(returnValue: -1, errorCode: EINTR)
         }
 
@@ -819,6 +819,9 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         )))
         XCTAssertEqual(closeCount.value, events.count)
         XCTAssertGreaterThanOrEqual(closeCount.value, 2)
+        XCTAssertFalse(events.contains {
+            $0.operation == .coordinatorDeinitClose
+        }, "Failed initialization must not close the root descriptor again in deinit")
     }
 
     func testAcquireBusyAndErrorCleanupRecordCloseDiagnosticsOnce() throws {

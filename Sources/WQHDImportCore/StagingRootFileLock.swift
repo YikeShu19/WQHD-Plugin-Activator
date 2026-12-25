@@ -207,7 +207,7 @@ struct POSIXDirectoryLockInitializationState {
 /// Advisory lock whose directory and lock entry are always resolved through file descriptors.
 /// The lock file is deliberately persistent: unlinking it could split waiters across inodes.
 final class POSIXDirectoryFileLock: @unchecked Sendable {
-    private let rootDescriptor: Int32
+    private var rootDescriptor: Int32
     private let lockFileName: String
     private let beforeBlockingLock: (@Sendable () -> Void)?
     private let flockSyscalls: POSIXDirectoryLockFlockSyscalls
@@ -313,6 +313,9 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         } catch {
             initializationState.fail()
             initializationPhaseObserver?(.failed)
+            // The stored root descriptor is already owned by self. Mark it released before
+            // closing so failed initialization cannot close the same descriptor again in deinit.
+            rootDescriptor = -1
             Self.closeDescriptor(
                 descriptor,
                 operation: .initializationRootClose,
@@ -325,6 +328,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     }
 
     deinit {
+        guard rootDescriptor >= 0 else { return }
         Self.closeDescriptor(
             rootDescriptor,
             operation: .coordinatorDeinitClose,
@@ -332,6 +336,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             closeSyscalls: closeSyscalls,
             diagnosticHandler: diagnosticHandler
         )
+        rootDescriptor = -1
     }
 
     func tryAcquire(exclusive: Bool) throws -> POSIXFileLockLease? {
