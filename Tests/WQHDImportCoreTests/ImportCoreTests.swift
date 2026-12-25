@@ -3862,3 +3862,181 @@ extension ImportCoreTests {
         XCTAssertEqual(scope.stops, 1)
     }
 }
+
+
+/// A deterministic gate used to issue a persistent cancellation from a second
+/// ImportManager while the first manager is inside a synchronous source read.
+private final class CrossManagerCancellationReader: CoordinatedByteReader, @unchecked Sendable {
+    private let entered: DispatchSemaphore
+    private let resume: DispatchSemaphore
+    private var emitted = false
+
+    init(entered: DispatchSemaphore, resume: DispatchSemaphore) {
+        self.entered = entered
+        self.resume = resume
+    }
+
+    func read(maxBytes: Int) throws -> Data? {
+        guard !emitted else { return nil }
+        emitted = true
+        entered.signal()
+        guard resume.wait(timeout: .now() + 5) == .success else {
+            throw TestFailure.injectedReadFailure
+        }
+        return Data([0x51, 0x52, 0x53, 0x54])
+    }
+}
+
+private final class CrossManagerCancellationAdapter: DocumentSourceAdapter, @unchecked Sendable {
+    private let reader: any CoordinatedByteReader
+
+    init(reader: any CoordinatedByteReader) {
+        self.reader = reader
+    }
+
+    func withCoordinatedRead<Result>(
+        selection: DocumentSelection,
+        body: (any CoordinatedByteReader) throws -> Result
+    ) throws -> Result {
+        try body(reader)
+    }
+}
+
+extension ImportCoreTests {
+    func testIndependentImportManagerCanCancelAnotherManagerDuringSourceRead() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let selection = DocumentSelection(
+            displayName: "cross-manager-read.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let batchID = UUID()
+        let enteredRead = DispatchSemaphore(value: 0)
+        let resumeRead = DispatchSemaphore(value: 0)
+        defer { resumeRead.signal() }
+
+        let adapter = CrossManagerCancellationAdapter(
+            reader: CrossManagerCancellationReader(entered: enteredRead, resume: resumeRead)
+        )
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let firstRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let secondRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let firstManager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: firstRepository,
+            inspector: ReadyInspector()
+        )
+        let secondManager = ImportManager(
+            sourceAdapter: FakeDocumentSourceAdapter(sources: [:]),
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: secondRepository,
+            inspector: ReadyInspector()
+        )
+
+        let task = Task {
+            try await firstManager.importBatch(
+                selections: [selection],
+                policy: testPolicy(single: 100, batch: 100),
+                batchID: batchID
+            )
+        }
+
+        XCTAssertEqual(enteredRead.wait(timeout: .now() + 3), .success)
+        _ = try await secondManager.requestCancellation(batchID: batchID)
+        XCTAssertNotNil(try secondRepository.loadSnapshot().batches.first?.cancellationRequestID)
+        resumeRead.signal()
+
+        let result = try await task.value
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.count, 1)
+        XCTAssertEqual(result.materials.first?.transferStatus, .cancelled)
+        XCTAssertNil(result.materials.first?.stagedObjectID)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: stagingRoot.appendingPathComponent("tmp").path
+        ).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            atPath: stagingRoot.appendingPathComponent("objects").path
+        ).isEmpty)
+        XCTAssertEqual(try firstRepository.loadSnapshot().batches.first?.terminalOutcome?.status, .cancelled)
+    }
+
+    func testIndependentImportManagerCanCancelAnotherAfterMaterialPublication() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let selection = DocumentSelection(
+            displayName: "cross-manager-terminal.bin",
+            declaredExtension: "bin",
+            reportedSize: 4
+        )
+        let batchID = UUID()
+        let outcomeCommitted = DispatchSemaphore(value: 0)
+        let releaseOutcome = DispatchSemaphore(value: 0)
+        defer { releaseOutcome.signal() }
+
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let baseRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let secondRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let firstRepository = OutcomeSignallingInventoryRepository(
+            base: baseRepository,
+            onOutcomeCommitted: {
+                outcomeCommitted.signal()
+                _ = releaseOutcome.wait(timeout: .now() + 5)
+            }
+        )
+        let firstManager = ImportManager(
+            sourceAdapter: FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 3, 5, 7])]),
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: firstRepository,
+            inspector: ReadyInspector()
+        )
+        let secondManager = ImportManager(
+            sourceAdapter: FakeDocumentSourceAdapter(sources: [:]),
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: secondRepository,
+            inspector: ReadyInspector()
+        )
+
+        let task = Task {
+            try await firstManager.importBatch(
+                selections: [selection],
+                policy: testPolicy(single: 100, batch: 100),
+                batchID: batchID
+            )
+        }
+
+        XCTAssertEqual(outcomeCommitted.wait(timeout: .now() + 3), .success)
+        _ = try await secondManager.requestCancellation(batchID: batchID)
+        XCTAssertNotNil(try secondRepository.loadSnapshot().batches.first?.cancellationRequestID)
+        releaseOutcome.signal()
+
+        let result = try await task.value
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.count, 1)
+        XCTAssertEqual(result.materials.first?.transferStatus, .staged)
+        XCTAssertNotNil(result.batch.cancellationRequestID)
+        XCTAssertEqual(result.batch.terminalOutcome?.status, .cancelled)
+        XCTAssertEqual(
+            result.batch.terminalOutcome?.materialIDs,
+            result.materials.map(\\.id)
+        )
+        XCTAssertEqual(try baseRepository.loadSnapshot().materials, result.materials)
+        XCTAssertEqual(
+            try firstManagerRepositoryReference(baseRepository, result),
+            result.materials.compactMap(\\.stagedObjectID).count
+        )
+    }
+
+    private func firstManagerRepositoryReference(
+        _ repository: any InventoryRepository,
+        _ result: ImportBatchResult
+    ) throws -> Int {
+        let referenced = try repository.referencedStagedObjectIDs()
+        return result.materials.compactMap(\\.stagedObjectID).filter(referenced.contains).count
+    }
+}
