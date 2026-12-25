@@ -123,6 +123,15 @@ public struct InspectionReport: Codable, Equatable {
               }) else {
             throw StaticInspectionError.malformed("报告字段超过资源限制或包含无效值")
         }
+        if let archiveTree {
+            try archiveTree.validate()
+            guard (kind == .zipArchive && archiveTree.format == .zip) ||
+                  (kind == .arArchive && archiveTree.format == .ar) else {
+                throw StaticInspectionError.malformed("报告归档树格式与文件类型不一致")
+            }
+        } else if kind == .zipArchive || kind == .arArchive {
+            throw StaticInspectionError.malformed("归档检查报告缺少结构化归档树")
+        }
         guard Set(findings.map(\.id)).count == findings.count,
               findings.count == facts.count,
               zip(findings, facts).allSatisfy({ pair in
@@ -139,12 +148,13 @@ public struct InspectionReport: Codable, Equatable {
     public let facts: [String]
     public let findings: [InspectionFinding]
     public let evidenceLevel: String
+    public let archiveTree: ArchiveTree?
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, fileName, byteCount, kind, facts, findings, evidenceLevel
+        case schemaVersion, fileName, byteCount, kind, facts, findings, evidenceLevel, archiveTree
     }
 
-    public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String) {
+    public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String, archiveTree: ArchiveTree? = nil) {
         self.schemaVersion = Self.currentSchemaVersion
         self.fileName = String(fileName.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0)
@@ -153,6 +163,7 @@ public struct InspectionReport: Codable, Equatable {
         self.kind = kind
         self.facts = facts
         self.evidenceLevel = evidenceLevel
+        self.archiveTree = archiveTree
         self.findings = facts.enumerated().map { index, message in
             InspectionFinding(
                 id: String(format: "%@.observation.%03d", kind.code, index + 1),
@@ -172,6 +183,7 @@ public struct InspectionReport: Codable, Equatable {
         try container.encode(facts, forKey: .facts)
         try container.encode(findings, forKey: .findings)
         try container.encode(evidenceLevel, forKey: .evidenceLevel)
+        try container.encodeIfPresent(archiveTree, forKey: .archiveTree)
     }
 
     public var renderedText: String {
@@ -300,6 +312,7 @@ public struct StaticInspector: Sendable {
             let bytes = ByteView(rawBuffer)
             let kind = Self.detectKind(bytes)
             let facts: [String]
+            var archiveTree: ArchiveTree?
 
             switch kind {
             case .machO:
@@ -307,9 +320,13 @@ public struct StaticInspector: Sendable {
             case .universalMachO:
                 facts = try inspectUniversalMachO(bytes)
             case .arArchive:
-                facts = try inspectAR(bytes)
+                let result = try inspectAR(bytes)
+                facts = result.facts
+                archiveTree = result.tree
             case .zipArchive:
-                facts = try inspectZIP(bytes)
+                let result = try inspectZIP(bytes)
+                facts = result.facts
+                archiveTree = result.tree
             case .unknown:
                 facts = ["未匹配当前支持的Mach-O、ar/Deb或ZIP签名。"]
             }
@@ -319,7 +336,8 @@ public struct StaticInspector: Sendable {
                 byteCount: data.count,
                 kind: kind,
                 facts: facts,
-                evidenceLevel: "E0"
+                evidenceLevel: "E0",
+                archiveTree: archiveTree
             )
         }
     }
@@ -679,7 +697,7 @@ public struct StaticInspector: Sendable {
 
     
 
-    private func inspectAR(_ b: ByteView) throws -> [String] {
+    private func inspectAR(_ b: ByteView) throws -> (facts: [String], tree: ArchiveTree) {
         guard b.count >= 8, Array(b[0..<8]) == Array("!<arch>\n".utf8) else {
             throw StaticInspectionError.truncated("ar全局头部不完整")
         }
@@ -786,17 +804,20 @@ public struct StaticInspector: Sendable {
         let hasDebianBinary = names.contains("debian-binary")
         let hasControl = names.contains(where: { $0.hasPrefix("control.tar") })
         let hasData = names.contains(where: { $0.hasPrefix("data.tar") })
-        return [
+        let tree = try ArchiveTreeBuilder.buildAR(members: rawMembers.map {
+            ArchiveTreeARMember(name: $0.name, byteCount: $0.payloadSize)
+        })
+        return (facts: [
             "ar成员数量：\(memberCount)（含GNU符号表/名称表）",
             "可见成员名称：\(names.isEmpty ? "无" : names.prefix(128).joined(separator: "、"))\(names.count > 128 ? "（另有\(names.count - 128)项未展示）" : "")",
             "Deb结构候选：\(hasDebianBinary && hasControl && hasData ? "匹配（debian-binary + control.tar + data.tar）" : "未完整匹配")",
             "已识别GNU名称表与BSD内嵌长文件名；只读取成员头部和边界，未解压control/data内容。"
-        ]
+        ], tree: tree)
     }
 
     
 
-    private func inspectZIP(_ b: ByteView) throws -> [String] {
+    private func inspectZIP(_ b: ByteView) throws -> (facts: [String], tree: ArchiveTree) {
         guard b.count >= 22 else { throw StaticInspectionError.truncated("ZIP文件过短，缺少EOCD") }
         let lowerBound = max(0, b.count - 22 - 65_535)
         var eocd: Int?
@@ -840,6 +861,7 @@ public struct StaticInspector: Sendable {
         var compressedTotal = 0
         var uncompressedTotal = 0
         var localRanges: [(start: Int, end: Int, name: String)] = []
+        var archiveEntries: [ArchiveTreeZIPEntry] = []
         var encryptedCount = 0
         var compressionMethods = Set<Int>()
         for index in 0..<totalEntries {
@@ -987,6 +1009,11 @@ public struct StaticInspector: Sendable {
             }
             if !usesDescriptor { localRanges.append((localOffset, dataEnd, name)) }
             let encrypted = flags & 0x0001 != 0 || flags & 0x0040 != 0
+            archiveEntries.append(ArchiveTreeZIPEntry(
+                path: name, sourceIndex: index, compressedByteCount: compressed,
+                uncompressedByteCount: uncompressed, compressionMethod: method,
+                isEncrypted: encrypted
+            ))
             if encrypted { encryptedCount += 1 }
             if names.count < 128 { names.append(name + (encrypted ? "（加密）" : "")) }
             cursor = entryEnd
@@ -996,7 +1023,8 @@ public struct StaticInspector: Sendable {
         for pair in zip(sortedRanges, sortedRanges.dropFirst()) where pair.0.end > pair.1.start {
             throw StaticInspectionError.malformed("ZIP本地条目范围重叠：\(pair.0.name) 与 \(pair.1.name)")
         }
-        return [
+        let tree = try ArchiveTreeBuilder.buildZIP(entries: archiveEntries)
+        return (facts: [
             "ZIP条目数量：\(totalEntries)",
             "条目名称：\(names.isEmpty ? "无" : names.joined(separator: "、"))\(totalEntries > names.count ? "（另有\(totalEntries - names.count)项未展示）" : "")",
             "加密条目：\(encryptedCount)（仅标记，不解密）",
@@ -1004,7 +1032,7 @@ public struct StaticInspector: Sendable {
             "声明压缩数据总量：\(compressedTotal) 字节",
             "声明解压总量：\(uncompressedTotal) 字节",
             "中央目录、本地文件头、路径与数据边界检查通过；未解压、未执行任何条目。"
-        ]
+        ], tree: tree)
     }
 
     

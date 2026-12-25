@@ -901,4 +901,83 @@ final class StaticInspectorTests: XCTestCase {
             XCTAssertEqual((error as? StaticInspectionError)?.code, "malformed")
         }
     }
+
+    func testZIPArchiveTreeBuildsImplicitDirectoriesAndPreservesMetadata() throws {
+        let data = makeMultiEntryZIP([
+            "Payload/Frameworks/Example.dylib",
+            "Payload/Info.plist"
+        ])
+        let report = try StaticInspector().inspect(data: data, fileName: "tree.zip")
+        let tree = try XCTUnwrap(report.archiveTree)
+        XCTAssertEqual(tree.format, .zip)
+        XCTAssertEqual(tree.schemaVersion, ArchiveTree.currentSchemaVersion)
+
+        let payload = try XCTUnwrap(tree.nodes.first(where: { $0.path == "Payload" }))
+        XCTAssertEqual(payload.kind, .directory)
+        XCTAssertTrue(payload.isImplicit)
+        let frameworks = try XCTUnwrap(tree.nodes.first(where: { $0.path == "Payload/Frameworks" }))
+        XCTAssertEqual(frameworks.parentPath, "Payload")
+        XCTAssertTrue(frameworks.isImplicit)
+        let dylib = try XCTUnwrap(tree.nodes.first(where: { $0.path == "Payload/Frameworks/Example.dylib" }))
+        XCTAssertEqual(dylib.parentPath, "Payload/Frameworks")
+        XCTAssertEqual(dylib.kind, .file)
+        XCTAssertEqual(dylib.sourceIndex, 0)
+        XCTAssertEqual(dylib.compressionMethod, 0)
+        XCTAssertEqual(dylib.compressedByteCount, 0)
+        XCTAssertEqual(dylib.uncompressedByteCount, 0)
+        XCTAssertEqual(dylib.isEncrypted, false)
+        XCTAssertTrue(tree.scopeDescription.contains("未解压"))
+    }
+
+    func testZIPArchiveTreeExplicitDirectoryReplacesImplicitNode() throws {
+        let data = makeMultiEntryZIP([
+            "Payload/Frameworks/Example.dylib",
+            "Payload/",
+            "Payload/Frameworks/"
+        ])
+        let tree = try XCTUnwrap(StaticInspector().inspect(data: data, fileName: "dirs.zip").archiveTree)
+        let payload = try XCTUnwrap(tree.nodes.first(where: { $0.path == "Payload" }))
+        let frameworks = try XCTUnwrap(tree.nodes.first(where: { $0.path == "Payload/Frameworks" }))
+        XCTAssertFalse(payload.isImplicit)
+        XCTAssertFalse(frameworks.isImplicit)
+        XCTAssertEqual(payload.kind, .directory)
+        XCTAssertEqual(frameworks.kind, .directory)
+    }
+
+    func testEncryptedZIPArchiveTreeOnlyMarksEncryptionMetadata() throws {
+        var bytes = [UInt8](makeZIP())
+        let centralOffset = 30 + "Payload/Test.dylib".utf8.count
+        bytes[6] = 1
+        bytes[centralOffset + 8] = 1
+        let tree = try XCTUnwrap(StaticInspector().inspect(
+            data: Data(bytes), fileName: "encrypted-tree.zip"
+        ).archiveTree)
+        let file = try XCTUnwrap(tree.nodes.first(where: { $0.path == "Payload/Test.dylib" }))
+        XCTAssertEqual(file.isEncrypted, true)
+    }
+
+    func testARDebTreeListsOnlyOuterMembersWithoutUnpackingNestedTar() throws {
+        var bytes = Array("!<arch>\\n".utf8)
+        bytes += makeARMember(name: "debian-binary", payload: Array("2.0\\n".utf8))
+        bytes += makeARMember(name: "control.tar.xz", payload: [0x1f, 0x8b, 0x08, 0x00])
+        bytes += makeARMember(name: "data.tar.xz", payload: [0xfd, 0x37, 0x7a, 0x58])
+        let report = try StaticInspector().inspect(data: Data(bytes), fileName: "sample.deb")
+        let tree = try XCTUnwrap(report.archiveTree)
+        XCTAssertEqual(tree.format, .ar)
+        XCTAssertEqual(tree.nodes.map(\\.path), ["debian-binary", "control.tar.xz", "data.tar.xz"])
+        XCTAssertTrue(tree.nodes.allSatisfy { $0.kind == .archiveMember && $0.parentPath == nil })
+        XCTAssertEqual(tree.nodes[1].uncompressedByteCount, 4)
+        XCTAssertTrue(tree.scopeDescription.contains("未解包"))
+    }
+
+    func testArchiveTreeIsIncludedInValidatedJSONRoundTrip() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(), fileName: "tree-roundtrip.zip")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let encoded = try encoder.encode(report)
+        let decoded = try InspectionReport.decodeValidatedJSON(encoded)
+        XCTAssertEqual(decoded.archiveTree, report.archiveTree)
+        XCTAssertEqual(try encoder.encode(decoded), encoded)
+    }
+
 }
