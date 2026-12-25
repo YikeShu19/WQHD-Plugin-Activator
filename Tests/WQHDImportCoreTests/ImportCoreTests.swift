@@ -4027,16 +4027,8 @@ extension ImportCoreTests {
         )
         XCTAssertEqual(try baseRepository.loadSnapshot().materials, result.materials)
         XCTAssertEqual(
-            try firstManagerRepositoryReference(baseRepository, result),
-            result.materials.compactMap(\\.stagedObjectID).count
+            try baseRepository.referencedStagedObjectIDs(),
+            Set(result.materials.compactMap(\\.stagedObjectID))
         )
-    }
-
-    private func firstManagerRepositoryReference(
-        _ repository: any InventoryRepository,
-        _ result: ImportBatchResult
-    ) throws -> Int {
-        let referenced = try repository.referencedStagedObjectIDs()
-        return result.materials.compactMap(\\.stagedObjectID).filter(referenced.contains).count
     }
 }
