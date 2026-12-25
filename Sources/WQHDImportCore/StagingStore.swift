@@ -477,7 +477,7 @@ public final class LocalStagingStore: @unchecked Sendable {
     private func readObjectData(objectID: UUID) throws -> Data {
         let name = objectID.uuidString.lowercased()
         let descriptor = name.withCString {
-            openat(objectsDirectoryHandle.descriptor, $0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, mode_t(0))
+            openat(objectsDirectoryHandle.descriptor, $0, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, mode_t(0))
         }
         guard descriptor >= 0 else {
             let code = errno

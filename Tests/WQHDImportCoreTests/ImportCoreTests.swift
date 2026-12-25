@@ -4193,3 +4193,20 @@ extension ImportCoreTests {
         }
     }
 }
+
+
+extension ImportCoreTests {
+    func testReadOnlyDataRejectsFIFOObjectEntryWithoutBlocking() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let objectID = UUID()
+        let objectURL = root.appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(objectID.uuidString.lowercased())
+        XCTAssertEqual(mkfifo(objectURL.path, mode_t(0o600)), 0)
+
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: objectID) { $0 }) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(EINVAL))
+        }
+    }
+}
