@@ -74,30 +74,50 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         XCTAssertEqual(operations.last, LOCK_UN)
     }
 
-    func testFlockSuccessFollowedByMetadataRevalidationFailureUnlocksAndClosesDescriptor() throws {
+    func testFlockSuccessFollowedByMetadataRevalidationFailureDiagnosesUnlockFailureAndClosesOnce() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
         let lockPath = root.appendingPathComponent(".wqhd-staging.lock")
+        let diagnostics = POSIXDirectoryLockDiagnosticRecorder()
+        let closeCount = POSIXDirectoryLockCloseCallCounter()
         var observedDescriptor: Int32 = -1
         var operations: [Int32] = []
-        let syscalls = POSIXDirectoryLockFlockSyscalls { descriptor, operation in
+        let flockSyscalls = POSIXDirectoryLockFlockSyscalls { descriptor, operation in
             observedDescriptor = descriptor
             operations.append(operation)
+            if operation == LOCK_UN {
+                return .init(returnValue: -1, errorCode: EIO)
+            }
             let result = POSIXDirectoryLockSyscallResult.capture { flock(descriptor, operation) }
             if result.returnValue == 0 && operation == (LOCK_EX | LOCK_NB) {
-                // Mutate metadata only after the kernel has granted the lock. The
-                // acquire path must detect this on its post-flock validation.
+                // Mutate metadata only after the kernel has granted the lock.
                 let chmodResult = lockPath.path.withCString { chmod($0, mode_t(0o644)) }
                 XCTAssertEqual(chmodResult, 0)
             }
             return result
         }
-        let lock = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default, flockSyscalls: syscalls)
+        let closeSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
+            if descriptor == observedDescriptor { closeCount.increment() }
+            .capture { close(descriptor) }
+        }
+        let lock = try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            flockSyscalls: flockSyscalls,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: { diagnostics.append($0) }
+        )
 
         XCTAssertThrowsError(try lock.tryAcquire(exclusive: true)) { error in
             XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFilePermissionsUnsafe)
         }
         XCTAssertEqual(operations, [LOCK_EX | LOCK_NB, LOCK_UN])
+        XCTAssertEqual(diagnostics.values, [POSIXDirectoryLockDiagnostic(
+            operation: .acquirePostLockUnlock,
+            resource: .lockFileDescriptor,
+            errorCode: EIO
+        )])
+        XCTAssertEqual(closeCount.value, 1)
         XCTAssertGreaterThanOrEqual(observedDescriptor, 0)
         errno = 0
         XCTAssertEqual(fcntl(observedDescriptor, F_GETFD), -1)
