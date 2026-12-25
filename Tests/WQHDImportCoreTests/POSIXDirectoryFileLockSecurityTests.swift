@@ -784,6 +784,137 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         XCTAssertEqual(errno, EBADF)
     }
 
+    func testInitializationCleanupRecordsLockAndRootCloseErrors() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let diagnostics = POSIXDirectoryLockDiagnosticRecorder()
+        let closeCount = POSIXDirectoryLockCloseCallCounter()
+        let closeSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
+            closeCount.increment()
+            let actual = POSIXDirectoryLockSyscallResult.capture { close(descriptor) }
+            XCTAssertEqual(actual.returnValue, 0)
+            return .init(returnValue: -1, errorCode: EINTR)
+        }
+
+        XCTAssertThrowsError(try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            initializationFailureAtPhase: .entryConfigured,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: { diagnostics.append($0) }
+        )) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .openFailed(EIO))
+        }
+
+        let events = diagnostics.values
+        XCTAssertTrue(events.contains(POSIXDirectoryLockDiagnostic(
+            operation: .initializationLockClose,
+            resource: .lockFileDescriptor,
+            errorCode: EINTR
+        )))
+        XCTAssertTrue(events.contains(POSIXDirectoryLockDiagnostic(
+            operation: .initializationRootClose,
+            resource: .rootDirectoryDescriptor,
+            errorCode: EINTR
+        )))
+        XCTAssertEqual(closeCount.value, events.count)
+        XCTAssertGreaterThanOrEqual(closeCount.value, 2)
+    }
+
+    func testAcquireBusyAndErrorCleanupRecordCloseDiagnosticsOnce() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let diagnostics = POSIXDirectoryLockDiagnosticRecorder()
+        let closeCount = POSIXDirectoryLockCloseCallCounter()
+        let closeFailureGate = POSIXDirectoryLockCloseFailureGate()
+        let closeSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
+            if closeFailureGate.isEnabled {
+                closeCount.increment()
+                let actual = POSIXDirectoryLockSyscallResult.capture { close(descriptor) }
+                XCTAssertEqual(actual.returnValue, 0)
+                return .init(returnValue: -1, errorCode: EINTR)
+            }
+            return .capture { close(descriptor) }
+        }
+
+        let holder = try POSIXDirectoryFileLock(rootURL: root, fileManager: .default)
+        let heldLease = try holder.acquire(exclusive: true)
+        let contender = try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: { diagnostics.append($0) }
+        )
+        closeFailureGate.enable()
+        XCTAssertNil(try contender.tryAcquire(exclusive: true))
+        XCTAssertEqual(diagnostics.values, [POSIXDirectoryLockDiagnostic(
+            operation: .acquireBusyClose,
+            resource: .lockFileDescriptor,
+            errorCode: EINTR
+        )])
+        XCTAssertEqual(closeCount.value, 1)
+        heldLease.release()
+
+        let errorDiagnostics = POSIXDirectoryLockDiagnosticRecorder()
+        let errorCloseCount = POSIXDirectoryLockCloseCallCounter()
+        let errorGate = POSIXDirectoryLockCloseFailureGate()
+        let errorCloseSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
+            if errorGate.isEnabled {
+                errorCloseCount.increment()
+                let actual = POSIXDirectoryLockSyscallResult.capture { close(descriptor) }
+                XCTAssertEqual(actual.returnValue, 0)
+                return .init(returnValue: -1, errorCode: EINTR)
+            }
+            return .capture { close(descriptor) }
+        }
+        let failing = try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            flockSyscalls: POSIXDirectoryLockFlockSyscalls { _, _ in
+                .init(returnValue: -1, errorCode: EIO)
+            },
+            closeSyscalls: errorCloseSyscalls,
+            diagnosticHandler: { errorDiagnostics.append($0) }
+        )
+        errorGate.enable()
+        XCTAssertThrowsError(try failing.tryAcquire(exclusive: true)) { error in
+            XCTAssertEqual(error as? POSIXDirectoryLockError, .lockFailed(EIO))
+        }
+        XCTAssertEqual(errorCloseCount.value, 1)
+        XCTAssertEqual(errorDiagnostics.values, [POSIXDirectoryLockDiagnostic(
+            operation: .acquireErrorClose,
+            resource: .lockFileDescriptor,
+            errorCode: EINTR
+        )])
+    }
+
+    func testRootTraversalCloseFailuresAreDiagnosedWithoutRetry() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let diagnostics = POSIXDirectoryLockDiagnosticRecorder()
+        let closeCount = POSIXDirectoryLockCloseCallCounter()
+        let closeSyscalls = POSIXDirectoryLockCloseSyscalls { descriptor in
+            closeCount.increment()
+            let actual = POSIXDirectoryLockSyscallResult.capture { close(descriptor) }
+            XCTAssertEqual(actual.returnValue, 0)
+            return .init(returnValue: -1, errorCode: EINTR)
+        }
+
+        let coordinator = try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: { diagnostics.append($0) }
+        )
+        let traversalEvents = diagnostics.values.filter { $0.operation == .rootTraversalClose }
+        XCTAssertFalse(traversalEvents.isEmpty)
+        XCTAssertTrue(traversalEvents.allSatisfy {
+            $0.resource == .rootDirectoryDescriptor && $0.errorCode == EINTR
+        })
+        XCTAssertEqual(closeCount.value, diagnostics.values.count)
+        withExtendedLifetime(coordinator) {}
+    }
+
     func testCoordinatorDeinitializationClosesFinalRootDescriptor() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
@@ -832,6 +963,23 @@ private final class POSIXDirectoryLockCloseCallCounter: @unchecked Sendable {
     func increment() {
         lock.lock()
         count += 1
+        lock.unlock()
+    }
+}
+
+private final class POSIXDirectoryLockCloseFailureGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var enabled = false
+
+    var isEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return enabled
+    }
+
+    func enable() {
+        lock.lock()
+        enabled = true
         lock.unlock()
     }
 }

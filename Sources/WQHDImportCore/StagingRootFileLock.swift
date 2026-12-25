@@ -116,10 +116,17 @@ struct POSIXDirectoryLockCloseSyscalls: @unchecked Sendable {
 enum POSIXDirectoryLockDiagnosticOperation: Equatable, Sendable {
     case leaseUnlock
     case leaseClose
+    case rootTraversalClose
+    case initializationLockClose
+    case initializationRootClose
+    case acquireBusyClose
+    case acquireErrorClose
+    case coordinatorDeinitClose
 }
 
 enum POSIXDirectoryLockDiagnosticResource: Equatable, Sendable {
     case lockFileDescriptor
+    case rootDirectoryDescriptor
 }
 
 struct POSIXDirectoryLockDiagnostic: Equatable, Sendable {
@@ -228,7 +235,12 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         }
 
         var initializationState = POSIXDirectoryLockInitializationState()
-        let rootOpenResult = Self.openRootDirectory(rootURL, syscalls: rootDirectoryOpenSyscalls)
+        let rootOpenResult = Self.openRootDirectory(
+            rootURL,
+            syscalls: rootDirectoryOpenSyscalls,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: diagnosticHandler
+        )
         guard rootOpenResult.returnValue >= 0 else {
             initializationState.fail()
             initializationPhaseObserver?(.failed)
@@ -260,7 +272,15 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                 injectedFailureAt: initializationFailureAtSyscall,
                 syscalls: initializationSyscalls
             )
-            defer { _ = close(lockDescriptor) }
+            defer {
+                Self.closeDescriptor(
+                    lockDescriptor,
+                    operation: .initializationLockClose,
+                    resource: .lockFileDescriptor,
+                    closeSyscalls: closeSyscalls,
+                    diagnosticHandler: diagnosticHandler
+                )
+            }
             try advanceInitialization(to: .lockEntryOpened)
             if created {
                 if initializationFailureAtSyscall == .lockPermissionFchmod {
@@ -293,13 +313,25 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         } catch {
             initializationState.fail()
             initializationPhaseObserver?(.failed)
-            _ = close(descriptor)
+            Self.closeDescriptor(
+                descriptor,
+                operation: .initializationRootClose,
+                resource: .rootDirectoryDescriptor,
+                closeSyscalls: closeSyscalls,
+                diagnosticHandler: diagnosticHandler
+            )
             throw error
         }
     }
 
     deinit {
-        _ = close(rootDescriptor)
+        Self.closeDescriptor(
+            rootDescriptor,
+            operation: .coordinatorDeinitClose,
+            resource: .rootDirectoryDescriptor,
+            closeSyscalls: closeSyscalls,
+            diagnosticHandler: diagnosticHandler
+        )
     }
 
     func tryAcquire(exclusive: Bool) throws -> POSIXFileLockLease? {
@@ -349,13 +381,25 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                 if lockResult.errorCode == EINTR { continue }
                 let failure = lockResult.errorCode
                 if nonblocking && (failure == EWOULDBLOCK || failure == EAGAIN) {
-                    _ = close(descriptor)
+                    Self.closeDescriptor(
+                        descriptor,
+                        operation: .acquireBusyClose,
+                        resource: .lockFileDescriptor,
+                        closeSyscalls: closeSyscalls,
+                        diagnosticHandler: diagnosticHandler
+                    )
                     return nil
                 }
                 throw POSIXDirectoryLockError.lockFailed(failure)
             }
         } catch {
-            _ = close(descriptor)
+            Self.closeDescriptor(
+                descriptor,
+                operation: .acquireErrorClose,
+                resource: .lockFileDescriptor,
+                closeSyscalls: closeSyscalls,
+                diagnosticHandler: diagnosticHandler
+            )
             throw error
         }
     }
@@ -442,7 +486,9 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 
     private static func openRootDirectory(
         _ rootURL: URL,
-        syscalls: POSIXRootDirectoryOpenSyscalls
+        syscalls: POSIXRootDirectoryOpenSyscalls,
+        closeSyscalls: POSIXDirectoryLockCloseSyscalls,
+        diagnosticHandler: POSIXDirectoryLockDiagnosticHandler?
     ) -> POSIXDirectoryLockSyscallResult {
         // realpath removes platform aliases such as /var -> /private/var. The resulting
         // physical path is still opened component-by-component with O_NOFOLLOW.
@@ -465,11 +511,33 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             let next = component.withCString { name in
                 syscalls.openatCall(descriptor.returnValue, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
             }
-            _ = close(descriptor.returnValue)
+            closeDescriptor(
+                descriptor.returnValue,
+                operation: .rootTraversalClose,
+                resource: .rootDirectoryDescriptor,
+                closeSyscalls: closeSyscalls,
+                diagnosticHandler: diagnosticHandler
+            )
             guard next.returnValue >= 0 else { return next }
             descriptor = next
         }
         return descriptor
+    }
+
+    private static func closeDescriptor(
+        _ descriptor: Int32,
+        operation: POSIXDirectoryLockDiagnosticOperation,
+        resource: POSIXDirectoryLockDiagnosticResource,
+        closeSyscalls: POSIXDirectoryLockCloseSyscalls,
+        diagnosticHandler: POSIXDirectoryLockDiagnosticHandler?
+    ) {
+        let result = closeSyscalls.closeCall(descriptor)
+        guard result.returnValue < 0 else { return }
+        diagnosticHandler?(POSIXDirectoryLockDiagnostic(
+            operation: operation,
+            resource: resource,
+            errorCode: result.errorCode
+        ))
     }
 
     private static func validateRootDirectory(
