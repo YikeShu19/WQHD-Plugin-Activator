@@ -280,8 +280,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         let rootLease = try acquireRootLock(exclusive: false)
         defer { rootLease.release() }
         try validateRootPathIdentity()
-        let url = objectURL(objectID)
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+        let data = try readObjectData(objectID: objectID)
         return try body(data)
     }
 
@@ -294,11 +293,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         let rootLease = try rootLock.acquire(exclusive: false)
         defer { rootLease.release() }
         try validateRootPathIdentity()
-        let url = objectURL(objectID)
-        guard fileManager.fileExists(atPath: url.path) else {
-            throw StagedObjectIntegrityError.objectMissing
-        }
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+        let data = try readObjectData(objectID: objectID)
         let actualCount = Int64(data.count)
         guard actualCount == expectedByteCount else {
             throw StagedObjectIntegrityError.byteCountMismatch(
@@ -474,6 +469,46 @@ public final class LocalStagingStore: @unchecked Sendable {
         } catch POSIXDirectoryLockError.lockFailed(let code) {
             throw StagingStoreError.coordinationFailed(code)
         }
+    }
+
+    /// Reads an object through the pinned objects directory descriptor. The entry is
+    /// opened without following symlinks, then all bytes are read from that same fd;
+    /// replacing the directory entry after open cannot redirect this read.
+    private func readObjectData(objectID: UUID) throws -> Data {
+        let name = objectID.uuidString.lowercased()
+        let descriptor = name.withCString {
+            openat(objectsDirectoryHandle.descriptor, $0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, mode_t(0))
+        }
+        guard descriptor >= 0 else {
+            let code = errno
+            if code == ENOENT { throw StagedObjectIntegrityError.objectMissing }
+            throw StagingStoreError.coordinationFailed(code)
+        }
+        defer { _ = close(descriptor) }
+
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0 else {
+            throw StagingStoreError.coordinationFailed(errno)
+        }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw StagingStoreError.coordinationFailed(EINVAL)
+        }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes {
+                read(descriptor, $0.baseAddress, $0.count)
+            }
+            if count == 0 { break }
+            if count < 0 {
+                let code = errno
+                if code == EINTR { continue }
+                throw StagingStoreError.coordinationFailed(code)
+            }
+            data.append(contentsOf: buffer.prefix(Int(count)))
+        }
+        return data
     }
 
     private func objectURL(_ id: UUID) -> URL {

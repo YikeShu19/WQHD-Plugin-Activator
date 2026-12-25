@@ -4154,3 +4154,42 @@ extension ImportCoreTests {
         )
     }
 }
+
+
+extension ImportCoreTests {
+    func testReadOnlyDataRejectsSymlinkObjectEntry() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let outsideURL = root.appendingPathComponent("outside.bin")
+        XCTAssertTrue(FileManager.default.createFile(atPath: outsideURL.path, contents: Data([1, 2, 3])))
+        let objectID = UUID()
+        let objectURL = root.appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(objectID.uuidString.lowercased())
+        XCTAssertEqual(symlink(outsideURL.path, objectURL.path), 0)
+
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: objectID) { $0 }) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(ELOOP))
+        }
+    }
+
+    func testVerifiedReadOnlyDataRejectsSymlinkObjectEntry() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let outsideURL = root.appendingPathComponent("outside.bin")
+        XCTAssertTrue(FileManager.default.createFile(atPath: outsideURL.path, contents: Data([4, 5, 6])))
+        let objectID = UUID()
+        let objectURL = root.appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(objectID.uuidString.lowercased())
+        XCTAssertEqual(symlink(outsideURL.path, objectURL.path), 0)
+
+        XCTAssertThrowsError(try store.withVerifiedReadOnlyData(
+            objectID: objectID,
+            expectedByteCount: 3,
+            expectedSHA256: String(repeating: "0", count: 64)
+        ) { $0 }) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(ELOOP))
+        }
+    }
+}
