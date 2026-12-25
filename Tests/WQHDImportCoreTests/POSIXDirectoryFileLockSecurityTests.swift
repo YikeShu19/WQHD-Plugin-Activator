@@ -688,6 +688,73 @@ final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
         try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
     }
+
+    func testLeaseConcurrentAndRepeatedReleaseUnlocksAndClosesExactlyOnce() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let lockPath = root.appendingPathComponent("lease-test.lock")
+        let descriptor = lockPath.path.withCString {
+            open($0, O_RDWR | O_CREAT | O_CLOEXEC, mode_t(0o600))
+        }
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+
+        let operationsLock = NSLock()
+        var operations: [Int32] = []
+        let syscalls = POSIXDirectoryLockFlockSyscalls { fd, operation in
+            operationsLock.lock()
+            operations.append(operation)
+            operationsLock.unlock()
+            return .capture { flock(fd, operation) }
+        }
+        let lease = POSIXFileLockLease(fileDescriptor: descriptor, flockSyscalls: syscalls)
+
+        DispatchQueue.concurrentPerform(iterations: 16) { _ in
+            lease.release()
+        }
+        lease.release()
+        lease.release()
+
+        operationsLock.lock()
+        let recordedOperations = operations
+        operationsLock.unlock()
+        XCTAssertEqual(recordedOperations, [LOCK_UN])
+        errno = 0
+        XCTAssertEqual(fcntl(descriptor, F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF)
+    }
+
+    func testCoordinatorDeinitializationClosesFinalRootDescriptor() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        var finalRootDescriptor: Int32 = -1
+        let live = POSIXRootDirectoryOpenSyscalls.live
+        var syscalls = live
+        syscalls.openRootCall = { flags in
+            live.openRootCall(flags)
+        }
+        syscalls.openatCall = { directory, name, flags in
+            let result = live.openatCall(directory, name, flags)
+            if result.returnValue >= 0 {
+                finalRootDescriptor = result.returnValue
+            }
+            return result
+        }
+
+        var coordinator: POSIXDirectoryFileLock? = try POSIXDirectoryFileLock(
+            rootURL: root,
+            fileManager: .default,
+            rootDirectoryOpenSyscalls: syscalls
+        )
+        XCTAssertGreaterThanOrEqual(finalRootDescriptor, 0)
+        XCTAssertNotEqual(fcntl(finalRootDescriptor, F_GETFD), -1)
+
+        coordinator = nil
+
+        errno = 0
+        XCTAssertEqual(fcntl(finalRootDescriptor, F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF)
+    }
+
 }
 
 
