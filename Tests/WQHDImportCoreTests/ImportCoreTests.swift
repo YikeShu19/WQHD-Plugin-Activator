@@ -589,7 +589,7 @@ private final class CoordinatedReadLifecycleAdapter: DocumentSourceAdapter, @unc
 
         if case .coordinationFailure = behavior {
             record("coordination.throw")
-            throw DocumentSourceAccessError.coordinationFailed
+            throw DocumentSourceAccessError.coordinationFailed(nil)
         }
 
         record("body.enter")
