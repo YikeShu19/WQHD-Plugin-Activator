@@ -19,6 +19,63 @@ private func wqhd_setxattr(
 #endif
 
 final class POSIXDirectoryFileLockSecurityTests: XCTestCase {
+    func testRootDirectoryOpenSyscallFailuresPropagateAndClosePreviousDescriptor() throws {
+        let cases: [(String, POSIXDirectoryLockError, Int)] = [
+            ("root-open", .rootUnavailable(EACCES), 0),
+            ("first-openat", .rootUnavailable(EACCES), 1),
+            ("second-openat", .rootUnavailable(EIO), 2)
+        ]
+
+        for (failurePoint, expectedError, failingOpenAtCall) in cases {
+            let root = makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+
+            var rootDescriptor: Int32 = -1
+            var intermediateDescriptor: Int32 = -1
+            var openAtCalls = 0
+            var syscalls = POSIXRootDirectoryOpenSyscalls.live
+            let live = POSIXRootDirectoryOpenSyscalls.live
+            if failurePoint == "root-open" {
+                syscalls.openRootCall = { _ in .init(returnValue: -1, errorCode: EACCES) }
+            } else {
+                syscalls.openRootCall = { flags in
+                    let result = live.openRootCall(flags)
+                    rootDescriptor = result.returnValue
+                    return result
+                }
+                syscalls.openatCall = { directory, name, flags in
+                    openAtCalls += 1
+                    if openAtCalls == failingOpenAtCall {
+                        return .init(
+                            returnValue: -1,
+                            errorCode: failurePoint == "first-openat" ? EACCES : EIO
+                        )
+                    }
+                    let result = live.openatCall(directory, name, flags)
+                    if openAtCalls == 1 { intermediateDescriptor = result.returnValue }
+                    return result
+                }
+            }
+
+            XCTAssertThrowsError(try POSIXDirectoryFileLock(
+                rootURL: root,
+                fileManager: .default,
+                rootDirectoryOpenSyscalls: syscalls
+            )) { error in
+                XCTAssertEqual(error as? POSIXDirectoryLockError, expectedError, "Failure point: \(failurePoint)")
+            }
+
+            if rootDescriptor >= 0 {
+                XCTAssertEqual(fcntl(rootDescriptor, F_GETFD), -1, "Root descriptor leaked at \(failurePoint)")
+                XCTAssertEqual(errno, EBADF)
+            }
+            if intermediateDescriptor >= 0 {
+                XCTAssertEqual(fcntl(intermediateDescriptor, F_GETFD), -1, "Intermediate descriptor leaked at \(failurePoint)")
+                XCTAssertEqual(errno, EBADF)
+            }
+        }
+    }
+
     func testNewLockEntryUsesOwnerOnlyPermissions() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }

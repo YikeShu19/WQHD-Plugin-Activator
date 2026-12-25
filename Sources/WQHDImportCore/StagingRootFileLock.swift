@@ -67,6 +67,18 @@ struct POSIXDirectoryLockSyscalls: @unchecked Sendable {
     )
 }
 
+struct POSIXRootDirectoryOpenSyscalls: @unchecked Sendable {
+    var openRootCall: (Int32) -> POSIXDirectoryLockSyscallResult
+    var openatCall: (Int32, UnsafePointer<CChar>, Int32) -> POSIXDirectoryLockSyscallResult
+
+    static let live = POSIXRootDirectoryOpenSyscalls(
+        openRootCall: { flags in .capture { open("/", flags) } },
+        openatCall: { directory, name, flags in
+            .capture { openat(directory, name, flags, mode_t(0)) }
+        }
+    )
+}
+
 enum POSIXDirectoryLockInitializationSyscall: Equatable {
     case rootMetadataFstat
     case rootACLInspection
@@ -137,6 +149,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         initializationFailureAtPhase: POSIXDirectoryLockInitializationPhase? = nil,
         initializationFailureAtSyscall: POSIXDirectoryLockInitializationSyscall? = nil,
         initializationSyscalls: POSIXDirectoryLockSyscalls = .live,
+        rootDirectoryOpenSyscalls: POSIXRootDirectoryOpenSyscalls = .live,
         initializationPhaseObserver: ((POSIXDirectoryLockInitializationPhase) -> Void)? = nil
     ) throws {
         _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
@@ -145,12 +158,13 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         }
 
         var initializationState = POSIXDirectoryLockInitializationState()
-        let descriptor = Self.openRootDirectory(rootURL)
-        guard descriptor >= 0 else {
+        let rootOpenResult = Self.openRootDirectory(rootURL, syscalls: rootDirectoryOpenSyscalls)
+        guard rootOpenResult.returnValue >= 0 else {
             initializationState.fail()
             initializationPhaseObserver?(.failed)
-            throw POSIXDirectoryLockError.rootUnavailable(errno)
+            throw POSIXDirectoryLockError.rootUnavailable(rootOpenResult.errorCode)
         }
+        let descriptor = rootOpenResult.returnValue
         self.rootDescriptor = descriptor
         self.lockFileName = lockFileName
         self.beforeBlockingLock = beforeBlockingLock
@@ -347,27 +361,34 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             && !value.contains("\0")
     }
 
-    private static func openRootDirectory(_ rootURL: URL) -> Int32 {
+    private static func openRootDirectory(
+        _ rootURL: URL,
+        syscalls: POSIXRootDirectoryOpenSyscalls
+    ) -> POSIXDirectoryLockSyscallResult {
         // realpath removes platform aliases such as /var -> /private/var. The resulting
         // physical path is still opened component-by-component with O_NOFOLLOW.
         guard let physicalPath = rootURL.path.withCString({ realpath($0, nil) }) else {
-            return -1
+            return .init(returnValue: -1, errorCode: errno)
         }
         defer { free(physicalPath) }
         let path = String(cString: physicalPath)
-        guard path.hasPrefix("/"), !path.contains("\0") else { return -1 }
+        guard path.hasPrefix("/"), !path.contains("\0") else {
+            return .init(returnValue: -1, errorCode: EINVAL)
+        }
         let components = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard !components.contains(where: { $0 == "." || $0 == ".." }) else { return -1 }
+        guard !components.contains(where: { $0 == "." || $0 == ".." }) else {
+            return .init(returnValue: -1, errorCode: EINVAL)
+        }
 
-        var descriptor = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard descriptor >= 0 else { return -1 }
+        var descriptor = syscalls.openRootCall(O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor.returnValue >= 0 else { return descriptor }
         for component in components {
-            let nextDescriptor = component.withCString { name in
-                openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            let next = component.withCString { name in
+                syscalls.openatCall(descriptor.returnValue, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
             }
-            _ = close(descriptor)
-            guard nextDescriptor >= 0 else { return -1 }
-            descriptor = nextDescriptor
+            _ = close(descriptor.returnValue)
+            guard next.returnValue >= 0 else { return next }
+            descriptor = next
         }
         return descriptor
     }
