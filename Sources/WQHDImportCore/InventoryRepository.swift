@@ -1173,9 +1173,6 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             failure: .lockFileOwnerMismatch
         )
         guard metadata.st_nlink == 1 else { throw POSIXDirectoryLockError.lockFileHardLinked }
-        guard POSIXDirectoryFileLock.lockModeIsPrivate(metadata.st_mode) else {
-            throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
-        }
         return true
     }
 
@@ -1204,9 +1201,6 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             failure: .lockFileOwnerMismatch
         )
         guard metadata.st_nlink == 1 else { throw POSIXDirectoryLockError.lockFileHardLinked }
-        guard POSIXDirectoryFileLock.lockModeIsPrivate(metadata.st_mode) else {
-            throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
-        }
 
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
