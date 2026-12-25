@@ -96,6 +96,15 @@ struct POSIXDirectoryLockACLInspector: @unchecked Sendable {
         #endif
     }
 }
+/// Narrow lock-operation seam. Results carry errno explicitly and avoid process-global errno in tests.
+struct POSIXDirectoryLockFlockSyscalls: @unchecked Sendable {
+    var flockCall: (Int32, Int32) -> POSIXDirectoryLockSyscallResult
+
+    static let live = POSIXDirectoryLockFlockSyscalls { descriptor, operation in
+        .capture { flock(descriptor, operation) }
+    }
+}
+
 struct POSIXRootDirectoryOpenSyscalls: @unchecked Sendable {
     var openRootCall: (Int32) -> POSIXDirectoryLockSyscallResult
     var openatCall: (Int32, UnsafePointer<CChar>, Int32) -> POSIXDirectoryLockSyscallResult
@@ -169,6 +178,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
     private let rootDescriptor: Int32
     private let lockFileName: String
     private let beforeBlockingLock: (@Sendable () -> Void)?
+    private let flockSyscalls: POSIXDirectoryLockFlockSyscalls
 
     init(
         rootURL: URL,
@@ -180,6 +190,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         initializationSyscalls: POSIXDirectoryLockSyscalls = .live,
         rootDirectoryOpenSyscalls: POSIXRootDirectoryOpenSyscalls = .live,
         aclInspector: POSIXDirectoryLockACLInspector = .live,
+        flockSyscalls: POSIXDirectoryLockFlockSyscalls = .live,
         initializationPhaseObserver: ((POSIXDirectoryLockInitializationPhase) -> Void)? = nil
     ) throws {
         _ = fileManager // Kept for source compatibility; no path-based metadata operation is used.
@@ -198,6 +209,7 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
         self.rootDescriptor = descriptor
         self.lockFileName = lockFileName
         self.beforeBlockingLock = beforeBlockingLock
+        self.flockSyscalls = flockSyscalls
 
         func advanceInitialization(to phase: POSIXDirectoryLockInitializationPhase) throws {
             try initializationState.advance(to: phase)
@@ -283,7 +295,8 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
             let operation = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0)
             if !nonblocking { beforeBlockingLock?() }
             while true {
-                if flock(descriptor, operation) == 0 {
+                let lockResult = flockSyscalls.flockCall(descriptor, operation)
+                if lockResult.returnValue == 0 {
                     do {
                         // Recheck the directory entry after locking to avoid returning a lease
                         // for an inode that has already been replaced at the lock-file name.
@@ -291,14 +304,14 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
                         // receive a lease based only on checks performed before waiting.
                         try Self.validateLockDescriptor(descriptor)
                         try Self.validateNameStillReferences(descriptor, name: lockFileName, in: rootDescriptor)
-                        return POSIXFileLockLease(fileDescriptor: descriptor)
+                        return POSIXFileLockLease(fileDescriptor: descriptor, flockSyscalls: flockSyscalls)
                     } catch {
-                        _ = flock(descriptor, LOCK_UN)
+                        _ = flockSyscalls.flockCall(descriptor, LOCK_UN)
                         throw error
                     }
                 }
-                if errno == EINTR { continue }
-                let failure = errno
+                if lockResult.errorCode == EINTR { continue }
+                let failure = lockResult.errorCode
                 if nonblocking && (failure == EWOULDBLOCK || failure == EAGAIN) {
                     _ = close(descriptor)
                     return nil
@@ -613,16 +626,18 @@ final class POSIXDirectoryFileLock: @unchecked Sendable {
 final class POSIXFileLockLease: @unchecked Sendable {
     private let stateLock = NSLock()
     private var fileDescriptor: Int32
+    private let flockSyscalls: POSIXDirectoryLockFlockSyscalls
 
-    init(fileDescriptor: Int32) {
+    init(fileDescriptor: Int32, flockSyscalls: POSIXDirectoryLockFlockSyscalls = .live) {
         self.fileDescriptor = fileDescriptor
+        self.flockSyscalls = flockSyscalls
     }
 
     func release() {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard fileDescriptor >= 0 else { return }
-        _ = flock(fileDescriptor, LOCK_UN)
+        _ = flockSyscalls.flockCall(fileDescriptor, LOCK_UN)
         _ = close(fileDescriptor)
         fileDescriptor = -1
     }
