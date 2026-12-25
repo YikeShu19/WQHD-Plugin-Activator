@@ -3830,3 +3830,31 @@ extension ImportCoreTests {
         XCTAssertEqual(scope.stops, 1)
     }
 }
+
+extension ImportCoreTests {
+    func testImportManagerPersistsOnlyNumericCoordinationCodeForPickerSourceFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "private-name.bin", declaredExtension: "bin", reportedSize: nil)
+        let scope = URLScopeSpy()
+        let coordinator = URLCoordinatorSpy(.fail(731))
+        let adapter = makeURLAdapter(selection: selection, scope: scope, coordinator: coordinator)
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: root.appendingPathComponent("staging")),
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+        let result = try await manager.importBatch(
+            selections: [selection], policy: testPolicy(single: 100, batch: 100)
+        )
+        XCTAssertEqual(result.issues.first?.code, "coordination_failed_731")
+        let encoded = String(decoding: try JSONEncoder().encode(try repository.loadSnapshot()), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("private-source"))
+        XCTAssertFalse(encoded.contains("PRIVATE PATH"))
+        XCTAssertFalse(encoded.contains("private-test-domain"))
+        XCTAssertFalse(encoded.contains("private-name.bin"))
+        XCTAssertEqual(scope.stops, 1)
+    }
+}
