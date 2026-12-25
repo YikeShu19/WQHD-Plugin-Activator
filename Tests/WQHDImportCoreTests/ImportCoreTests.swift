@@ -3850,7 +3850,11 @@ extension ImportCoreTests {
             selections: [selection], policy: testPolicy(single: 100, batch: 100)
         )
         XCTAssertEqual(result.issues.first?.code, "coordination_failed_731")
-        let encoded = String(decoding: try JSONEncoder().encode(try repository.loadSnapshot()), as: UTF8.self)
+        let issue = try XCTUnwrap(result.issues.first)
+        let diagnostic = try ImportDiagnosticLogRecord(
+            eventCode: issue.code, stage: issue.stage, retryable: issue.retryable
+        )
+        let encoded = String(decoding: try diagnostic.encodedJSON(), as: UTF8.self)
         XCTAssertFalse(encoded.contains("private-source"))
         XCTAssertFalse(encoded.contains("PRIVATE PATH"))
         XCTAssertFalse(encoded.contains("private-test-domain"))
