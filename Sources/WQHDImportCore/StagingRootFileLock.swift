@@ -269,7 +269,7 @@ final class POSIXDirectoryHandle: @unchecked Sendable {
               childName != "..",
               !childName.contains("/"),
               !childName.contains("\\"),
-              !childName.contains("\\0") else {
+              !childName.utf8.contains(0) else {
             throw POSIXDirectoryLockError.invalidLockFileName
         }
         let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
