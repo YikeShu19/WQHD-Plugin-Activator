@@ -23,7 +23,7 @@ public struct DocumentSelection: Sendable, Equatable, Identifiable {
 public enum DocumentSourceAccessError: Error, Equatable {
     case accessDenied
     case selectionUnavailable
-    case coordinationFailed(Int32?)
+    case coordinationFailed(Int?)
 }
 
 /// The implementation must keep external URL/security scope inside this synchronous call.
