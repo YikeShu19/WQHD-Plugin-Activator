@@ -61,7 +61,8 @@ public final class URLDocumentSourceAdapter: DocumentSourceAdapter, @unchecked S
                 }
             }
         } catch {
-            if let bodyResult { return try bodyResult.get() }
+            // A coordinator failure always wins, even if a broken implementation
+            // invoked its accessor before reporting the failure.
             throw DocumentSourceAccessError.coordinationFailed((error as NSError).code)
         }
 
