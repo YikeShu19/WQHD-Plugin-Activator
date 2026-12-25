@@ -415,11 +415,11 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         )
         let barrierLease = try batchActivityBarrierLock.acquire(exclusive: true)
         defer { barrierLease.release() }
-        if !try manifestExists() {
+        if try manifestExists() == false {
             let lease = try directoryLock.acquire(exclusive: true)
             defer { lease.release() }
             try? cleanupManifestPartials()
-            if !try manifestExists() {
+            if try manifestExists() == false {
                 try write(InventorySnapshot(), to: manifestURL)
             }
         } else {
@@ -1173,7 +1173,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             failure: .lockFileOwnerMismatch
         )
         guard metadata.st_nlink == 1 else { throw POSIXDirectoryLockError.lockFileHardLinked }
-        guard POSIXDirectoryLock.lockModeIsPrivate(metadata.st_mode) else {
+        guard POSIXDirectoryFileLock.lockModeIsPrivate(metadata.st_mode) else {
             throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
         }
         return true
@@ -1204,7 +1204,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             failure: .lockFileOwnerMismatch
         )
         guard metadata.st_nlink == 1 else { throw POSIXDirectoryLockError.lockFileHardLinked }
-        guard POSIXDirectoryLock.lockModeIsPrivate(metadata.st_mode) else {
+        guard POSIXDirectoryFileLock.lockModeIsPrivate(metadata.st_mode) else {
             throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
         }
 
