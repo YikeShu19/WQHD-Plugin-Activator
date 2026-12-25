@@ -4210,3 +4210,35 @@ extension ImportCoreTests {
         }
     }
 }
+
+extension ImportCoreTests {
+    func testStagingStoreRejectsSymlinkSubstitutionForTemporaryDirectory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let temporaryURL = root.appendingPathComponent("tmp", isDirectory: true)
+        let originalURL = root.appendingPathComponent("tmp-original", isDirectory: true)
+
+        try FileManager.default.moveItem(at: temporaryURL, to: originalURL)
+        XCTAssertEqual(symlink(originalURL.path, temporaryURL.path), 0)
+
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: UUID()) { $0 }) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(ESTALE))
+        }
+    }
+
+    func testStagingStoreRejectsSymlinkSubstitutionForObjectsDirectory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let objectsURL = root.appendingPathComponent("objects", isDirectory: true)
+        let originalURL = root.appendingPathComponent("objects-original", isDirectory: true)
+
+        try FileManager.default.moveItem(at: objectsURL, to: originalURL)
+        XCTAssertEqual(symlink(originalURL.path, objectsURL.path), 0)
+
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: UUID()) { $0 }) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(ESTALE))
+        }
+    }
+}
