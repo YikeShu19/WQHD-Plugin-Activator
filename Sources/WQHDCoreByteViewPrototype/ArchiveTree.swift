@@ -44,6 +44,7 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
     public static let maximumNodeCount = 16_384
     public static let maximumPathBytes = 4_096
     public static let maximumDepth = 256
+    public static let maximumAggregatePathBytes = 4 * 1024 * 1024
 
     public let schemaVersion: Int
     public let format: ArchiveTreeFormat
@@ -64,6 +65,13 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
         guard schemaVersion == Self.currentSchemaVersion, nodes.count <= Self.maximumNodeCount else {
             throw StaticInspectionError.malformed("归档树Schema版本无效或节点数量超过上限")
         }
+        let expectedScope = format == .zip
+            ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容。"
+            : "仅列出ar外层成员与长度；未解包control/data归档或执行任何脚本。"
+        guard scopeDescription == expectedScope else {
+            throw StaticInspectionError.malformed("归档树范围说明无效")
+        }
+        var aggregatePathBytes = 0
         var paths = Set<String>()
         var directories = Set<String>()
         for node in nodes {
@@ -73,14 +81,14 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
                   node.id == "\(format.rawValue):\(node.path)" else {
                 throw StaticInspectionError.malformed("归档树路径、节点ID无效或存在重复路径")
             }
+            let addedBytes = node.path.utf8.count + node.id.utf8.count + (node.parentPath?.utf8.count ?? 0)
+            let total = aggregatePathBytes.addingReportingOverflow(addedBytes)
+            guard !total.overflow, total.partialValue <= Self.maximumAggregatePathBytes else {
+                throw StaticInspectionError.malformed("归档树累计路径文本超过资源预算")
+            }
+            aggregatePathBytes = total.partialValue
             if let sourceIndex = node.sourceIndex, sourceIndex < 0 {
                 throw StaticInspectionError.malformed("归档树来源顺序索引无效")
-            }
-            let expectedScope = format == .zip
-                ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容。"
-                : "仅列出ar外层成员与长度；未解包control/data归档或执行任何脚本。"
-            guard scopeDescription == expectedScope else {
-                throw StaticInspectionError.malformed("归档树范围说明无效")
             }
             if format == .zip {
                 let components = node.path.split(separator: "/", omittingEmptySubsequences: false)
@@ -101,7 +109,8 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
                     }
                     directories.insert(node.path)
                 case .file:
-                    guard node.compressedByteCount.map({ $0 >= 0 }) == true,
+                    guard node.sourceIndex != nil,
+                          node.compressedByteCount.map({ $0 >= 0 }) == true,
                           node.uncompressedByteCount.map({ $0 >= 0 }) == true,
                           node.compressionMethod.map({ $0 >= 0 }) == true,
                           node.isEncrypted != nil else {
@@ -112,6 +121,7 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
                 }
             } else {
                 guard node.kind == .archiveMember, node.parentPath == nil, !node.isImplicit,
+                      node.sourceIndex != nil,
                       node.compressedByteCount == nil,
                       node.uncompressedByteCount.map({ $0 >= 0 }) == true,
                       node.compressionMethod == nil, node.isEncrypted == nil else {

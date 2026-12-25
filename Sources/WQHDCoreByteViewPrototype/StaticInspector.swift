@@ -129,8 +129,6 @@ public struct InspectionReport: Codable, Equatable {
                   (kind == .arArchive && archiveTree.format == .ar) else {
                 throw StaticInspectionError.malformed("报告归档树格式与文件类型不一致")
             }
-        } else if kind == .zipArchive || kind == .arArchive {
-            throw StaticInspectionError.malformed("归档检查报告缺少结构化归档树")
         }
         guard Set(findings.map(\.id)).count == findings.count,
               findings.count == facts.count,
