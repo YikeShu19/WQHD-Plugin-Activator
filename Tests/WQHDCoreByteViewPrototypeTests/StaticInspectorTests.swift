@@ -964,7 +964,7 @@ final class StaticInspectorTests: XCTestCase {
         let report = try StaticInspector().inspect(data: Data(bytes), fileName: "sample.deb")
         let tree = try XCTUnwrap(report.archiveTree)
         XCTAssertEqual(tree.format, .ar)
-        XCTAssertEqual(tree.nodes.map(\\.path), ["debian-binary", "control.tar.xz", "data.tar.xz"])
+        XCTAssertEqual(tree.nodes.map(\.path), ["debian-binary", "control.tar.xz", "data.tar.xz"])
         XCTAssertTrue(tree.nodes.allSatisfy { $0.kind == .archiveMember && $0.parentPath == nil })
         XCTAssertEqual(tree.nodes[1].uncompressedByteCount, 4)
         XCTAssertTrue(tree.scopeDescription.contains("未解包"))
