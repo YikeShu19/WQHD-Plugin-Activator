@@ -2,6 +2,36 @@ import XCTest
 @testable import WQHDImportCore
 
 final class InventorySchemaV2Tests: XCTestCase {
+    func testRepositoryManifestAndLocksStayWithRenamedRootWhenOldPathIsRecreated() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let originalPath = parent.appendingPathComponent("P")
+        let movedPath = parent.appendingPathComponent("Q")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try FileManager.default.createDirectory(at: originalPath, withIntermediateDirectories: true)
+
+        let originalRepository = try JSONInventoryRepository(directoryURL: originalPath)
+        let batchID = UUID()
+        try originalRepository.beginBatch(
+            ImportBatchRecord(id: batchID, createdAtMilliseconds: 10, requestedItemCount: 1)
+        )
+
+        try FileManager.default.moveItem(at: originalPath, to: movedPath)
+        try FileManager.default.createDirectory(at: originalPath, withIntermediateDirectories: true)
+
+        // The already-opened repository continues to use the original directory object D.
+        try originalRepository.beginBatch(
+            ImportBatchRecord(createdAtMilliseconds: 20, requestedItemCount: 1)
+        )
+        let repositoryAtQ = try JSONInventoryRepository(directoryURL: movedPath)
+        let snapshotAtQ = try repositoryAtQ.loadSnapshot()
+        XCTAssertTrue(snapshotAtQ.batches.contains { $0.id == batchID })
+        XCTAssertEqual(snapshotAtQ.batches.count, 2)
+
+        // A new repository opened at the recreated P sees D2, not the old repository's data.
+        let repositoryAtRecreatedP = try JSONInventoryRepository(directoryURL: originalPath)
+        XCTAssertTrue(try repositoryAtRecreatedP.loadSnapshot().batches.isEmpty)
+    }
+
     func testV1ImportingBatchMigratesOnceToV2AndBecomesInterrupted() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

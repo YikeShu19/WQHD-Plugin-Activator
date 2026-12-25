@@ -265,6 +265,86 @@ struct AtomicInventorySnapshotCommitter: InventorySnapshotCommitter, @unchecked 
         self.operations = operations ?? FileManagerInventorySnapshotCommitOperations(fileManager: fileManager)
     }
 
+
+    /// Publishes a sibling partial relative to the already-opened directory capability.
+    /// Returns false for injected/custom operations so the legacy URL contract remains usable.
+    func commit(
+        _ data: Data,
+        directoryHandle: POSIXDirectoryHandle,
+        destinationName: String
+    ) throws -> Bool {
+        guard operations is FileManagerInventorySnapshotCommitOperations else { return false }
+        guard !destinationName.isEmpty,
+              destinationName != ".",
+              destinationName != "..",
+              !destinationName.contains("/"),
+              !destinationName.contains("\0") else {
+            throw InventorySnapshotCommitError.differentParentDirectory
+        }
+
+        let partialName = ".\(destinationName).\(UUID().uuidString.lowercased()).partial"
+        let descriptor = partialName.withCString { name in
+            openat(
+                directoryHandle.descriptor,
+                name,
+                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                mode_t(0o600)
+            )
+        }
+        guard descriptor >= 0 else {
+            throw InventorySnapshotCommitError.atomicReplaceFailed(errno)
+        }
+        defer { _ = close(descriptor) }
+
+        try data.withUnsafeBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                let written = write(descriptor, baseAddress.advanced(by: offset), buffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw InventorySnapshotCommitError.atomicReplaceFailed(errno)
+                }
+                guard written > 0 else {
+                    throw InventorySnapshotCommitError.atomicReplaceFailed(EIO)
+                }
+                offset += written
+            }
+        }
+
+        let chmodResult = fchmod(descriptor, mode_t(0o600))
+        guard chmodResult == 0 else {
+            throw InventorySnapshotCommitError.atomicReplaceFailed(errno)
+        }
+        #if os(iOS)
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = attrgroup_t(ATTR_CMN_DATA_PROTECT_FLAGS)
+        var protectionClass: UInt32 = 1 // PROTECTION_CLASS_A / complete protection.
+        let protectionResult = fsetattrlist(
+            descriptor,
+            &attributes,
+            &protectionClass,
+            MemoryLayout<UInt32>.size,
+            0
+        )
+        guard protectionResult == 0 else {
+            throw InventorySnapshotCommitError.atomicReplaceFailed(errno)
+        }
+        #endif
+
+        let replaceResult = partialName.withCString { sourceName in
+            destinationName.withCString { targetName in
+                renameat(directoryHandle.descriptor, sourceName, directoryHandle.descriptor, targetName)
+            }
+        }
+        guard replaceResult == 0 else {
+            throw InventorySnapshotCommitError.atomicReplaceFailed(errno)
+        }
+        // The rename is the publication point. No throwing filesystem work follows it.
+        return true
+    }
+
     func commit(_ data: Data, to destinationURL: URL) throws {
         let stagedURL = destinationURL
             .deletingLastPathComponent()
@@ -335,11 +415,11 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         )
         let barrierLease = try batchActivityBarrierLock.acquire(exclusive: true)
         defer { barrierLease.release() }
-        if !fileManager.fileExists(atPath: manifestURL.path) {
+        if !try manifestExists() {
             let lease = try directoryLock.acquire(exclusive: true)
             defer { lease.release() }
             try? cleanupManifestPartials()
-            if !fileManager.fileExists(atPath: manifestURL.path) {
+            if !try manifestExists() {
                 try write(InventorySnapshot(), to: manifestURL)
             }
         } else {
@@ -354,7 +434,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     }
 
     private func loadSnapshotUnlocked() throws -> InventorySnapshot {
-        let data = try Data(contentsOf: manifestURL)
+        let data = try readManifestData()
         let header = try JSONDecoder().decode(InventorySnapshotHeader.self, from: data)
         guard header.schemaVersion == InventorySnapshot.currentSchemaVersion else {
             throw InventoryRepositoryError.unsupportedSchema(header.schemaVersion)
@@ -370,7 +450,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     /// Migration lock order is barrier -> importing batch locks -> inventory lock.
     /// This prevents a live legacy writer holding a batch lock while waiting for the inventory lock.
     private func migrateManifestWithBarrierExclusive() throws {
-        let initialData = try Data(contentsOf: manifestURL)
+        let initialData = try readManifestData()
         let initialHeader = try JSONDecoder().decode(InventorySnapshotHeader.self, from: initialData)
         guard initialHeader.schemaVersion == 1 || initialHeader.schemaVersion == InventorySnapshot.currentSchemaVersion else {
             throw InventoryRepositoryError.unsupportedSchema(initialHeader.schemaVersion)
@@ -404,7 +484,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             let inventoryLease = try directoryLock.acquire(exclusive: true)
             defer { inventoryLease.release() }
             try? cleanupManifestPartials()
-            let currentData = try Data(contentsOf: manifestURL)
+            let currentData = try readManifestData()
             let current = try JSONDecoder().decode(InventorySnapshot.self, from: currentData)
             if current.writerProtocolEpoch == InventorySnapshot.currentWriterProtocolEpoch {
                 try Self.validate(current)
@@ -433,7 +513,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
 
         let inventoryLease = try directoryLock.acquire(exclusive: true)
         defer { inventoryLease.release() }
-        let currentData = try Data(contentsOf: manifestURL)
+        let currentData = try readManifestData()
         let currentHeader = try JSONDecoder().decode(InventorySnapshotHeader.self, from: currentData)
         guard currentHeader.schemaVersion == 1 || currentHeader.schemaVersion == InventorySnapshot.currentSchemaVersion else {
             throw InventoryRepositoryError.unsupportedSchema(currentHeader.schemaVersion)
@@ -1073,7 +1153,99 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         }
     }
 
+
+    private func manifestExists() throws -> Bool {
+        var metadata = stat()
+        let result = manifestURL.lastPathComponent.withCString {
+            fstatat(directoryHandle.descriptor, $0, &metadata, AT_SYMLINK_NOFOLLOW)
+        }
+        if result < 0 {
+            let failure = errno
+            if failure == ENOENT { return false }
+            throw POSIXDirectoryLockError.openFailed(failure)
+        }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw POSIXDirectoryLockError.lockFileNotRegular
+        }
+        try POSIXDirectoryFileLock.validateOwner(
+            metadata.st_uid,
+            expected: geteuid(),
+            failure: .lockFileOwnerMismatch
+        )
+        guard metadata.st_nlink == 1 else { throw POSIXDirectoryLockError.lockFileHardLinked }
+        guard POSIXDirectoryLock.lockModeIsPrivate(metadata.st_mode) else {
+            throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
+        }
+        return true
+    }
+
+    private func readManifestData() throws -> Data {
+        let descriptor = manifestURL.lastPathComponent.withCString {
+            openat(
+                directoryHandle.descriptor,
+                $0,
+                O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                mode_t(0)
+            )
+        }
+        guard descriptor >= 0 else { throw POSIXDirectoryLockError.openFailed(errno) }
+        defer { _ = close(descriptor) }
+
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0 else {
+            throw POSIXDirectoryLockError.openFailed(errno)
+        }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw POSIXDirectoryLockError.lockFileNotRegular
+        }
+        try POSIXDirectoryFileLock.validateOwner(
+            metadata.st_uid,
+            expected: geteuid(),
+            failure: .lockFileOwnerMismatch
+        )
+        guard metadata.st_nlink == 1 else { throw POSIXDirectoryLockError.lockFileHardLinked }
+        guard POSIXDirectoryLock.lockModeIsPrivate(metadata.st_mode) else {
+            throw POSIXDirectoryLockError.lockFilePermissionsUnsafe
+        }
+
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                read(descriptor, bytes.baseAddress, bytes.count)
+            }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXDirectoryLockError.openFailed(errno)
+            }
+            result.append(contentsOf: buffer.prefix(count))
+        }
+        return result
+    }
+
+    /// Path-based partial cleanup is retained only while the display path still names
+    /// the exact directory object held by the repository capability. If it does not,
+    /// cleanup is skipped by callers' existing best-effort boundary; no other directory
+    /// is enumerated or modified. Concurrent hostile namespace mutation remains outside
+    /// the trusted-ancestor namespace contract.
+    private func validateDirectoryPathIdentityForCleanup() throws {
+        var held = stat()
+        guard fstat(directoryHandle.descriptor, &held) == 0 else {
+            throw POSIXDirectoryLockError.rootUnavailable(errno)
+        }
+        var named = stat()
+        let pathResult = directoryURL.path.withCString { stat($0, &named) }
+        guard pathResult == 0,
+              (named.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              named.st_dev == held.st_dev,
+              named.st_ino == held.st_ino else {
+            throw POSIXDirectoryLockError.rootUnavailable(ESTALE)
+        }
+    }
+
     private func cleanupManifestPartials() throws {
+        try validateDirectoryPathIdentityForCleanup()
         let entries = try fileManager.contentsOfDirectory(
             at: directoryURL,
             includingPropertiesForKeys: nil
@@ -1121,6 +1293,19 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(snapshot)
+        if url.standardizedFileURL == manifestURL.standardizedFileURL {
+            if let atomicCommitter = snapshotCommitter as? AtomicInventorySnapshotCommitter,
+               try atomicCommitter.commit(
+                    data,
+                    directoryHandle: directoryHandle,
+                    destinationName: manifestURL.lastPathComponent
+               ) {
+                return
+            }
+            // URL-only custom committers remain source-compatible, but cannot claim
+            // protection against a concurrent root-path replacement.
+            try validateDirectoryPathIdentityForCleanup()
+        }
         try snapshotCommitter.commit(data, to: url)
     }
 }
