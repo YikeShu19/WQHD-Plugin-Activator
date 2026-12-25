@@ -226,7 +226,8 @@ struct POSIXDirectoryLockInitializationState {
 /// Shared capability for one already-opened repository directory.
 /// The descriptor has one owner; lock coordinators borrow this object and never close its fd.
 final class POSIXDirectoryHandle: @unchecked Sendable {
-    let descriptor: Int32
+    private var descriptorStorage: Int32
+    var descriptor: Int32 { descriptorStorage }
     private let closeSyscalls: POSIXDirectoryLockCloseSyscalls
     private let diagnosticHandler: POSIXDirectoryLockDiagnosticHandler?
 
@@ -244,31 +245,32 @@ final class POSIXDirectoryHandle: @unchecked Sendable {
         guard opened.returnValue >= 0 else {
             throw POSIXDirectoryLockError.rootUnavailable(opened.errorCode)
         }
-        descriptor = opened.returnValue
+        descriptorStorage = opened.returnValue
         self.closeSyscalls = closeSyscalls
         self.diagnosticHandler = diagnosticHandler
         do {
             try POSIXDirectoryFileLock.validateRootDirectory(descriptor)
         } catch {
-            POSIXDirectoryFileLock.closeDescriptor(
-                descriptor,
-                operation: .initializationRootClose,
-                resource: .rootDirectoryDescriptor,
-                closeSyscalls: closeSyscalls,
-                diagnosticHandler: diagnosticHandler
-            )
+            closeOwnedDescriptor(operation: .initializationRootClose)
             throw error
         }
     }
 
-    deinit {
+    private func closeOwnedDescriptor(operation: POSIXDirectoryLockDiagnosticOperation) {
+        guard descriptorStorage >= 0 else { return }
+        let owned = descriptorStorage
+        descriptorStorage = -1
         POSIXDirectoryFileLock.closeDescriptor(
-            descriptor,
-            operation: .directoryHandleDeinitClose,
+            owned,
+            operation: operation,
             resource: .rootDirectoryDescriptor,
             closeSyscalls: closeSyscalls,
             diagnosticHandler: diagnosticHandler
         )
+    }
+
+    deinit {
+        closeOwnedDescriptor(operation: .directoryHandleDeinitClose)
     }
 }
 
