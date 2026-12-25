@@ -114,6 +114,8 @@ public final class LocalStagingStore: @unchecked Sendable {
     private let fileManager: FileManager
     private let objectCommitter: any StagingObjectCommitter
     private let rootDirectoryHandle: POSIXDirectoryHandle
+    private let temporaryDirectoryHandle: POSIXDirectoryHandle
+    private let objectsDirectoryHandle: POSIXDirectoryHandle
     private let rootLock: POSIXDirectoryFileLock
     private let recoveryBarrierLock: POSIXDirectoryFileLock
 
@@ -135,6 +137,14 @@ public final class LocalStagingStore: @unchecked Sendable {
         try fileManager.createDirectory(at: objectsURL, withIntermediateDirectories: true)
         let directoryHandle = try POSIXDirectoryHandle(rootURL: rootURL)
         self.rootDirectoryHandle = directoryHandle
+        self.temporaryDirectoryHandle = try POSIXDirectoryHandle(
+            parentDirectoryHandle: directoryHandle,
+            childName: "tmp"
+        )
+        self.objectsDirectoryHandle = try POSIXDirectoryHandle(
+            parentDirectoryHandle: directoryHandle,
+            childName: "objects"
+        )
         self.rootLock = try POSIXDirectoryFileLock(
             directoryHandle: directoryHandle,
             lockFileName: ".wqhd-staging.lock",
@@ -418,12 +428,24 @@ public final class LocalStagingStore: @unchecked Sendable {
     /// rename/replacement but does not eliminate a concurrent namespace TOCTOU, which
     /// remains outside the trusted-ancestor namespace contract.
     private func validateRootPathIdentity() throws {
+        try validateDirectoryPathIdentity(rootURL, handle: rootDirectoryHandle)
+        try validateDirectoryPathIdentity(temporaryURL, handle: temporaryDirectoryHandle)
+        try validateDirectoryPathIdentity(objectsURL, handle: objectsDirectoryHandle)
+    }
+
+    /// Rejects completed replacement of a pinned staging directory before any path-based
+    /// operation. This narrows stale-path exposure but does not eliminate a concurrent
+    /// rename between stat and the subsequent FileManager operation.
+    private func validateDirectoryPathIdentity(
+        _ url: URL,
+        handle: POSIXDirectoryHandle
+    ) throws {
         var held = stat()
-        guard fstat(rootDirectoryHandle.descriptor, &held) == 0 else {
+        guard fstat(handle.descriptor, &held) == 0 else {
             throw StagingStoreError.coordinationFailed(errno)
         }
         var named = stat()
-        let result = rootURL.path.withCString { stat($0, &named) }
+        let result = url.path.withCString { stat($0, &named) }
         guard result == 0 else {
             throw StagingStoreError.coordinationFailed(errno)
         }

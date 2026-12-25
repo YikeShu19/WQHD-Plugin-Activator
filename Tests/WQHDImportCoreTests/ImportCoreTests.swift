@@ -447,6 +447,69 @@ extension ImportCoreTests {
         ).count, 1)
     }
 
+    func testStagingStoreFailsClosedWhenTemporaryDirectoryIsReplaced() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = parent.appendingPathComponent("root")
+        let moved = parent.appendingPathComponent("tmp-original")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try makeStore(at: root)
+
+        try FileManager.default.moveItem(at: root.appendingPathComponent("tmp"), to: moved)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("tmp"), withIntermediateDirectories: false
+        )
+
+        let data = Data([1, 2, 3])
+        let policy = testPolicy(single: 64, batch: 100, reserve: 0)
+        var budget = try BatchBudget(policy: policy)
+        XCTAssertThrowsError(try store.stage(
+            from: ChunkReader(data: data, chunkSize: 2),
+            expectedSourceBytes: Int64(data.count),
+            policy: policy,
+            budget: &budget
+        )) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(ESTALE))
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent("tmp"), includingPropertiesForKeys: nil
+        ).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            at: moved, includingPropertiesForKeys: nil
+        ).isEmpty)
+    }
+
+    func testStagingStoreFailsClosedWhenObjectsDirectoryIsReplaced() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = parent.appendingPathComponent("root")
+        let moved = parent.appendingPathComponent("objects-original")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try makeStore(at: root)
+        let data = Data([4, 5, 6])
+        let policy = testPolicy(single: 64, batch: 100, reserve: 0)
+        var budget = try BatchBudget(policy: policy)
+        let receipt = try store.stage(
+            from: ChunkReader(data: data, chunkSize: 2),
+            expectedSourceBytes: Int64(data.count),
+            policy: policy,
+            budget: &budget
+        )
+
+        try FileManager.default.moveItem(at: root.appendingPathComponent("objects"), to: moved)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("objects"), withIntermediateDirectories: false
+        )
+
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 }) {
+            XCTAssertEqual($0 as? StagingStoreError, .coordinationFailed(ESTALE))
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent("objects"), includingPropertiesForKeys: nil
+        ).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: moved.appendingPathComponent(receipt.stagedObjectID.uuidString.lowercased()).path
+        ))
+    }
+
     func testStagingStoreRejectsEmptyInputAndCleansPartial() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -256,6 +256,38 @@ final class POSIXDirectoryHandle: @unchecked Sendable {
         }
     }
 
+    /// Opens one trusted child directory relative to an already-pinned parent directory.
+    /// The component is deliberately restricted to a single name; symlink traversal is refused.
+    init(
+        parentDirectoryHandle: POSIXDirectoryHandle,
+        childName: String,
+        closeSyscalls: POSIXDirectoryLockCloseSyscalls = .live,
+        diagnosticHandler: POSIXDirectoryLockDiagnosticHandler? = nil
+    ) throws {
+        guard !childName.isEmpty,
+              childName != ".",
+              childName != "..",
+              !childName.contains("/"),
+              !childName.contains("\\"),
+              !childName.contains("\\0") else {
+            throw POSIXDirectoryLockError.invalidLockFileName
+        }
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        let opened = childName.withCString { openat(parentDirectoryHandle.descriptor, $0, flags, mode_t(0)) }
+        guard opened >= 0 else {
+            throw POSIXDirectoryLockError.rootUnavailable(errno)
+        }
+        descriptorStorage = opened
+        self.closeSyscalls = closeSyscalls
+        self.diagnosticHandler = diagnosticHandler
+        do {
+            try POSIXDirectoryFileLock.validateRootDirectory(descriptor)
+        } catch {
+            closeOwnedDescriptor(operation: .initializationRootClose)
+            throw error
+        }
+    }
+
     private func closeOwnedDescriptor(operation: POSIXDirectoryLockDiagnosticOperation) {
         guard descriptorStorage >= 0 else { return }
         let owned = descriptorStorage
