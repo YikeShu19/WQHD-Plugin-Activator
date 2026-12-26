@@ -11,6 +11,31 @@ public enum ArchiveTreeNodeKind: String, Codable, Equatable, Sendable {
     case archiveMember
 }
 
+public enum ArchiveFileClassificationKind: String, Codable, Equatable, Sendable {
+    case dynamicLibraryCandidate
+    case propertyListCandidate
+    case scriptCandidate
+    case nestedArchiveCandidate
+    case unknown
+}
+
+public enum ArchiveFileClassificationBasis: String, Codable, Equatable, Sendable {
+    case pathExtension
+    case contentMagic
+}
+
+public struct ArchiveFileClassification: Codable, Equatable, Sendable {
+    public let kind: ArchiveFileClassificationKind
+    public let basis: ArchiveFileClassificationBasis
+    public let observedValue: String
+
+    public init(kind: ArchiveFileClassificationKind, basis: ArchiveFileClassificationBasis, observedValue: String) {
+        self.kind = kind
+        self.basis = basis
+        self.observedValue = observedValue
+    }
+}
+
 public struct ArchiveTreeNode: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let path: String
@@ -22,10 +47,12 @@ public struct ArchiveTreeNode: Codable, Equatable, Identifiable, Sendable {
     public let uncompressedByteCount: Int?
     public let compressionMethod: Int?
     public let isEncrypted: Bool?
+    public let fileClassification: ArchiveFileClassification?
 
     public init(id: String, path: String, parentPath: String?, kind: ArchiveTreeNodeKind,
                 isImplicit: Bool, sourceIndex: Int?, compressedByteCount: Int?,
-                uncompressedByteCount: Int?, compressionMethod: Int?, isEncrypted: Bool?) {
+                uncompressedByteCount: Int?, compressionMethod: Int?, isEncrypted: Bool?,
+                fileClassification: ArchiveFileClassification? = nil) {
         self.id = id
         self.path = path
         self.parentPath = parentPath
@@ -36,6 +63,7 @@ public struct ArchiveTreeNode: Codable, Equatable, Identifiable, Sendable {
         self.uncompressedByteCount = uncompressedByteCount
         self.compressionMethod = compressionMethod
         self.isEncrypted = isEncrypted
+        self.fileClassification = fileClassification
     }
 }
 
@@ -56,8 +84,8 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
         self.format = format
         self.nodes = nodes
         self.scopeDescription = format == .zip
-            ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容。"
-            : "仅列出ar外层成员与长度；未解包control/data归档或执行任何脚本。"
+            ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容；文件类型仅依据路径后缀推断。"
+            : "仅列出ar外层成员与长度；未读取成员内容；文件类型仅依据成员名称后缀推断，未解包control/data归档或执行脚本。"
         try validate()
     }
 
@@ -66,8 +94,8 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
             throw StaticInspectionError.malformed("归档树Schema版本无效或节点数量超过上限")
         }
         let expectedScope = format == .zip
-            ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容。"
-            : "仅列出ar外层成员与长度；未解包control/data归档或执行任何脚本。"
+            ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容；文件类型仅依据路径后缀推断。"
+            : "仅列出ar外层成员与长度；未读取成员内容；文件类型仅依据成员名称后缀推断，未解包control/data归档或执行脚本。"
         guard scopeDescription == expectedScope else {
             throw StaticInspectionError.malformed("归档树范围说明无效")
         }
@@ -90,6 +118,14 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
             if let sourceIndex = node.sourceIndex, sourceIndex < 0 {
                 throw StaticInspectionError.malformed("归档树来源顺序索引无效")
             }
+            if let classification = node.fileClassification {
+                guard node.kind != .directory,
+                      classification.basis == .pathExtension,
+                      classification.observedValue.utf8.count <= 32,
+                      !classification.observedValue.contains("/") else {
+                    throw StaticInspectionError.malformed("归档文件类型分类证据无效")
+                }
+            }
             if format == .zip {
                 let components = node.path.split(separator: "/", omittingEmptySubsequences: false)
                 guard components.count <= Self.maximumDepth,
@@ -104,7 +140,8 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
                 switch node.kind {
                 case .directory:
                     guard node.compressedByteCount == nil, node.uncompressedByteCount == nil,
-                          node.compressionMethod == nil, node.isEncrypted == nil else {
+                          node.compressionMethod == nil, node.isEncrypted == nil,
+                          node.fileClassification == nil else {
                         throw StaticInspectionError.malformed("ZIP目录节点不应携带文件压缩元数据")
                     }
                     directories.insert(node.path)
@@ -196,7 +233,8 @@ enum ArchiveTreeBuilder {
                         kind: .file, isImplicit: false, sourceIndex: entry.sourceIndex,
                         compressedByteCount: entry.compressedByteCount,
                         uncompressedByteCount: entry.uncompressedByteCount,
-                        compressionMethod: entry.compressionMethod, isEncrypted: entry.isEncrypted
+                        compressionMethod: entry.compressionMethod, isEncrypted: entry.isEncrypted,
+                        fileClassification: Self.classify(path: path)
                     )
                     indexes[path] = nodes.count
                     nodes.append(node)
@@ -215,9 +253,28 @@ enum ArchiveTreeBuilder {
                 id: "ar:\(member.name)", path: member.name, parentPath: nil,
                 kind: .archiveMember, isImplicit: false, sourceIndex: index,
                 compressedByteCount: nil, uncompressedByteCount: member.byteCount,
-                compressionMethod: nil, isEncrypted: nil
+                compressionMethod: nil, isEncrypted: nil,
+                fileClassification: Self.classify(path: member.name)
             )
         }
         return try ArchiveTree(format: .ar, nodes: nodes)
+    }
+
+    private static func classify(path: String) -> ArchiveFileClassification {
+        let suffix = (path as NSString).pathExtension.lowercased()
+        let kind: ArchiveFileClassificationKind
+        switch suffix {
+        case "dylib", "so", "tbd":
+            kind = .dynamicLibraryCandidate
+        case "plist":
+            kind = .propertyListCandidate
+        case "sh", "bash", "zsh", "py", "js", "lua", "pl":
+            kind = .scriptCandidate
+        case "zip", "ipa", "deb", "tar", "gz", "xz", "bz2", "7z":
+            kind = .nestedArchiveCandidate
+        default:
+            kind = .unknown
+        }
+        return ArchiveFileClassification(kind: kind, basis: .pathExtension, observedValue: suffix)
     }
 }

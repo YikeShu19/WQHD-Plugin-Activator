@@ -926,6 +926,10 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertEqual(dylib.compressedByteCount, 0)
         XCTAssertEqual(dylib.uncompressedByteCount, 0)
         XCTAssertEqual(dylib.isEncrypted, false)
+        XCTAssertEqual(dylib.fileClassification?.kind, .dynamicLibraryCandidate)
+        XCTAssertEqual(dylib.fileClassification?.basis, .pathExtension)
+        XCTAssertEqual(dylib.fileClassification?.observedValue, "dylib")
+        XCTAssertTrue(tree.scopeDescription.contains("仅依据路径后缀推断"))
         XCTAssertTrue(tree.scopeDescription.contains("未解压"))
     }
 
@@ -967,6 +971,10 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertEqual(tree.nodes.map(\.path), ["debian-binary", "control.tar.xz", "data.tar.xz"])
         XCTAssertTrue(tree.nodes.allSatisfy { $0.kind == .archiveMember && $0.parentPath == nil })
         XCTAssertEqual(tree.nodes[1].uncompressedByteCount, 4)
+        XCTAssertEqual(tree.nodes[1].fileClassification?.kind, .nestedArchiveCandidate)
+        XCTAssertEqual(tree.nodes[1].fileClassification?.basis, .pathExtension)
+        XCTAssertEqual(tree.nodes[1].fileClassification?.observedValue, "xz")
+        XCTAssertTrue(tree.scopeDescription.contains("未读取成员内容"))
         XCTAssertTrue(tree.scopeDescription.contains("未解包"))
     }
 
@@ -978,6 +986,17 @@ final class StaticInspectorTests: XCTestCase {
         let decoded = try InspectionReport.decodeValidatedJSON(encoded)
         XCTAssertEqual(decoded.archiveTree, report.archiveTree)
         XCTAssertEqual(try encoder.encode(decoded), encoded)
+    }
+
+    func testArchiveTreeLegacyNodeWithoutFileClassificationStillDecodes() throws {
+        let json = """
+        {"schemaVersion":1,"format":"zip","scopeDescription":"仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容。","nodes":[
+          {"id":"zip:Payload","path":"Payload","parentPath":null,"kind":"directory","isImplicit":true,"sourceIndex":null,"compressedByteCount":null,"uncompressedByteCount":null,"compressionMethod":null,"isEncrypted":null},
+          {"id":"zip:Payload/Legacy.dylib","path":"Payload/Legacy.dylib","parentPath":"Payload","kind":"file","isImplicit":false,"sourceIndex":0,"compressedByteCount":1,"uncompressedByteCount":1,"compressionMethod":0,"isEncrypted":false}
+        ]}
+        """
+        let legacy = try JSONDecoder().decode(ArchiveTree.self, from: Data(json.utf8))
+        XCTAssertNil(legacy.nodes.last?.fileClassification)
     }
 
 }
