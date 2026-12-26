@@ -48,6 +48,7 @@ public struct MachOSliceAnalysis: Codable, Equatable, Sendable {
 
 public struct MachOAnalysis: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
+    public static let maximumAggregateStringBytes = 4 * 1024 * 1024
     public let schemaVersion: Int
     public let format: MachOContainerFormat
     public let slices: [MachOSliceAnalysis]
@@ -66,6 +67,7 @@ public struct MachOAnalysis: Codable, Equatable, Sendable {
             throw StaticInspectionError.malformed("Mach-O结构化分析Schema或切片数量无效")
         }
         var architectures = Set<String>()
+        var aggregateStringBytes = 0
         for slice in slices {
             guard slice.loadCommandCount >= 0, slice.loadCommandCount <= 100_000,
                   slice.dependencies.count <= 64, slice.runtimeSearchPaths.count <= 64,
@@ -80,6 +82,15 @@ public struct MachOAnalysis: Codable, Equatable, Sendable {
             }
             guard architectures.insert("\(slice.cpuType):\(slice.cpuSubtype)").inserted else {
                 throw StaticInspectionError.malformed("Mach-O结构化分析包含重复架构声明")
+            }
+            let strings = slice.dependencies.flatMap { [$0.loadCommand, $0.installName] } +
+                slice.runtimeSearchPaths + slice.symbols
+            for value in strings {
+                let total = aggregateStringBytes.addingReportingOverflow(value.utf8.count)
+                guard !total.overflow, total.partialValue <= Self.maximumAggregateStringBytes else {
+                    throw StaticInspectionError.malformed("Mach-O结构化分析累计字符串超过资源预算")
+                }
+                aggregateStringBytes = total.partialValue
             }
         }
     }

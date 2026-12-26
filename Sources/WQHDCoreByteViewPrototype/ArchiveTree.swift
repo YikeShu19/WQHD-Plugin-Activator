@@ -34,6 +34,24 @@ public struct ArchiveFileClassification: Codable, Equatable, Sendable {
         self.basis = basis
         self.observedValue = observedValue
     }
+
+    public static func inferFromPathExtension(_ path: String) -> ArchiveFileClassification {
+        let suffix = (path as NSString).pathExtension.lowercased()
+        let kind: ArchiveFileClassificationKind
+        switch suffix {
+        case "dylib", "so", "tbd":
+            kind = .dynamicLibraryCandidate
+        case "plist":
+            kind = .propertyListCandidate
+        case "sh", "bash", "zsh", "py", "js", "lua", "pl":
+            kind = .scriptCandidate
+        case "zip", "ipa", "deb", "tar", "gz", "xz", "bz2", "7z":
+            kind = .nestedArchiveCandidate
+        default:
+            kind = .unknown
+        }
+        return ArchiveFileClassification(kind: kind, basis: .pathExtension, observedValue: suffix)
+    }
 }
 
 public struct ArchiveTreeNode: Codable, Equatable, Identifiable, Sendable {
@@ -112,7 +130,8 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
                   node.id == "\(format.rawValue):\(node.path)" else {
                 throw StaticInspectionError.malformed("归档树路径、节点ID无效或存在重复路径")
             }
-            let addedBytes = node.path.utf8.count + node.id.utf8.count + (node.parentPath?.utf8.count ?? 0)
+            let addedBytes = node.path.utf8.count + node.id.utf8.count +
+                (node.parentPath?.utf8.count ?? 0) + (node.fileClassification?.observedValue.utf8.count ?? 0)
             let total = aggregatePathBytes.addingReportingOverflow(addedBytes)
             guard !total.overflow, total.partialValue <= Self.maximumAggregatePathBytes else {
                 throw StaticInspectionError.malformed("归档树累计路径文本超过资源预算")
@@ -125,7 +144,8 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
                 guard node.kind != .directory,
                       classification.basis == .pathExtension,
                       classification.observedValue.utf8.count <= 32,
-                      !classification.observedValue.contains("/") else {
+                      !classification.observedValue.contains("/"),
+                      classification == ArchiveFileClassification.inferFromPathExtension(node.path) else {
                     throw StaticInspectionError.malformed("归档文件类型分类证据无效")
                 }
             }
@@ -264,20 +284,6 @@ enum ArchiveTreeBuilder {
     }
 
     private static func classify(path: String) -> ArchiveFileClassification {
-        let suffix = (path as NSString).pathExtension.lowercased()
-        let kind: ArchiveFileClassificationKind
-        switch suffix {
-        case "dylib", "so", "tbd":
-            kind = .dynamicLibraryCandidate
-        case "plist":
-            kind = .propertyListCandidate
-        case "sh", "bash", "zsh", "py", "js", "lua", "pl":
-            kind = .scriptCandidate
-        case "zip", "ipa", "deb", "tar", "gz", "xz", "bz2", "7z":
-            kind = .nestedArchiveCandidate
-        default:
-            kind = .unknown
-        }
-        return ArchiveFileClassification(kind: kind, basis: .pathExtension, observedValue: suffix)
+        ArchiveFileClassification.inferFromPathExtension(path)
     }
 }
