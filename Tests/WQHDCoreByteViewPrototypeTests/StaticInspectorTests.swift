@@ -1026,8 +1026,11 @@ final class StaticInspectorTests: XCTestCase {
         let data = try JSONEncoder().encode(report)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         object.removeValue(forKey: "machOAnalysis")
+        object.removeValue(forKey: "evidenceIndex")
         let legacy = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        XCTAssertNil(try InspectionReport.decodeValidatedJSON(legacy).machOAnalysis)
+        let decoded = try InspectionReport.decodeValidatedJSON(legacy)
+        XCTAssertNil(decoded.machOAnalysis)
+        XCTAssertNil(decoded.evidenceIndex)
     }
 
     func testEvidenceIndexLocatesArchivePathExtensionAndPreservesUncertainty() throws {

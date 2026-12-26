@@ -210,12 +210,14 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                         throw StaticInspectionError.malformed("证据索引引用不存在的归档条目")
                     }
                     if reference.basis == .archivePathExtension {
-                        guard node.fileClassification?.observedValue == reference.observedValue,
+                        guard reference.subject == "archive.fileClassification",
+                              node.fileClassification?.observedValue == reference.observedValue,
                               node.fileClassification?.basis == .pathExtension else {
                             throw StaticInspectionError.malformed("路径后缀证据与归档分类不一致")
                         }
                     } else {
-                        guard node.kind == .archiveMember && node.path == reference.observedValue else {
+                        guard reference.subject == "archive.memberName",
+                              node.kind == .archiveMember && node.path == reference.observedValue else {
                             throw StaticInspectionError.malformed("ar成员名称证据与来源不一致")
                         }
                     }
