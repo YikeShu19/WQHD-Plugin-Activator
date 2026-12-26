@@ -130,6 +130,14 @@ public struct InspectionReport: Codable, Equatable {
                 throw StaticInspectionError.malformed("报告归档树格式与文件类型不一致")
             }
         }
+        if let machOAnalysis {
+            try machOAnalysis.validate()
+            guard kind == .machO || kind == .universalMachO,
+                  (kind == .machO && machOAnalysis.format == .thin) ||
+                  (kind == .universalMachO && machOAnalysis.format == .universal) else {
+                throw StaticInspectionError.malformed("报告Mach-O结构化分析与文件类型不一致")
+            }
+        }
         guard Set(findings.map(\.id)).count == findings.count,
               findings.count == facts.count,
               zip(findings, facts).allSatisfy({ pair in
@@ -147,12 +155,13 @@ public struct InspectionReport: Codable, Equatable {
     public let findings: [InspectionFinding]
     public let evidenceLevel: String
     public let archiveTree: ArchiveTree?
+    public let machOAnalysis: MachOAnalysis?
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, fileName, byteCount, kind, facts, findings, evidenceLevel, archiveTree
+        case schemaVersion, fileName, byteCount, kind, facts, findings, evidenceLevel, archiveTree, machOAnalysis
     }
 
-    public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String, archiveTree: ArchiveTree? = nil) {
+    public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String, archiveTree: ArchiveTree? = nil, machOAnalysis: MachOAnalysis? = nil) {
         self.schemaVersion = Self.currentSchemaVersion
         self.fileName = String(fileName.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0)
@@ -162,6 +171,7 @@ public struct InspectionReport: Codable, Equatable {
         self.facts = facts
         self.evidenceLevel = evidenceLevel
         self.archiveTree = archiveTree
+        self.machOAnalysis = machOAnalysis
         self.findings = facts.enumerated().map { index, message in
             InspectionFinding(
                 id: String(format: "%@.observation.%03d", kind.code, index + 1),
@@ -182,6 +192,7 @@ public struct InspectionReport: Codable, Equatable {
         try container.encode(findings, forKey: .findings)
         try container.encode(evidenceLevel, forKey: .evidenceLevel)
         try container.encodeIfPresent(archiveTree, forKey: .archiveTree)
+        try container.encodeIfPresent(machOAnalysis, forKey: .machOAnalysis)
     }
 
     public var renderedText: String {
@@ -311,12 +322,17 @@ public struct StaticInspector: Sendable {
             let kind = Self.detectKind(bytes)
             let facts: [String]
             var archiveTree: ArchiveTree?
+            var machOAnalysis: MachOAnalysis?
 
             switch kind {
             case .machO:
-                facts = try inspectThinMachO(bytes)
+                let result = try inspectThinMachO(bytes)
+                facts = result.facts
+                machOAnalysis = try MachOAnalysis(format: .thin, slices: [result.analysis])
             case .universalMachO:
-                facts = try inspectUniversalMachO(bytes)
+                let result = try inspectUniversalMachO(bytes)
+                facts = result.facts
+                machOAnalysis = result.analysis
             case .arArchive:
                 let result = try inspectAR(bytes)
                 facts = result.facts
@@ -335,7 +351,8 @@ public struct StaticInspector: Sendable {
                 kind: kind,
                 facts: facts,
                 evidenceLevel: "E0",
-                archiveTree: archiveTree
+                archiveTree: archiveTree,
+                machOAnalysis: machOAnalysis
             )
         }
     }
@@ -422,7 +439,7 @@ public struct StaticInspector: Sendable {
     private func inspectMachOLoadCommands(
         _ b: ByteView, headerSize: Int, commandCount: Int, commandEnd: Int,
         littleEndian: Bool, is64Bit: Bool
-    ) throws -> [String] {
+    ) throws -> MachOLoadCommandSummary {
         let dylibCommands: [UInt32: String] = [
             0x0000000c: "LC_LOAD_DYLIB",
             0x0000000d: "LC_ID_DYLIB",
@@ -448,7 +465,7 @@ public struct StaticInspector: Sendable {
         var cursor = headerSize
         var commandNames: [String] = []
         var omittedCommandCount = 0
-        var dependencies: [String] = []
+        var dependencies: [MachODependency] = []
         var runtimePaths: [String] = []
         var symbolFacts: [String] = []
         var seenSymtab = false
@@ -489,7 +506,7 @@ public struct StaticInspector: Sendable {
                 }
                 let value = try readCString(b, start: cursor + nameOffset, limit: commandRangeEnd, label: dylibName)
                 if dependencies.count < maximumRenderedDependencies {
-                    dependencies.append("\(dylibName)：\(value)")
+                    dependencies.append(MachODependency(loadCommand: dylibName, installName: value))
                 }
             } else if command == 0x8000001c {
                 guard size >= 12 else { throw StaticInspectionError.malformed("LC_RPATH结构长度不足") }
@@ -507,7 +524,7 @@ public struct StaticInspector: Sendable {
                 }
                 let value = try readCString(b, start: cursor + nameOffset, limit: commandRangeEnd, label: name)
                 if dependencies.count < maximumRenderedDependencies {
-                    dependencies.append("\(name)：\(value)")
+                    dependencies.append(MachODependency(loadCommand: name, installName: value))
                 }
             } else if command == 0x00000002 {
                 guard !seenSymtab else { throw StaticInspectionError.malformed("Mach-O包含重复LC_SYMTAB") }
@@ -564,14 +581,17 @@ public struct StaticInspector: Sendable {
         var facts = [
             "Load Commands识别：\(commandCount)条；\(commandSummary)。"
         ]
-        facts.append("动态库/动态链接器名称线索：\(dependencies.isEmpty ? "无" : dependencies.joined(separator: "；"))。")
+        facts.append("动态库/动态链接器名称线索：\(dependencies.isEmpty ? "无" : dependencies.map { "\($0.loadCommand)：\($0.installName)" }.joined(separator: "；"))。")
         facts.append("运行时搜索路径（LC_RPATH）：\(runtimePaths.isEmpty ? "无" : runtimePaths.joined(separator: "；"))。")
         facts.append("符号表线索：\(symbolFacts.isEmpty ? (seenSymtab ? "存在符号表，但未提取到可显示名称" : "无LC_SYMTAB") : symbolFacts.joined(separator: "、"))。")
         facts.append("符号名称最多展示\(maximumRenderedSymbols)项；仅读取受边界约束的符号字符串表，不执行二进制。")
-        return facts
+        return MachOLoadCommandSummary(
+            facts: facts, dependencies: dependencies,
+            runtimeSearchPaths: runtimePaths, symbols: symbolFacts
+        )
     }
 
-    private func inspectThinMachO(_ b: ByteView) throws -> [String] {
+    private func inspectThinMachO(_ b: ByteView) throws -> (facts: [String], analysis: MachOSliceAnalysis) {
         guard b.count >= 28 else { throw StaticInspectionError.truncated("Mach-O头部不足") }
         let littleEndian = b[0] == 0xce || b[0] == 0xcf
         let is64Bit = b[0] == 0xcf || b[3] == 0xcf
@@ -592,22 +612,27 @@ public struct StaticInspector: Sendable {
             throw StaticInspectionError.truncated("Load Commands区域超出文件边界")
         }
 
-        let commandFacts = try inspectMachOLoadCommands(
+        let commandSummary = try inspectMachOLoadCommands(
             b, headerSize: headerSize, commandCount: Int(commandCount),
             commandEnd: commandEnd, littleEndian: littleEndian, is64Bit: is64Bit
         )
-
-        return [
+        let analysis = MachOSliceAnalysis(
+            cpuType: cpu, cpuSubtype: subtype, fileType: fileType,
+            is64Bit: is64Bit, byteOrder: littleEndian ? .littleEndian : .bigEndian,
+            loadCommandCount: Int(commandCount), dependencies: commandSummary.dependencies,
+            runtimeSearchPaths: commandSummary.runtimeSearchPaths, symbols: commandSummary.symbols
+        )
+        return ([
             "位数：\(is64Bit ? 64 : 32)-bit",
             "字节序：\(littleEndian ? "Little Endian" : "Big Endian")",
             String(format: "CPU类型：0x%08X", cpu),
             String(format: "CPU子类型：0x%08X", subtype),
             String(format: "文件类型：0x%08X", fileType)
-        ] + commandFacts
+        ] + commandSummary.facts, analysis)
     }
 
 
-    private func inspectUniversalMachO(_ b: ByteView) throws -> [String] {
+    private func inspectUniversalMachO(_ b: ByteView) throws -> (facts: [String], analysis: MachOAnalysis) {
         guard b.count >= 8 else { throw StaticInspectionError.truncated("Universal Mach-O头部不足") }
         let magic = Array(b.prefix(4))
         let isLittle = magic == [0xbe, 0xba, 0xfe, 0xca] || magic == [0xbf, 0xba, 0xfe, 0xca]
@@ -685,12 +710,15 @@ public struct StaticInspector: Sendable {
         }
         // Validate every slice only after all ranges are proven disjoint. This prevents
         // hostile fat tables from making the same large byte range be copied repeatedly.
+        var sliceAnalyses: [MachOSliceAnalysis] = []
         for slice in slices {
-            _ = try inspectThinMachO(b[slice.start..<slice.end])
+            let result = try inspectThinMachO(b[slice.start..<slice.end])
+            sliceAnalyses.append(result.analysis)
         }
-        return ["架构切片数量：\(count)"] + slices.map {
+        let facts = ["架构切片数量：\(count)"] + slices.map {
             "\($0.name)：CPU \(String(format: "0x%08X", $0.cpu))，子类型\(String(format: "0x%08X", $0.subtype))，偏移\($0.start)，长度\($0.end - $0.start)，对齐指数\($0.align)"
         } + ["已验证架构表、切片范围、CPU一致性、对齐与非重叠；未加载或执行切片。"]
+        return (facts, try MachOAnalysis(format: .universal, slices: sliceAnalyses))
     }
 
     

@@ -676,6 +676,12 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertTrue(facts.contains("LC_LOAD_WEAK_DYLIB"))
         XCTAssertTrue(facts.contains("LC_RPATH"))
         XCTAssertTrue(facts.contains("@executable_path/Frameworks"))
+        let analysis = try XCTUnwrap(report.machOAnalysis)
+        XCTAssertEqual(analysis.format, .thin)
+        XCTAssertEqual(analysis.slices.count, 1)
+        XCTAssertEqual(analysis.slices[0].dependencies.first?.loadCommand, "LC_LOAD_DYLIB")
+        XCTAssertEqual(analysis.slices[0].dependencies.first?.installName, "@rpath/Frameworks/Example.framework/Example")
+        XCTAssertEqual(analysis.slices[0].runtimeSearchPaths, ["@executable_path/Frameworks"])
     }
 
     func testExtractsBoundedSymbolNameFromLC_SYMTAB() throws {
@@ -685,6 +691,7 @@ final class StaticInspectorTests: XCTestCase {
         )
         XCTAssertTrue(report.facts.joined().contains("_WQHDProbeEntry"))
         XCTAssertTrue(report.facts.joined().contains("符号表线索"))
+        XCTAssertEqual(report.machOAnalysis?.slices.first?.symbols, ["_WQHDProbeEntry"])
     }
 
     func testRejectsInvalidDylibNameOffset() {
@@ -851,6 +858,10 @@ final class StaticInspectorTests: XCTestCase {
         let fat = try StaticInspector().inspect(data: Data(fatBytes), fileName: "fat")
         XCTAssertEqual(fat.kind, .universalMachO)
         XCTAssertTrue(fat.renderedText.contains("架构切片数量：1"))
+        XCTAssertEqual(fat.machOAnalysis?.format, .universal)
+        XCTAssertEqual(fat.machOAnalysis?.slices.count, 1)
+        XCTAssertEqual(fat.machOAnalysis?.slices.first?.cpuType, 0x0100000c)
+        XCTAssertEqual(fat.machOAnalysis?.slices.first?.is64Bit, true)
     }
 
     func testRejectsOversizedReportJSONBeforeDecoding() {
@@ -997,6 +1008,25 @@ final class StaticInspectorTests: XCTestCase {
         """
         let legacy = try JSONDecoder().decode(ArchiveTree.self, from: Data(json.utf8))
         XCTAssertNil(legacy.nodes.last?.fileClassification)
+    }
+
+    func testMachOAnalysisIsIncludedInValidatedJSONRoundTrip() throws {
+        let report = try StaticInspector().inspect(
+            data: Data(makeSymbolTableMachO64(symbolName: "_StructuredEntry")), fileName: "structured.dylib"
+        )
+        let encoded = try JSONEncoder().encode(report)
+        let decoded = try InspectionReport.decodeValidatedJSON(encoded)
+        XCTAssertEqual(decoded.machOAnalysis, report.machOAnalysis)
+        XCTAssertEqual(decoded.machOAnalysis?.slices.first?.symbols, ["_StructuredEntry"])
+    }
+
+    func testLegacyReportWithoutMachOAnalysisStillDecodes() throws {
+        let report = try StaticInspector().inspect(data: Data([0, 1, 2]), fileName: "legacy.bin")
+        let data = try JSONEncoder().encode(report)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "machOAnalysis")
+        let legacy = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        XCTAssertNil(try InspectionReport.decodeValidatedJSON(legacy).machOAnalysis)
     }
 
 }

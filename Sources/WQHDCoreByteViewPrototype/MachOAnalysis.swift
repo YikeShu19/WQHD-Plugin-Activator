@@ -1,0 +1,93 @@
+import Foundation
+
+public enum MachOContainerFormat: String, Codable, Equatable, Sendable {
+    case thin
+    case universal
+}
+
+public enum MachOByteOrder: String, Codable, Equatable, Sendable {
+    case littleEndian
+    case bigEndian
+}
+
+public struct MachODependency: Codable, Equatable, Sendable {
+    public let loadCommand: String
+    public let installName: String
+
+    public init(loadCommand: String, installName: String) {
+        self.loadCommand = loadCommand
+        self.installName = installName
+    }
+}
+
+public struct MachOSliceAnalysis: Codable, Equatable, Sendable {
+    public let cpuType: UInt32
+    public let cpuSubtype: UInt32
+    public let fileType: UInt32
+    public let is64Bit: Bool
+    public let byteOrder: MachOByteOrder
+    public let loadCommandCount: Int
+    public let dependencies: [MachODependency]
+    public let runtimeSearchPaths: [String]
+    public let symbols: [String]
+
+    public init(cpuType: UInt32, cpuSubtype: UInt32, fileType: UInt32, is64Bit: Bool,
+                byteOrder: MachOByteOrder, loadCommandCount: Int,
+                dependencies: [MachODependency], runtimeSearchPaths: [String], symbols: [String]) {
+        self.cpuType = cpuType
+        self.cpuSubtype = cpuSubtype
+        self.fileType = fileType
+        self.is64Bit = is64Bit
+        self.byteOrder = byteOrder
+        self.loadCommandCount = loadCommandCount
+        self.dependencies = dependencies
+        self.runtimeSearchPaths = runtimeSearchPaths
+        self.symbols = symbols
+    }
+}
+
+public struct MachOAnalysis: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+    public let schemaVersion: Int
+    public let format: MachOContainerFormat
+    public let slices: [MachOSliceAnalysis]
+
+    public init(format: MachOContainerFormat, slices: [MachOSliceAnalysis]) throws {
+        self.schemaVersion = Self.currentSchemaVersion
+        self.format = format
+        self.slices = slices
+        try validate()
+    }
+
+    public func validate() throws {
+        guard schemaVersion == Self.currentSchemaVersion,
+              !slices.isEmpty, slices.count <= 64,
+              (format == .thin && slices.count == 1) || format == .universal else {
+            throw StaticInspectionError.malformed("Mach-O结构化分析Schema或切片数量无效")
+        }
+        var architectures = Set<String>()
+        for slice in slices {
+            guard slice.loadCommandCount >= 0, slice.loadCommandCount <= 100_000,
+                  slice.dependencies.count <= 64, slice.runtimeSearchPaths.count <= 64,
+                  slice.symbols.count <= 64,
+                  slice.dependencies.allSatisfy({
+                      !$0.loadCommand.isEmpty && $0.loadCommand.utf8.count <= 64 &&
+                      !$0.installName.isEmpty && $0.installName.utf8.count <= 4096
+                  }),
+                  slice.runtimeSearchPaths.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 4096 }),
+                  slice.symbols.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 4096 }) else {
+                throw StaticInspectionError.malformed("Mach-O结构化分析字段超过资源上限或无效")
+            }
+            guard architectures.insert("\(slice.cpuType):\(slice.cpuSubtype)").inserted else {
+                throw StaticInspectionError.malformed("Mach-O结构化分析包含重复架构声明")
+            }
+        }
+    }
+}
+
+struct MachOLoadCommandSummary: Sendable {
+    let facts: [String]
+    let dependencies: [MachODependency]
+    let runtimeSearchPaths: [String]
+    let symbols: [String]
+}
