@@ -1008,6 +1008,7 @@ final class StaticInspectorTests: XCTestCase {
         """
         let legacy = try JSONDecoder().decode(ArchiveTree.self, from: Data(json.utf8))
         XCTAssertNil(legacy.nodes.last?.fileClassification)
+        XCTAssertNoThrow(try legacy.validate())
     }
 
     func testMachOAnalysisIsIncludedInValidatedJSONRoundTrip() throws {

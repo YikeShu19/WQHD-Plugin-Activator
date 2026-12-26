@@ -96,7 +96,10 @@ public struct ArchiveTree: Codable, Equatable, Sendable {
         let expectedScope = format == .zip
             ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容；文件类型仅依据路径后缀推断。"
             : "仅列出ar外层成员与长度；未读取成员内容；文件类型仅依据成员名称后缀推断，未解包control/data归档或执行脚本。"
-        guard scopeDescription == expectedScope else {
+        let legacyScope = format == .zip
+            ? "仅列出ZIP条目结构与中央目录元数据；未解压、未读取条目内容。"
+            : "仅列出ar外层成员与长度；未解包control/data归档或执行任何脚本。"
+        guard scopeDescription == expectedScope || scopeDescription == legacyScope else {
             throw StaticInspectionError.malformed("归档树范围说明无效")
         }
         var aggregatePathBytes = 0
