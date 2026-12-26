@@ -69,15 +69,22 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
     static func build(archiveTree: ArchiveTree?, machOAnalysis: MachOAnalysis?) -> InspectionEvidenceIndex {
         var references: [InspectionEvidenceReference] = []
         var omitted = 0
+        var aggregateStringBytes = 0
 
         func append(subject: String, basis: InspectionEvidenceBasis, observedValue: String,
                     limitation: String, location: InspectionEvidenceLocation) {
-            guard references.count < maximumReferenceCount else {
+            let identifier = String(format: "evidence.%04d", references.count + 1)
+            let addedBytes = identifier.utf8.count + subject.utf8.count + observedValue.utf8.count +
+                limitation.utf8.count + (location.archivePath?.utf8.count ?? 0)
+            let total = aggregateStringBytes.addingReportingOverflow(addedBytes)
+            guard references.count < maximumReferenceCount, !total.overflow,
+                  total.partialValue <= maximumAggregateStringBytes else {
                 omitted += 1
                 return
             }
+            aggregateStringBytes = total.partialValue
             references.append(InspectionEvidenceReference(
-                id: String(format: "evidence.%04d", references.count + 1),
+                id: identifier,
                 subject: subject,
                 basis: basis,
                 observedValue: observedValue,
