@@ -1083,4 +1083,26 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertThrowsError(try tampered.validate(archiveTree: report.archiveTree, machOAnalysis: report.machOAnalysis))
     }
 
+    func testEvidenceIndexCapsReferencesAndCountsOmissions() throws {
+        let slices = (0..<64).map { index in
+            MachOSliceAnalysis(
+                cpuType: UInt32(index + 1),
+                cpuSubtype: 0,
+                fileType: 6,
+                is64Bit: true,
+                byteOrder: .littleEndian,
+                loadCommandCount: 0,
+                dependencies: [],
+                runtimeSearchPaths: [],
+                symbols: (0..<64).map { "_symbol_\(index)_\($0)" }
+            )
+        }
+        let analysis = try MachOAnalysis(format: .universal, slices: slices)
+        let index = InspectionEvidenceIndex.build(archiveTree: nil, machOAnalysis: analysis)
+        XCTAssertEqual(index.references.count, InspectionEvidenceIndex.maximumReferenceCount)
+        XCTAssertGreaterThan(index.omittedReferenceCount, 0)
+        XCTAssertNoThrow(try index.validate(archiveTree: nil, machOAnalysis: analysis))
+    }
+
+
 }

@@ -59,11 +59,19 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
     public let references: [InspectionEvidenceReference]
     public let omittedReferenceCount: Int
 
-    public init(references: [InspectionEvidenceReference], omittedReferenceCount: Int = 0) throws {
+    private init(uncheckedReferences references: [InspectionEvidenceReference], omittedReferenceCount: Int) {
         self.schemaVersion = Self.currentSchemaVersion
         self.references = references
         self.omittedReferenceCount = omittedReferenceCount
+    }
+
+    public init(references: [InspectionEvidenceReference], omittedReferenceCount: Int = 0) throws {
+        self.init(uncheckedReferences: references, omittedReferenceCount: omittedReferenceCount)
         try validate(archiveTree: nil, machOAnalysis: nil, validateSources: false)
+    }
+
+    private static func headerValue(_ slice: MachOSliceAnalysis) -> String {
+        "cpuType=\(slice.cpuType);cpuSubtype=\(slice.cpuSubtype);fileType=\(slice.fileType);bits=\(slice.is64Bit ? 64 : 32);byteOrder=\(slice.byteOrder.rawValue);loadCommands=\(slice.loadCommandCount)"
     }
 
     static func build(archiveTree: ArchiveTree?, machOAnalysis: MachOAnalysis?) -> InspectionEvidenceIndex {
@@ -118,11 +126,10 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
 
         if let machOAnalysis {
             for (sliceIndex, slice) in machOAnalysis.slices.enumerated() {
-                let headerValue = "cpuType=\(slice.cpuType);cpuSubtype=\(slice.cpuSubtype);fileType=\(slice.fileType);bits=\(slice.is64Bit ? 64 : 32);byteOrder=\(slice.byteOrder.rawValue);loadCommands=\(slice.loadCommandCount)"
                 append(
                     subject: "machO.sliceHeader",
                     basis: .machOHeader,
-                    observedValue: headerValue,
+                    observedValue: Self.headerValue(slice),
                     limitation: "仅为静态Mach-O头部与切片元数据；不证明目标进程加载或执行该切片。",
                     location: InspectionEvidenceLocation(sliceIndex: sliceIndex)
                 )
@@ -155,7 +162,7 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                 }
             }
         }
-        return try! InspectionEvidenceIndex(references: references, omittedReferenceCount: omitted)
+        return InspectionEvidenceIndex(uncheckedReferences: references, omittedReferenceCount: omitted)
     }
 
     public func validate(archiveTree: ArchiveTree?, machOAnalysis: MachOAnalysis?) throws {
@@ -176,7 +183,8 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
             guard !reference.id.isEmpty, reference.id.utf8.count <= 64,
                   !reference.subject.isEmpty, reference.subject.utf8.count <= 128,
                   !reference.observedValue.isEmpty, reference.observedValue.utf8.count <= 4096,
-                  !reference.limitation.isEmpty, reference.limitation.utf8.count <= 512 else {
+                  !reference.limitation.isEmpty, reference.limitation.utf8.count <= 512,
+                  (location.archivePath?.utf8.count ?? 0) <= 4096 else {
                 throw StaticInspectionError.malformed("证据索引字符串字段无效或超过上限")
             }
             let bytes = reference.id.utf8.count + reference.subject.utf8.count +
@@ -219,8 +227,10 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                     throw StaticInspectionError.malformed("Mach-O头部证据来源定位无效")
                 }
                 if validateSources {
-                    guard let analysis = machOAnalysis, analysis.slices.indices.contains(sliceIndex) else {
-                        throw StaticInspectionError.malformed("Mach-O头部证据引用不存在的切片")
+                    guard let analysis = machOAnalysis, analysis.slices.indices.contains(sliceIndex),
+                          reference.subject == "machO.sliceHeader",
+                          reference.observedValue == Self.headerValue(analysis.slices[sliceIndex]) else {
+                        throw StaticInspectionError.malformed("Mach-O头部证据与结构化切片不一致")
                     }
                 }
             case .machOLoadCommand, .machORuntimeSearchPath, .machOSymbolTable:
@@ -237,10 +247,19 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                     let sourceValue: String?
                     switch reference.basis {
                     case .machOLoadCommand:
+                        guard reference.subject == "machO.dependency" else {
+                            throw StaticInspectionError.malformed("Mach-O依赖证据主题无效")
+                        }
                         sourceValue = slice.dependencies.indices.contains(recordIndex) ? slice.dependencies[recordIndex].installName : nil
                     case .machORuntimeSearchPath:
+                        guard reference.subject == "machO.runtimeSearchPath" else {
+                            throw StaticInspectionError.malformed("Mach-O RPATH证据主题无效")
+                        }
                         sourceValue = slice.runtimeSearchPaths.indices.contains(recordIndex) ? slice.runtimeSearchPaths[recordIndex] : nil
                     case .machOSymbolTable:
+                        guard reference.subject == "machO.symbol" else {
+                            throw StaticInspectionError.malformed("Mach-O符号证据主题无效")
+                        }
                         sourceValue = slice.symbols.indices.contains(recordIndex) ? slice.symbols[recordIndex] : nil
                     default:
                         sourceValue = nil
