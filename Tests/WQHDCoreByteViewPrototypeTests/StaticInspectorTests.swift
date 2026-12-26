@@ -1030,4 +1030,57 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertNil(try InspectionReport.decodeValidatedJSON(legacy).machOAnalysis)
     }
 
+    func testEvidenceIndexLocatesArchivePathExtensionAndPreservesUncertainty() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(), fileName: "evidence.zip")
+        let reference = try XCTUnwrap(report.evidenceIndex?.references.first(where: {
+            $0.basis == .archivePathExtension
+        }))
+        XCTAssertEqual(reference.subject, "archive.fileClassification")
+        XCTAssertEqual(reference.observedValue, "dylib")
+        XCTAssertEqual(reference.location.archivePath, "Payload/Test.dylib")
+        XCTAssertEqual(reference.location.archiveSourceIndex, 0)
+        XCTAssertEqual(reference.level, .e0)
+        XCTAssertTrue(reference.limitation.contains("未读取条目内容"))
+        XCTAssertNoThrow(try report.evidenceIndex?.validate(archiveTree: report.archiveTree, machOAnalysis: report.machOAnalysis))
+    }
+
+    func testEvidenceIndexLocatesMachODependencyBySliceAndRecord() throws {
+        let bytes = makeMachO64(commands: [
+            makeDylibCommand(0x0000000c, path: "@rpath/libEvidence.dylib")
+        ])
+        let report = try StaticInspector().inspect(data: Data(bytes), fileName: "evidence.dylib")
+        let reference = try XCTUnwrap(report.evidenceIndex?.references.first(where: {
+            $0.basis == .machOLoadCommand
+        }))
+        XCTAssertEqual(reference.subject, "machO.dependency")
+        XCTAssertEqual(reference.observedValue, "@rpath/libEvidence.dylib")
+        XCTAssertEqual(reference.location.sliceIndex, 0)
+        XCTAssertEqual(reference.location.recordIndex, 0)
+        XCTAssertTrue(reference.limitation.contains("不证明"))
+        XCTAssertNoThrow(try report.evidenceIndex?.validate(archiveTree: report.archiveTree, machOAnalysis: report.machOAnalysis))
+    }
+
+    func testEvidenceIndexRoundTripsAndRejectsMismatchedSource() throws {
+        let report = try StaticInspector().inspect(data: makeZIP(), fileName: "evidence-roundtrip.zip")
+        let encoded = try JSONEncoder().encode(report)
+        let decoded = try InspectionReport.decodeValidatedJSON(encoded)
+        XCTAssertEqual(decoded.evidenceIndex, report.evidenceIndex)
+
+        let original = try XCTUnwrap(report.evidenceIndex)
+        let changedReference = InspectionEvidenceReference(
+            id: original.references[0].id,
+            subject: original.references[0].subject,
+            basis: original.references[0].basis,
+            level: original.references[0].level,
+            observedValue: "plist",
+            limitation: original.references[0].limitation,
+            location: original.references[0].location
+        )
+        let tampered = try InspectionEvidenceIndex(
+            references: [changedReference],
+            omittedReferenceCount: original.omittedReferenceCount
+        )
+        XCTAssertThrowsError(try tampered.validate(archiveTree: report.archiveTree, machOAnalysis: report.machOAnalysis))
+    }
+
 }
