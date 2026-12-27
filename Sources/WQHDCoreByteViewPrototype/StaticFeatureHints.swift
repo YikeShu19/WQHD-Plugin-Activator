@@ -78,7 +78,7 @@ public struct StaticFeatureHintIndex: Codable, Equatable, Sendable {
                 let basis: StaticFeatureHintBasis = rule.basis == .machOLoadCommand ? .dependency :
                     (rule.basis == .machOSymbolTable ? .symbol : .stringLiteral)
                 result.append(StaticFeatureHint(
-                    id: "hint.\(result.count + 1)", domain: rule.domain, ruleID: rule.id, basis: basis,
+                    id: "hint.\(rule.id).\(reference.id)", domain: rule.domain, ruleID: rule.id, basis: basis,
                     evidenceReferenceIDs: [reference.id], observedSummary: reference.observedValue,
                     limitation: reference.limitation
                 ))
@@ -89,7 +89,7 @@ public struct StaticFeatureHintIndex: Codable, Equatable, Sendable {
 
     public func validate(evidenceIndex: InspectionEvidenceIndex?) throws {
         let allowedRules = Set(Self.rules.map(\.id))
-        let availableReferences = Set(evidenceIndex?.references.map(\.id) ?? [])
+        let referenceMap = Dictionary(uniqueKeysWithValues: (evidenceIndex?.references ?? []).map { ($0.id, $0) })
         guard schemaVersion == Self.currentSchemaVersion, hints.count <= Self.maximumHintCount,
               omittedHintCount >= 0, omittedHintCount <= 100_000,
               Set(hints.map(\.id)).count == hints.count else {
@@ -100,14 +100,26 @@ public struct StaticFeatureHintIndex: Codable, Equatable, Sendable {
             let bytes = hint.id.utf8.count + hint.ruleID.utf8.count + hint.observedSummary.utf8.count +
                 hint.limitation.utf8.count + hint.evidenceReferenceIDs.reduce(0) { $0 + $1.utf8.count }
             let total = aggregate.addingReportingOverflow(bytes)
+            guard let rule = Self.rules.first(where: { $0.id == hint.ruleID }) else {
+                throw StaticInspectionError.malformed("静态功能线索规则ID未知")
+            }
+            let expectedBasis: StaticFeatureHintBasis = rule.basis == .machOLoadCommand ? .dependency :
+                (rule.basis == .machOSymbolTable ? .symbol : .stringLiteral)
             guard !total.overflow, total.partialValue <= Self.maximumAggregateStringBytes,
                   !hint.id.isEmpty, hint.id.utf8.count <= 128, allowedRules.contains(hint.ruleID),
+                  hint.domain == rule.domain, hint.basis == expectedBasis,
                   !hint.evidenceReferenceIDs.isEmpty, hint.evidenceReferenceIDs.count <= 32,
-                  hint.evidenceReferenceIDs.allSatisfy({ availableReferences.contains($0) }),
+                  hint.evidenceReferenceIDs.allSatisfy({ referenceMap[$0] != nil }),
+                  hint.evidenceReferenceIDs.allSatisfy({ id in
+                      guard let reference = referenceMap[id] else { return false }
+                      return reference.basis == rule.basis &&
+                          rule.matches.contains(where: { reference.observedValue.localizedCaseInsensitiveContains($0) }) &&
+                          reference.observedValue == hint.observedSummary && reference.limitation == hint.limitation
+                  }),
                   !hint.observedSummary.isEmpty, hint.observedSummary.utf8.count <= 4096,
                   !hint.limitation.isEmpty, hint.limitation.utf8.count <= 512,
                   hint.level == .e0 else {
-                throw StaticInspectionError.malformed("静态功能线索包含伪造规则、无效证据引用或超出资源限制")
+                throw StaticInspectionError.malformed("静态功能线索与规则、证据引用不一致或超过资源限制")
             }
             aggregate = total.partialValue
         }

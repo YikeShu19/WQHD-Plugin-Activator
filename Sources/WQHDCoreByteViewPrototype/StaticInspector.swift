@@ -576,6 +576,11 @@ public struct StaticInspector: Sendable {
                         throw StaticInspectionError.malformed("__cstring区段超过1MiB安全上限")
                     }
                     let sectionLength = Int(sectionSizeValue)
+                    let sectionBudget = aggregateCStringSectionBytes.addingReportingOverflow(sectionLength)
+                    guard !sectionBudget.overflow, sectionBudget.partialValue <= 4 * 1024 * 1024 else {
+                        throw StaticInspectionError.malformed("__cstring区段累计范围超过4MiB安全预算")
+                    }
+                    aggregateCStringSectionBytes = sectionBudget.partialValue
                     let sectionEnd = try checkedEnd(sectionOffset, sectionLength, label: "__cstring区段")
                     guard sectionOffset >= commandEnd, sectionEnd <= b.count else {
                         throw StaticInspectionError.truncated("__cstring区段越过当前Mach-O切片或Load Commands区域")

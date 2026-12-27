@@ -48,7 +48,7 @@ final class StaticInspectorTests: XCTestCase {
         put64LE(0, into: &bytes); put64LE(UInt64(184 + payload.count), into: &bytes)
         put64LE(0, into: &bytes); put64LE(UInt64(184 + payload.count), into: &bytes)
         put32(7, into: &bytes); put32(5, into: &bytes); put32(1, into: &bytes); put32(0, into: &bytes)
-        bytes += Array("__cstring".utf8) + Array(repeating: 0, count: 8)
+        bytes += Array("__cstring".utf8) + Array(repeating: 0, count: 7)
         bytes += Array("__TEXT".utf8) + Array(repeating: 0, count: 10)
         put64LE(184, into: &bytes); put64LE(UInt64(payload.count), into: &bytes)
         put32(sectionOffset, into: &bytes); put32(0, into: &bytes)
@@ -1200,6 +1200,38 @@ final class StaticInspectorTests: XCTestCase {
         object.removeValue(forKey: "staticFeatureHints")
         let legacy = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         XCTAssertNoThrow(try InspectionReport.decodeValidatedJSON(legacy))
+    }
+
+    func testCStringNonUTF8IsSkippedAndCountedWithoutLossyReplacement() throws {
+        let report = try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: [0xff, 0xfe, 0, 65, 66, 0])),
+            fileName: "non-utf8"
+        )
+        let slice = try XCTUnwrap(report.machOAnalysis?.slices.first)
+        XCTAssertEqual(slice.stringLiterals?.map(\.value), ["AB"])
+        XCTAssertEqual(slice.omittedStringLiteralCount, 1)
+    }
+
+    func testStaticFeatureHintRejectsForgedRuleAndEvidenceReference() throws {
+        let report = try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: Array("https://example.test\0".utf8))),
+            fileName: "hint-forgery"
+        )
+        let encoded = try JSONEncoder().encode(report)
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        for mutation in ["rule", "evidence"] {
+            var changed = original
+            var index = try XCTUnwrap(changed["staticFeatureHints"] as? [String: Any])
+            var hints = try XCTUnwrap(index["hints"] as? [[String: Any]])
+            var first = try XCTUnwrap(hints.first)
+            if mutation == "rule" { first["ruleID"] = "invented.rule" }
+            else { first["evidenceReferenceIDs"] = ["evidence.9999"] }
+            hints[0] = first
+            index["hints"] = hints
+            changed["staticFeatureHints"] = index
+            let data = try JSONSerialization.data(withJSONObject: changed, options: [.sortedKeys])
+            XCTAssertThrowsError(try InspectionReport.decodeValidatedJSON(data))
+        }
     }
 
 }

@@ -152,15 +152,6 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                         location: InspectionEvidenceLocation(sliceIndex: sliceIndex, recordIndex: recordIndex)
                     )
                 }
-                for (recordIndex, literal) in (slice.stringLiterals ?? []).enumerated() {
-                    append(
-                        subject: "machO.cStringLiteral",
-                        basis: .machOCStringLiteral,
-                        observedValue: literal.value,
-                        limitation: "仅为__cstring区段中的静态可打印字符串；不证明该常量被引用、调用或用于运行时行为。",
-                        location: InspectionEvidenceLocation(sliceIndex: sliceIndex, recordIndex: recordIndex)
-                    )
-                }
                 for (recordIndex, symbol) in slice.symbols.enumerated() {
                     append(
                         subject: "machO.symbol",
@@ -168,6 +159,15 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                         observedValue: symbol,
                         limitation: "仅为静态符号表名称线索；不证明符号被调用、可达或对应特定功能。",
                         location: InspectionEvidenceLocation(sliceIndex: sliceIndex, recordIndex: recordIndex)
+                    )
+                }
+                for (letRecordIndex, literal) in (slice.stringLiterals ?? []).enumerated() {
+                    append(
+                        subject: "machO.cStringLiteral",
+                        basis: .machOCStringLiteral,
+                        observedValue: literal.value,
+                        limitation: "仅为__cstring区段中的静态可打印字符串；不证明该常量被引用、调用或用于运行时行为。",
+                        location: InspectionEvidenceLocation(sliceIndex: sliceIndex, recordIndex: letRecordIndex)
                     )
                 }
             }
