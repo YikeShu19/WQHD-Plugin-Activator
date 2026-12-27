@@ -268,12 +268,12 @@ final class StaticInspectorTests: XCTestCase {
         return bytes
     }
 
-    private func makeMachO64(commands: [[UInt8]], trailing: [UInt8] = []) -> [UInt8] {
+    private func makeMachO64(commands: [[UInt8]], trailing: [UInt8] = [], cpuType: UInt32 = 0x0100000c, cpuSubtype: UInt32 = 0, fileType: UInt32 = 2) -> [UInt8] {
         let loadBytes = commands.flatMap { $0 }
         var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
-        put32(0x0100000c, into: &bytes)
-        put32(0, into: &bytes)
-        put32(2, into: &bytes)
+        put32(cpuType, into: &bytes)
+        put32(cpuSubtype, into: &bytes)
+        put32(fileType, into: &bytes)
         put32(UInt32(commands.count), into: &bytes)
         put32(UInt32(loadBytes.count), into: &bytes)
         put32(0, into: &bytes)
@@ -856,39 +856,177 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertEqual(first, second)
     }
 
-    func testEndToEndReportsAcrossSupportedContainerFamilies() throws {
-        let zip = try StaticInspector().inspect(data: makeZIP(), fileName: "sample.zip")
-        XCTAssertEqual(zip.kind, .zipArchive)
-        XCTAssertTrue(zip.renderedText.contains("ZIP条目数量：1"))
+    func testOfflineRegressionFixtureCatalogMaintainsStableAnalysisAndExportContracts() throws {
+        struct Fixture {
+            let id: String
+            let fileName: String
+            let data: Data
+            let expectedKindCode: String?
+            let expectedErrorCode: String?
+            let expectedArchiveNodeCount: Int?
+            let expectedSliceCount: Int?
+            let expectedFileType: UInt32?
+            let expectedCPUTypes: [UInt32]?
+            let expectedDependencyCount: Int?
+        }
 
-        var arBytes = Array("!<arch>\n".utf8)
-        arBytes += makeARMember(name: "debian-binary", payload: Array("2.0\n".utf8))
-        arBytes += makeARMember(name: "control.tar.xz", payload: [1, 2])
-        arBytes += makeARMember(name: "data.tar.xz", payload: [3, 4])
-        let ar = try StaticInspector().inspect(data: Data(arBytes), fileName: "sample.deb")
-        XCTAssertEqual(ar.kind, .arArchive)
-        XCTAssertTrue(ar.renderedText.contains("Deb结构候选：匹配"))
+        var debBytes = Array("!<arch>\n".utf8)
+        debBytes += makeARMember(name: "debian-binary", payload: Array("2.0\n".utf8))
+        debBytes += makeARMember(name: "control.tar.xz", payload: [1, 2])
+        debBytes += makeARMember(name: "data.tar.xz", payload: [3, 4])
 
-        let thin = try StaticInspector().inspect(data: Data(minimalMachO64()), fileName: "thin")
-        XCTAssertEqual(thin.kind, .machO)
-        XCTAssertTrue(thin.renderedText.contains("位数：64-bit"))
+        let thinDylib = Data(makeMachO64(commands: [], fileType: 6))
+        let dependencyDylib = Data(makeMachO64(
+            commands: [makeDylibCommand(0x0000000c, path: "@rpath/Target.dylib")],
+            fileType: 6
+        ))
 
-        let slice = minimalMachO64()
-        var fatBytes: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
-        put32BE(1, into: &fatBytes)
-        put32BE(0x0100000c, into: &fatBytes)
-        put32BE(0, into: &fatBytes)
-        put32BE(28, into: &fatBytes)
-        put32BE(UInt32(slice.count), into: &fatBytes)
-        put32BE(2, into: &fatBytes)
-        fatBytes += slice
-        let fat = try StaticInspector().inspect(data: Data(fatBytes), fileName: "fat")
-        XCTAssertEqual(fat.kind, .universalMachO)
-        XCTAssertTrue(fat.renderedText.contains("架构切片数量：1"))
-        XCTAssertEqual(fat.machOAnalysis?.format, .universal)
-        XCTAssertEqual(fat.machOAnalysis?.slices.count, 1)
-        XCTAssertEqual(fat.machOAnalysis?.slices.first?.cpuType, 0x0100000c)
-        XCTAssertEqual(fat.machOAnalysis?.slices.first?.is64Bit, true)
+        let arm64Slice = makeMachO64(commands: [], cpuType: 0x0100000c, fileType: 6)
+        let x86_64Slice = makeMachO64(commands: [], cpuType: 0x01000007, cpuSubtype: 3, fileType: 6)
+        var universalBytes: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(2, into: &universalBytes)
+        put32BE(0x0100000c, into: &universalBytes)
+        put32BE(0, into: &universalBytes)
+        put32BE(48, into: &universalBytes)
+        put32BE(UInt32(arm64Slice.count), into: &universalBytes)
+        put32BE(2, into: &universalBytes)
+        put32BE(0x01000007, into: &universalBytes)
+        put32BE(3, into: &universalBytes)
+        put32BE(UInt32(48 + arm64Slice.count), into: &universalBytes)
+        put32BE(UInt32(x86_64Slice.count), into: &universalBytes)
+        put32BE(2, into: &universalBytes)
+        universalBytes += arm64Slice + x86_64Slice
+
+        let fixtures = [
+            Fixture(
+                id: "zip.valid.single-dylib-entry",
+                fileName: "sample.zip",
+                data: makeZIP(),
+                expectedKindCode: "zip",
+                expectedErrorCode: nil,
+                expectedArchiveNodeCount: 2,
+                expectedSliceCount: nil,
+                expectedFileType: nil,
+                expectedCPUTypes: nil,
+                expectedDependencyCount: nil
+            ),
+            Fixture(
+                id: "ar.deb.outer-members",
+                fileName: "sample.deb",
+                data: Data(debBytes),
+                expectedKindCode: "ar",
+                expectedErrorCode: nil,
+                expectedArchiveNodeCount: 3,
+                expectedSliceCount: nil,
+                expectedFileType: nil,
+                expectedCPUTypes: nil,
+                expectedDependencyCount: nil
+            ),
+            Fixture(
+                id: "macho.thin.arm64-dylib",
+                fileName: "Plugin.dylib",
+                data: thinDylib,
+                expectedKindCode: "macho",
+                expectedErrorCode: nil,
+                expectedArchiveNodeCount: nil,
+                expectedSliceCount: 1,
+                expectedFileType: 6,
+                expectedCPUTypes: [0x0100000c],
+                expectedDependencyCount: 0
+            ),
+            Fixture(
+                id: "macho.universal.arm64-x86_64-dylib",
+                fileName: "UniversalPlugin.dylib",
+                data: Data(universalBytes),
+                expectedKindCode: "universal_macho",
+                expectedErrorCode: nil,
+                expectedArchiveNodeCount: nil,
+                expectedSliceCount: 2,
+                expectedFileType: 6,
+                expectedCPUTypes: [0x0100000c, 0x01000007],
+                expectedDependencyCount: 0
+            ),
+            Fixture(
+                id: "macho.dylib.load-dependency",
+                fileName: "Source.dylib",
+                data: dependencyDylib,
+                expectedKindCode: "macho",
+                expectedErrorCode: nil,
+                expectedArchiveNodeCount: nil,
+                expectedSliceCount: 1,
+                expectedFileType: 6,
+                expectedCPUTypes: [0x0100000c],
+                expectedDependencyCount: 1
+            ),
+            Fixture(
+                id: "zip.invalid.path-traversal",
+                fileName: "traversal.zip",
+                data: makeMultiEntryZIP(["../escape.dylib"]),
+                expectedKindCode: nil,
+                expectedErrorCode: "malformed",
+                expectedArchiveNodeCount: nil,
+                expectedSliceCount: nil,
+                expectedFileType: nil,
+                expectedCPUTypes: nil,
+                expectedDependencyCount: nil
+            ),
+            Fixture(
+                id: "zip.invalid.overlapping-local-ranges",
+                fileName: "overlap.zip",
+                data: makeOverlappingLocalRangesZIP(),
+                expectedKindCode: nil,
+                expectedErrorCode: "malformed",
+                expectedArchiveNodeCount: nil,
+                expectedSliceCount: nil,
+                expectedFileType: nil,
+                expectedCPUTypes: nil,
+                expectedDependencyCount: nil
+            )
+        ]
+
+        XCTAssertEqual(Set(fixtures.map(\.id)).count, fixtures.count, "Fixture IDs must be unique.")
+        for fixture in fixtures {
+            if let expectedErrorCode = fixture.expectedErrorCode {
+                XCTAssertThrowsError(
+                    try StaticInspector().inspect(data: fixture.data, fileName: fixture.fileName),
+                    fixture.id
+                ) { error in
+                    XCTAssertEqual((error as? StaticInspectionError)?.code, expectedErrorCode, fixture.id)
+                }
+                continue
+            }
+
+            let report = try StaticInspector().inspect(data: fixture.data, fileName: fixture.fileName)
+            XCTAssertEqual(report.kind.code, fixture.expectedKindCode, fixture.id)
+            if let expectedNodeCount = fixture.expectedArchiveNodeCount {
+                XCTAssertEqual(report.archiveTree?.nodes.count, expectedNodeCount, fixture.id)
+            }
+            if let expectedSliceCount = fixture.expectedSliceCount {
+                XCTAssertEqual(report.machOAnalysis?.slices.count, expectedSliceCount, fixture.id)
+            }
+            if let expectedFileType = fixture.expectedFileType {
+                XCTAssertTrue(report.machOAnalysis?.slices.allSatisfy { $0.fileType == expectedFileType } == true, fixture.id)
+            }
+            if let expectedCPUTypes = fixture.expectedCPUTypes {
+                XCTAssertEqual(report.machOAnalysis?.slices.map(\.cpuType), expectedCPUTypes, fixture.id)
+            }
+            if let expectedDependencyCount = fixture.expectedDependencyCount {
+                let actual = report.machOAnalysis?.slices.reduce(0) { $0 + $1.dependencies.count }
+                XCTAssertEqual(actual, expectedDependencyCount, fixture.id)
+            }
+
+            let firstJSON = try InspectionReportExporter.encodeJSON(report)
+            let secondJSON = try InspectionReportExporter.encodeJSON(report)
+            XCTAssertEqual(firstJSON, secondJSON, "\(fixture.id): JSON must be deterministic.")
+            XCTAssertEqual(try InspectionReport.decodeValidatedJSON(firstJSON), report, "\(fixture.id): JSON round trip.")
+            let firstMarkdown = try InspectionReportExporter.renderMarkdown(report)
+            XCTAssertEqual(
+                firstMarkdown,
+                try InspectionReportExporter.renderMarkdown(report),
+                "\(fixture.id): Markdown must be deterministic."
+            )
+            XCTAssertTrue(firstMarkdown.contains("WQHD离线静态分析报告"), fixture.id)
+        }
     }
 
     func testRejectsOversizedReportJSONBeforeDecoding() {
