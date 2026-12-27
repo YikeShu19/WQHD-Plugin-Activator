@@ -5,7 +5,7 @@
 ## 样本目录
 
 - `zip.valid.single-dylib-entry`：一个ZIP文件条目，覆盖归档树和文件分类候选。
-- `ar.deb.outer-members`：Deb/ar外层的debian-binary、control.tar.xz与data.tar.xz成员；只检查外层成员，不解包内部tar。
+- `ar.deb.outer-members`：Deb/ar外层的debian-binary、control.tar.xz与data.tar.xz成员；无扩展名的debian-binary以成员名称证据保留；只检查外层成员，不解包内部tar。
 - `macho.thin.arm64-dylib`：thin ARM64 MH_DYLIB。
 - `macho.universal.arm64-x86_64-dylib`：包含ARM64与x86_64两个切片的Universal MH_DYLIB。
 - `macho.dylib.load-dependency`：包含LC_LOAD_DYLIB install name的thin MH_DYLIB。

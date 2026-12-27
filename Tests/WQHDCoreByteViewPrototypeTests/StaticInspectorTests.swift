@@ -1015,6 +1015,18 @@ final class StaticInspectorTests: XCTestCase {
                 XCTAssertEqual(actual, expectedDependencyCount, fixture.id)
             }
 
+            if fixture.id == "ar.deb.outer-members" {
+                let references = report.evidenceIndex?.references ?? []
+                XCTAssertTrue(
+                    references.contains { $0.basis == .archiveMemberName && $0.observedValue == "debian-binary" },
+                    "Extensionless ar members must retain member-name evidence."
+                )
+                XCTAssertFalse(
+                    references.contains { $0.basis == .archivePathExtension && $0.observedValue.isEmpty },
+                    "An absent extension must not be represented as empty extension evidence."
+                )
+            }
+
             let firstJSON = try InspectionReportExporter.encodeJSON(report)
             let secondJSON = try InspectionReportExporter.encodeJSON(report)
             XCTAssertEqual(firstJSON, secondJSON, "\(fixture.id): JSON must be deterministic.")

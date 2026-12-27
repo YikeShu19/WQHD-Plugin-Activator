@@ -105,7 +105,7 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
         if let archiveTree {
             for node in archiveTree.nodes {
                 guard let sourceIndex = node.sourceIndex else { continue }
-                if let classification = node.fileClassification {
+                if let classification = node.fileClassification, !classification.observedValue.isEmpty {
                     append(
                         subject: "archive.fileClassification",
                         basis: .archivePathExtension,
