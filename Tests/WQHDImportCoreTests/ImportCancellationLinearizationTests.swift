@@ -15,6 +15,14 @@ final class ImportCancellationLinearizationTests: XCTestCase {
         XCTAssertFalse(published)
     }
 
+    func testCheckpointObservesLocalCancellationWithoutWaitingForPersistentProbeInterval() {
+        let cancellation = ImportCancellation()
+        let checkpoint = cancellation.makeCheckpoint(interval: 64)
+        XCTAssertFalse(checkpoint())
+        cancellation.cancel()
+        XCTAssertTrue(checkpoint())
+    }
+
     func testCancellationWaitsForPublicationAlreadyInsideGate() {
         let cancellation = ImportCancellation()
         let publicationEntered = DispatchSemaphore(value: 0)

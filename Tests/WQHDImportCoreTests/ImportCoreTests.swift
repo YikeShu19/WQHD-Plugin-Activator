@@ -223,6 +223,19 @@ private struct TestDigestFactory: DigestFactory {
     func makeSession() -> any DigestSession { TestDigestSession(shouldFail: shouldFail) }
 }
 
+private final class FileHandleChunkReader: CoordinatedByteReader {
+    private let handle: FileHandle
+    init(url: URL) throws { self.handle = try FileHandle(forReadingFrom: url) }
+    deinit { try? handle.close() }
+    func read(maxBytes: Int) throws -> Data? {
+        try handle.read(upToCount: maxBytes)
+    }
+}
+
+private struct CountingDigestFactory: DigestFactory {
+    func makeSession() -> any DigestSession { CountingDigestSession() }
+}
+
 private final class ChunkReader: CoordinatedByteReader {
     private let chunks: [Data]
     private var index = 0
@@ -270,9 +283,7 @@ private final class CountingDigestSession: DigestSession {
     }
 }
 
-private struct CountingDigestFactory: DigestFactory {
-    func makeSession() -> any DigestSession { CountingDigestSession() }
-}
+
 
 private final class GeneratedDocumentSourceAdapter: DocumentSourceAdapter, Sendable {
     private let sizes: [UUID: Int64]
@@ -4208,6 +4219,220 @@ extension ImportCoreTests {
 
 
 extension ImportCoreTests {
+    func testRepresentative64MiBFixture() throws {
+        guard let fixturePath = ProcessInfo.processInfo.environment["WQHD_BENCHMARK_FIXTURE"] else {
+            throw XCTSkip("Set WQHD_BENCHMARK_FIXTURE to run the isolated 64MiB diagnostic fixture.")
+        }
+        let fixtureURL = URL(fileURLWithPath: fixturePath)
+        let attributes = try FileManager.default.attributesOfItem(atPath: fixtureURL.path)
+        let byteCount = (attributes[.size] as? NSNumber)?.int64Value
+        XCTAssertEqual(byteCount, ImportPolicy.p1MaximumSingleItemBytes)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LocalStagingStore(
+            rootURL: root,
+            capacityProvider: FixedCapacityProvider(capacity: 256 * 1024 * 1024),
+            digestFactory: CountingDigestFactory()
+        )
+        let policy = ImportPolicy(
+            version: 1,
+            maxSingleItemBytes: ImportPolicy.p1MaximumSingleItemBytes,
+            maxBatchItems: 1,
+            maxBatchBytes: ImportPolicy.p1MaximumSingleItemBytes,
+            minimumFreeSpaceReserveBytes: 0,
+            copyChunkBytes: 1024 * 1024,
+            maxConcurrentCopies: 1
+        )
+        var budget = try BatchBudget(policy: policy)
+        let receipt = try store.stage(
+            from: FileHandleChunkReader(url: fixtureURL),
+            expectedSourceBytes: ImportPolicy.p1MaximumSingleItemBytes,
+            policy: policy,
+            budget: &budget
+        )
+        let inspector = StagedObjectInspector(stagingStore: store)
+        let report = try inspector.inspectReport(
+            objectID: receipt.stagedObjectID,
+            fileName: fixtureURL.lastPathComponent,
+            expectedByteCount: receipt.byteCount,
+            expectedSHA256: receipt.sha256
+        )
+        switch fixtureURL.pathExtension {
+        case "zip":
+            XCTAssertEqual(report.kind, .zipArchive)
+        case "deb":
+            XCTAssertEqual(report.kind, .arArchive)
+        case "dylib":
+            XCTAssertEqual(report.kind, .machO)
+        default:
+            XCTFail("Unexpected benchmark fixture extension: \(fixtureURL.pathExtension)")
+        }
+        print("WQHD_64MIB_FIXTURE format=\(fixtureURL.lastPathComponent) bytes=\(receipt.byteCount) result=\(report.kind)")
+    }
+
+    func testVerifiedReadRejectsNegativeExpectedByteCountBeforeOpeningObject() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        XCTAssertThrowsError(try store.withVerifiedReadOnlyData(
+            objectID: UUID(), expectedByteCount: -1,
+            expectedSHA256: String(repeating: "0", count: 64)
+        ) { $0 }) {
+            XCTAssertEqual($0 as? StagedObjectIntegrityError, .invalidExpectedByteCount)
+        }
+    }
+
+    func testReadOnlyDataRejectsObjectAbove64MiBFromFstatBeforeReading() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let objectID = UUID()
+        let objectURL = root.appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(objectID.uuidString.lowercased())
+        let descriptor = objectURL.path.withCString {
+            open($0, O_CREAT | O_WRONLY | O_CLOEXEC, mode_t(0o600))
+        }
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        let excessive = ImportPolicy.p1MaximumSingleItemBytes + 1
+        let truncateResult = ftruncate(descriptor, off_t(excessive))
+        _ = close(descriptor)
+        XCTAssertEqual(truncateResult, 0)
+        XCTAssertThrowsError(try store.withReadOnlyData(objectID: objectID) { $0 }) {
+            XCTAssertEqual($0 as? StagedObjectIntegrityError, .byteCountLimitExceeded(
+                limit: ImportPolicy.p1MaximumSingleItemBytes, actual: excessive
+            ))
+        }
+    }
+
+    func testVerifiedReadRejectsExpectedByteCountAbove64MiBBeforeOpeningObject() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let excessive = ImportPolicy.p1MaximumSingleItemBytes + 1
+        XCTAssertThrowsError(try store.withVerifiedReadOnlyData(
+            objectID: UUID(), expectedByteCount: excessive,
+            expectedSHA256: String(repeating: "0", count: 64)
+        ) { $0 }) {
+            XCTAssertEqual($0 as? StagedObjectIntegrityError, .byteCountLimitExceeded(
+                limit: ImportPolicy.p1MaximumSingleItemBytes, actual: excessive
+            ))
+        }
+    }
+
+    func testVerifiedReadRejectsFstatLengthMismatchBeforeDigesting() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let source = Data(repeating: 0x5a, count: 96 * 1024)
+        var budget = try BatchBudget(policy: testPolicy(single: 128 * 1024, batch: 128 * 1024, reserve: 0))
+        let receipt = try store.stage(
+            from: ChunkReader(data: source, chunkSize: 4096),
+            expectedSourceBytes: Int64(source.count),
+            policy: testPolicy(single: 128 * 1024, batch: 128 * 1024, reserve: 0),
+            budget: &budget
+        )
+        XCTAssertThrowsError(try store.withVerifiedReadOnlyData(
+            objectID: receipt.stagedObjectID,
+            expectedByteCount: Int64(source.count - 1),
+            expectedSHA256: receipt.sha256
+        ) { _ in XCTFail("Body must not run when fstat length differs") }) {
+            XCTAssertEqual($0 as? StagedObjectIntegrityError, .byteCountMismatch(
+                expected: Int64(source.count - 1), actual: Int64(source.count)
+            ))
+        }
+    }
+
+    func testVerifiedReadChecksCancellationBetween64KiBChunks() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let source = Data(repeating: 0x37, count: 256 * 1024)
+        var budget = try BatchBudget(policy: testPolicy(single: 300 * 1024, batch: 300 * 1024, reserve: 0))
+        let receipt = try store.stage(
+            from: ChunkReader(data: source, chunkSize: 4096),
+            expectedSourceBytes: Int64(source.count),
+            policy: testPolicy(single: 300 * 1024, batch: 300 * 1024, reserve: 0),
+            budget: &budget
+        )
+        var checkpoints = 0
+        XCTAssertThrowsError(try store.withVerifiedReadOnlyData(
+            objectID: receipt.stagedObjectID,
+            expectedByteCount: receipt.byteCount,
+            expectedSHA256: receipt.sha256,
+            cancellationCheck: {
+                checkpoints += 1
+                return checkpoints >= 3
+            }
+        ) { _ in XCTFail("Body must not run after read cancellation") }) {
+            XCTAssertEqual($0 as? StagingStoreError, .cancelled)
+        }
+        XCTAssertGreaterThanOrEqual(checkpoints, 3)
+    }
+
+    func testVerifiedReadUpdatesDigestIncrementallyAndAcceptsMatchingDigest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let source = Data((0..<180_000).map { UInt8($0 % 239) })
+        var budget = try BatchBudget(policy: testPolicy(single: 200_000, batch: 200_000, reserve: 0))
+        let receipt = try store.stage(
+            from: ChunkReader(data: source, chunkSize: 4096),
+            expectedSourceBytes: Int64(source.count),
+            policy: testPolicy(single: 200_000, batch: 200_000, reserve: 0),
+            budget: &budget
+        )
+        let verified = try store.withVerifiedReadOnlyData(
+            objectID: receipt.stagedObjectID,
+            expectedByteCount: receipt.byteCount,
+            expectedSHA256: receipt.sha256
+        ) { $0 }
+        XCTAssertEqual(verified, source)
+    }
+
+    func testVerifiedReadPropagatesIncrementalDigestUpdateFailure() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagingStore = try makeStore(at: root)
+        let source = Data(repeating: 0x4d, count: 96 * 1024)
+        var budget = try BatchBudget(policy: testPolicy(single: 128 * 1024, batch: 128 * 1024, reserve: 0))
+        let receipt = try stagingStore.stage(
+            from: ChunkReader(data: source, chunkSize: 4096),
+            expectedSourceBytes: Int64(source.count),
+            policy: testPolicy(single: 128 * 1024, batch: 128 * 1024, reserve: 0),
+            budget: &budget
+        )
+        let failingStore = try makeStore(at: root, digestFailure: true)
+        XCTAssertThrowsError(try failingStore.withVerifiedReadOnlyData(
+            objectID: receipt.stagedObjectID,
+            expectedByteCount: receipt.byteCount,
+            expectedSHA256: receipt.sha256
+        ) { _ in XCTFail("Body must not run when digest update fails") }) {
+            XCTAssertEqual($0 as? TestFailure, .injectedDigestFailure)
+        }
+    }
+
+    func testVerifiedReadRejectsDigestMismatchAfterIncrementalRead() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(at: root)
+        let source = Data(repeating: 0x6c, count: 128 * 1024)
+        var budget = try BatchBudget(policy: testPolicy(single: 160 * 1024, batch: 160 * 1024, reserve: 0))
+        let receipt = try store.stage(
+            from: ChunkReader(data: source, chunkSize: 4096),
+            expectedSourceBytes: Int64(source.count),
+            policy: testPolicy(single: 160 * 1024, batch: 160 * 1024, reserve: 0),
+            budget: &budget
+        )
+        XCTAssertThrowsError(try store.withVerifiedReadOnlyData(
+            objectID: receipt.stagedObjectID,
+            expectedByteCount: receipt.byteCount,
+            expectedSHA256: String(repeating: "0", count: 64)
+        ) { _ in XCTFail("Body must not run when digest mismatches") }) {
+            XCTAssertEqual($0 as? StagedObjectIntegrityError, .digestMismatch)
+        }
+    }
+
     func testReadOnlyDataRejectsSymlinkObjectEntry() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -9,6 +9,7 @@ on:
       - "Sources/**/*.swift"
       - "Sources/WQHDImportCore/**"
       - "Tests/**/*.swift"
+      - "Scripts/**"
       - ".github/workflows/swift-ci.yml"
       - ".github/workflows/swift-darwin-ci.yml"
 
@@ -47,3 +48,14 @@ jobs:
 
       - name: Run Release XCTest suite
         run: WQHD_LOCK_PROBE_PATH="$(swift build -c release --show-bin-path)/WQHDLockProbe" swift test -c release
+      - name: Generate valid 64MiB parser fixtures
+        run: python3 Scripts/generate_p2_9_fixtures.py "$RUNNER_TEMP/wqhd-p2-9-fixtures"
+
+      - name: Measure isolated 64MiB staged parsing (Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for fixture in "$RUNNER_TEMP"/wqhd-p2-9-fixtures/valid-64mib.*; do
+            echo "=== WQHD release diagnostic: $(basename "$fixture") ==="
+            /usr/bin/time -l env WQHD_BENCHMARK_FIXTURE="$fixture" swift test -c release --skip-build --filter ImportCoreTests/testRepresentative64MiBFixture
+          done

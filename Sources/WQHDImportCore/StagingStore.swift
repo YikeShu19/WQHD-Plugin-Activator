@@ -48,6 +48,8 @@ public struct StagingReceipt: Sendable, Equatable, Codable {
 
 public enum StagedObjectIntegrityError: Error, Equatable {
     case objectMissing
+    case invalidExpectedByteCount
+    case byteCountLimitExceeded(limit: Int64, actual: Int64)
     case byteCountMismatch(expected: Int64, actual: Int64)
     case digestMismatch
     case digestOutputInvalid
@@ -280,7 +282,12 @@ public final class LocalStagingStore: @unchecked Sendable {
         let rootLease = try acquireRootLock(exclusive: false)
         defer { rootLease.release() }
         try validateRootPathIdentity()
-        let data = try readObjectData(objectID: objectID)
+        let data = try readObjectData(
+            objectID: objectID,
+            expectedByteCount: nil,
+            cancellationCheck: { false },
+            digest: nil
+        )
         return try body(data)
     }
 
@@ -288,20 +295,28 @@ public final class LocalStagingStore: @unchecked Sendable {
         objectID: UUID,
         expectedByteCount: Int64,
         expectedSHA256: String,
+        cancellationCheck: () -> Bool = { false },
         body: (Data) throws -> Result
     ) throws -> Result {
+        guard expectedByteCount >= 0 else {
+            throw StagedObjectIntegrityError.invalidExpectedByteCount
+        }
+        guard expectedByteCount <= ImportPolicy.p1MaximumSingleItemBytes else {
+            throw StagedObjectIntegrityError.byteCountLimitExceeded(
+                limit: ImportPolicy.p1MaximumSingleItemBytes,
+                actual: expectedByteCount
+            )
+        }
         let rootLease = try rootLock.acquire(exclusive: false)
         defer { rootLease.release() }
         try validateRootPathIdentity()
-        let data = try readObjectData(objectID: objectID)
-        let actualCount = Int64(data.count)
-        guard actualCount == expectedByteCount else {
-            throw StagedObjectIntegrityError.byteCountMismatch(
-                expected: expectedByteCount, actual: actualCount
-            )
-        }
         let digest = digestFactory.makeSession()
-        try digest.update(data)
+        let data = try readObjectData(
+            objectID: objectID,
+            expectedByteCount: expectedByteCount,
+            cancellationCheck: cancellationCheck,
+            digest: digest
+        )
         let actualDigest = try digest.finalizeHexDigest().lowercased()
         guard actualDigest.count == 64, actualDigest.allSatisfy({ $0.isHexDigit }) else {
             throw StagedObjectIntegrityError.digestOutputInvalid
@@ -477,7 +492,25 @@ public final class LocalStagingStore: @unchecked Sendable {
     /// Reads an object through the pinned objects directory descriptor. The entry is
     /// opened without following symlinks, then all bytes are read from that same fd;
     /// replacing the directory entry after open cannot redirect this read.
-    private func readObjectData(objectID: UUID) throws -> Data {
+    private func readObjectData(
+        objectID: UUID,
+        expectedByteCount: Int64?,
+        cancellationCheck: () -> Bool,
+        digest: (any DigestSession)?
+    ) throws -> Data {
+        let maximumBytes = ImportPolicy.p1MaximumSingleItemBytes
+        if let expectedByteCount {
+            guard expectedByteCount >= 0 else {
+                throw StagedObjectIntegrityError.invalidExpectedByteCount
+            }
+            guard expectedByteCount <= maximumBytes else {
+                throw StagedObjectIntegrityError.byteCountLimitExceeded(
+                    limit: maximumBytes, actual: expectedByteCount
+                )
+            }
+        }
+        if cancellationCheck() { throw StagingStoreError.cancelled }
+
         let name = objectID.uuidString.lowercased()
         let descriptor = name.withCString {
             openat(objectsDirectoryHandle.descriptor, $0, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, mode_t(0))
@@ -496,10 +529,27 @@ public final class LocalStagingStore: @unchecked Sendable {
         guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw StagingStoreError.coordinationFailed(EINVAL)
         }
+        guard metadata.st_size >= 0 else {
+            throw StagedObjectIntegrityError.invalidExpectedByteCount
+        }
+        let initialSize = Int64(metadata.st_size)
+        guard initialSize <= maximumBytes else {
+            throw StagedObjectIntegrityError.byteCountLimitExceeded(
+                limit: maximumBytes, actual: initialSize
+            )
+        }
+        if let expectedByteCount, initialSize != expectedByteCount {
+            throw StagedObjectIntegrityError.byteCountMismatch(
+                expected: expectedByteCount, actual: initialSize
+            )
+        }
 
         var data = Data()
+        data.reserveCapacity(Int(initialSize))
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var totalBytes: Int64 = 0
         while true {
+            if cancellationCheck() { throw StagingStoreError.cancelled }
             let count = buffer.withUnsafeMutableBytes {
                 read(descriptor, $0.baseAddress, $0.count)
             }
@@ -509,7 +559,33 @@ public final class LocalStagingStore: @unchecked Sendable {
                 if code == EINTR { continue }
                 throw StagingStoreError.coordinationFailed(code)
             }
-            data.append(contentsOf: buffer.prefix(Int(count)))
+            let chunkCount = Int64(count)
+            let sum = totalBytes.addingReportingOverflow(chunkCount)
+            guard !sum.overflow else {
+                throw StagedObjectIntegrityError.byteCountLimitExceeded(
+                    limit: maximumBytes, actual: Int64.max
+                )
+            }
+            guard sum.partialValue <= maximumBytes else {
+                throw StagedObjectIntegrityError.byteCountLimitExceeded(
+                    limit: maximumBytes, actual: sum.partialValue
+                )
+            }
+            if let expectedByteCount, sum.partialValue > expectedByteCount {
+                throw StagedObjectIntegrityError.byteCountMismatch(
+                    expected: expectedByteCount, actual: sum.partialValue
+                )
+            }
+            let chunk = Data(buffer.prefix(Int(count)))
+            data.append(chunk)
+            try digest?.update(chunk)
+            totalBytes = sum.partialValue
+        }
+        if cancellationCheck() { throw StagingStoreError.cancelled }
+        if let expectedByteCount, totalBytes != expectedByteCount {
+            throw StagedObjectIntegrityError.byteCountMismatch(
+                expected: expectedByteCount, actual: totalBytes
+            )
         }
         return data
     }

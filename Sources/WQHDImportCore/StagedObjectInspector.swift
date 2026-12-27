@@ -22,7 +22,8 @@ public struct StagedObjectInspector: StagedMaterialInspector, Sendable {
         try stagingStore.withVerifiedReadOnlyData(
             objectID: objectID,
             expectedByteCount: expectedByteCount,
-            expectedSHA256: expectedSHA256
+            expectedSHA256: expectedSHA256,
+            cancellationCheck: cancellationCheck
         ) { data in
             try parser.inspect(data: data, fileName: fileName, cancellationCheck: cancellationCheck)
         }

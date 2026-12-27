@@ -28,6 +28,12 @@ public final class ImportCancellation: @unchecked Sendable {
         return { checkpoint.shouldCancel() }
     }
 
+    fileprivate var isLocallyCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
     public var isCancelled: Bool {
         lock.lock()
         let localCancellation = cancelled
@@ -61,6 +67,9 @@ private final class ImportCancellationCheckpoint: @unchecked Sendable {
         self.interval = interval
     }
     func shouldCancel() -> Bool {
+        // The in-process flag is cheap and must be observed at every 64KiB read/parser
+        // checkpoint. Only the cross-manager repository probe is throttled.
+        if cancellation.isLocallyCancelled { return true }
         lock.lock()
         invocationCount += 1
         let shouldPoll = invocationCount == 1 || invocationCount % interval == 0
