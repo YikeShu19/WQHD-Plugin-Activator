@@ -29,6 +29,35 @@ final class StaticInspectorTests: XCTestCase {
         return bytes
     }
 
+
+    private func put64LE(_ value: UInt64, into bytes: inout [UInt8]) {
+        for shift in stride(from: 0, through: 56, by: 8) {
+            bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+        }
+    }
+
+    private func makeCStringMachO64(payload: [UInt8], cpu: UInt32 = 0x0100000c,
+                                    sectionOffsetOverride: UInt32? = nil) -> [UInt8] {
+        let sectionOffset = sectionOffsetOverride ?? 184
+        var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
+        put32(cpu, into: &bytes); put32(0, into: &bytes)
+        put32(6, into: &bytes); put32(1, into: &bytes)
+        put32(152, into: &bytes); put32(0, into: &bytes); put32(0, into: &bytes)
+        put32(0x19, into: &bytes); put32(152, into: &bytes)
+        bytes += Array("__TEXT".utf8) + Array(repeating: 0, count: 10)
+        put64LE(0, into: &bytes); put64LE(UInt64(184 + payload.count), into: &bytes)
+        put64LE(0, into: &bytes); put64LE(UInt64(184 + payload.count), into: &bytes)
+        put32(7, into: &bytes); put32(5, into: &bytes); put32(1, into: &bytes); put32(0, into: &bytes)
+        bytes += Array("__cstring".utf8) + Array(repeating: 0, count: 8)
+        bytes += Array("__TEXT".utf8) + Array(repeating: 0, count: 10)
+        put64LE(184, into: &bytes); put64LE(UInt64(payload.count), into: &bytes)
+        put32(sectionOffset, into: &bytes); put32(0, into: &bytes)
+        put32(0, into: &bytes); put32(0, into: &bytes); put32(2, into: &bytes)
+        put32(0, into: &bytes); put32(0, into: &bytes); put32(0, into: &bytes)
+        bytes += payload
+        return bytes
+    }
+
     private func makeZIP(name: String = "Payload/Test.dylib", descriptor: [UInt8]? = nil, crc: UInt32 = 0) -> Data {
         let nameBytes = Array(name.utf8)
         var local: [UInt8] = [0x50, 0x4b, 0x03, 0x04]
@@ -1107,5 +1136,70 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertNoThrow(try index.validate(archiveTree: nil, machOAnalysis: analysis))
     }
 
+
+    func testExtractsBoundedCStringLiteralsAndBuildsE0FeatureHints() throws {
+        let report = try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: Array("https://example.test\0NSUserDefaults\0".utf8))),
+            fileName: "strings.dylib"
+        )
+        let literals = try XCTUnwrap(report.machOAnalysis?.slices.first?.stringLiterals)
+        XCTAssertEqual(literals.map(\.value), ["https://example.test", "NSUserDefaults"])
+        XCTAssertTrue(literals.allSatisfy { $0.sectionName == "__cstring" && $0.fileOffset >= 184 })
+        let stringEvidence = try XCTUnwrap(report.evidenceIndex?.references.filter { $0.basis == .machOCStringLiteral })
+        XCTAssertEqual(stringEvidence.count, 2)
+        XCTAssertTrue(stringEvidence.allSatisfy { $0.level == .e0 && $0.location.sliceIndex == 0 })
+        let hints = try XCTUnwrap(report.staticFeatureHints)
+        XCTAssertTrue(hints.hints.contains { $0.domain == .networking && $0.basis == .stringLiteral })
+        XCTAssertTrue(hints.hints.contains { $0.domain == .preferences && $0.basis == .stringLiteral })
+        XCTAssertTrue(hints.hints.allSatisfy { $0.level == .e0 && !$0.evidenceReferenceIDs.isEmpty })
+        XCTAssertTrue(report.renderedText.contains("不代表功能已执行或可生效"))
+    }
+
+    func testUniversalMachOExtractsCStringPerSliceWithoutCrossSliceReads() throws {
+        let first = makeCStringMachO64(payload: Array("https://one.test\0".utf8), cpu: 0x0100000c)
+        let second = makeCStringMachO64(payload: Array("NSUserDefaults\0".utf8), cpu: 0x01000007)
+        let firstOffset = 48
+        let secondOffset = (firstOffset + first.count + 3) & ~3
+        var fat: [UInt8] = [0xca, 0xfe, 0xba, 0xbe]
+        put32BE(2, into: &fat)
+        put32BE(0x0100000c, into: &fat); put32BE(0, into: &fat)
+        put32BE(UInt32(firstOffset), into: &fat); put32BE(UInt32(first.count), into: &fat); put32BE(2, into: &fat)
+        put32BE(0x01000007, into: &fat); put32BE(0, into: &fat)
+        put32BE(UInt32(secondOffset), into: &fat); put32BE(UInt32(second.count), into: &fat); put32BE(2, into: &fat)
+        fat += Array(repeating: 0, count: firstOffset - fat.count)
+        fat += first
+        fat += Array(repeating: 0, count: secondOffset - fat.count)
+        fat += second
+        let report = try StaticInspector().inspect(data: Data(fat), fileName: "universal.dylib")
+        XCTAssertEqual(report.machOAnalysis?.slices.count, 2)
+        XCTAssertEqual(report.machOAnalysis?.slices[0].stringLiterals?.map(\.value), ["https://one.test"])
+        XCTAssertEqual(report.machOAnalysis?.slices[1].stringLiterals?.map(\.value), ["NSUserDefaults"])
+        let evidence = report.evidenceIndex?.references.filter { $0.basis == .machOCStringLiteral } ?? []
+        XCTAssertEqual(evidence.map { $0.location.sliceIndex }, [0, 1])
+    }
+
+    func testCStringSectionRejectsMissingNULTerminatorAndOutOfBoundsRange() {
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: Array("unterminated".utf8))),
+            fileName: "bad-strings"
+        ))
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: [65, 0], sectionOffsetOverride: UInt32.max)),
+            fileName: "out-of-range"
+        ))
+    }
+
+    func testOrdinaryCStringDoesNotCreateFeatureHintAndLegacyReportRemainsDecodable() throws {
+        let report = try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: Array("ordinary text\0".utf8))),
+            fileName: "ordinary"
+        )
+        XCTAssertTrue(try XCTUnwrap(report.staticFeatureHints).hints.isEmpty)
+        let encoded = try JSONEncoder().encode(report)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "staticFeatureHints")
+        let legacy = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        XCTAssertNoThrow(try InspectionReport.decodeValidatedJSON(legacy))
+    }
 
 }

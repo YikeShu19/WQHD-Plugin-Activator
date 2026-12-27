@@ -7,6 +7,7 @@ public enum InspectionEvidenceBasis: String, Codable, Equatable, Sendable {
     case machOLoadCommand
     case machORuntimeSearchPath
     case machOSymbolTable
+    case machOCStringLiteral
 }
 
 public enum InspectionEvidenceLevel: String, Codable, Equatable, Sendable {
@@ -151,6 +152,15 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                         location: InspectionEvidenceLocation(sliceIndex: sliceIndex, recordIndex: recordIndex)
                     )
                 }
+                for (recordIndex, literal) in (slice.stringLiterals ?? []).enumerated() {
+                    append(
+                        subject: "machO.cStringLiteral",
+                        basis: .machOCStringLiteral,
+                        observedValue: literal.value,
+                        limitation: "仅为__cstring区段中的静态可打印字符串；不证明该常量被引用、调用或用于运行时行为。",
+                        location: InspectionEvidenceLocation(sliceIndex: sliceIndex, recordIndex: recordIndex)
+                    )
+                }
                 for (recordIndex, symbol) in slice.symbols.enumerated() {
                     append(
                         subject: "machO.symbol",
@@ -235,7 +245,7 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                         throw StaticInspectionError.malformed("Mach-O头部证据与结构化切片不一致")
                     }
                 }
-            case .machOLoadCommand, .machORuntimeSearchPath, .machOSymbolTable:
+            case .machOLoadCommand, .machORuntimeSearchPath, .machOSymbolTable, .machOCStringLiteral:
                 guard let sliceIndex = location.sliceIndex, sliceIndex >= 0,
                       let recordIndex = location.recordIndex, recordIndex >= 0,
                       location.archivePath == nil, location.archiveSourceIndex == nil else {
@@ -258,6 +268,12 @@ public struct InspectionEvidenceIndex: Codable, Equatable, Sendable {
                             throw StaticInspectionError.malformed("Mach-O RPATH证据主题无效")
                         }
                         sourceValue = slice.runtimeSearchPaths.indices.contains(recordIndex) ? slice.runtimeSearchPaths[recordIndex] : nil
+                    case .machOCStringLiteral:
+                        guard reference.subject == "machO.cStringLiteral" else {
+                            throw StaticInspectionError.malformed("Mach-O字符串常量证据主题无效")
+                        }
+                        sourceValue = slice.stringLiterals?.indices.contains(recordIndex) == true ?
+                            slice.stringLiterals?[recordIndex].value : nil
                     case .machOSymbolTable:
                         guard reference.subject == "machO.symbol" else {
                             throw StaticInspectionError.malformed("Mach-O符号证据主题无效")

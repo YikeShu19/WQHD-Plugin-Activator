@@ -141,6 +141,7 @@ public struct InspectionReport: Codable, Equatable {
         if let evidenceIndex {
             try evidenceIndex.validate(archiveTree: archiveTree, machOAnalysis: machOAnalysis)
         }
+        if let staticFeatureHints { try staticFeatureHints.validate(evidenceIndex: evidenceIndex) }
         guard Set(findings.map(\.id)).count == findings.count,
               findings.count == facts.count,
               zip(findings, facts).allSatisfy({ pair in
@@ -160,12 +161,13 @@ public struct InspectionReport: Codable, Equatable {
     public let archiveTree: ArchiveTree?
     public let machOAnalysis: MachOAnalysis?
     public let evidenceIndex: InspectionEvidenceIndex?
+    public let staticFeatureHints: StaticFeatureHintIndex?
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, fileName, byteCount, kind, facts, findings, evidenceLevel, archiveTree, machOAnalysis, evidenceIndex
+        case schemaVersion, fileName, byteCount, kind, facts, findings, evidenceLevel, archiveTree, machOAnalysis, evidenceIndex, staticFeatureHints
     }
 
-    public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String, archiveTree: ArchiveTree? = nil, machOAnalysis: MachOAnalysis? = nil, evidenceIndex: InspectionEvidenceIndex? = nil) {
+    public init(fileName: String, byteCount: Int, kind: Kind, facts: [String], evidenceLevel: String, archiveTree: ArchiveTree? = nil, machOAnalysis: MachOAnalysis? = nil, evidenceIndex: InspectionEvidenceIndex? = nil, staticFeatureHints: StaticFeatureHintIndex? = nil) {
         self.schemaVersion = Self.currentSchemaVersion
         self.fileName = String(fileName.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0)
@@ -177,6 +179,7 @@ public struct InspectionReport: Codable, Equatable {
         self.archiveTree = archiveTree
         self.machOAnalysis = machOAnalysis
         self.evidenceIndex = evidenceIndex ?? InspectionEvidenceIndex.build(archiveTree: archiveTree, machOAnalysis: machOAnalysis)
+        self.staticFeatureHints = staticFeatureHints ?? self.evidenceIndex.map { StaticFeatureHintIndex.build(evidenceIndex: $0) }
         self.findings = facts.enumerated().map { index, message in
             InspectionFinding(
                 id: String(format: "%@.observation.%03d", kind.code, index + 1),
@@ -199,6 +202,7 @@ public struct InspectionReport: Codable, Equatable {
         try container.encodeIfPresent(archiveTree, forKey: .archiveTree)
         try container.encodeIfPresent(machOAnalysis, forKey: .machOAnalysis)
         try container.encodeIfPresent(evidenceIndex, forKey: .evidenceIndex)
+        try container.encodeIfPresent(staticFeatureHints, forKey: .staticFeatureHints)
     }
 
     public var renderedText: String {
@@ -212,6 +216,10 @@ public struct InspectionReport: Codable, Equatable {
             "观察结果："
         ]
         lines += facts.map { "• \($0)" }
+        if let staticFeatureHints, !staticFeatureHints.hints.isEmpty {
+            lines += ["", "静态功能候选线索（E0，不代表功能已执行或可生效）："]
+            lines += staticFeatureHints.hints.map { "• \($0.domain.rawValue)：\($0.observedSummary)（\($0.ruleID)）" }
+        }
         lines += ["", "说明：本报告仅记录静态字节与结构线索；未执行、加载或安装输入内容，不能证明目标App会接受或启用该插件。"]
         return lines.joined(separator: "\n")
     }
@@ -532,6 +540,82 @@ public struct StaticInspector: Sendable {
                 if dependencies.count < maximumRenderedDependencies {
                     dependencies.append(MachODependency(loadCommand: name, installName: value))
                 }
+            } else if command == 0x00000001 || command == 0x00000019 {
+                let isSegment64 = command == 0x00000019
+                let fixedSize = isSegment64 ? 72 : 56
+                let sectionSize = isSegment64 ? 80 : 68
+                let sectionCountOffset = isSegment64 ? 64 : 48
+                guard size >= fixedSize else {
+                    throw StaticInspectionError.malformed("segment Load Command结构长度不足")
+                }
+                let sectionCount = Int(try readUInt32(b, cursor + sectionCountOffset, littleEndian: littleEndian))
+                guard sectionCount <= 4096 else {
+                    throw StaticInspectionError.malformed("Mach-O section数量超过4096")
+                }
+                let sectionBytes = sectionCount.multipliedReportingOverflow(by: sectionSize)
+                guard !sectionBytes.overflow else {
+                    throw StaticInspectionError.malformed("Mach-O section表长度溢出")
+                }
+                let expectedSize = fixedSize.addingReportingOverflow(sectionBytes.partialValue)
+                guard !expectedSize.overflow, expectedSize.partialValue == size else {
+                    throw StaticInspectionError.malformed("segment Load Command长度与section数量不一致")
+                }
+                for sectionIndex in 0..<sectionCount {
+                    let section = cursor + fixedSize + sectionIndex * sectionSize
+                    let nameBytes = Array(b[section..<(section + 16)])
+                    let nul = nameBytes.firstIndex(of: 0) ?? nameBytes.count
+                    guard let sectionName = String(bytes: nameBytes[..<nul], encoding: .utf8) else {
+                        throw StaticInspectionError.malformed("Mach-O section名称不是有效UTF-8")
+                    }
+                    guard sectionName == "__cstring" else { continue }
+                    let sectionSizeValue: UInt64 = isSegment64 ?
+                        try readUInt64(b, section + 40, littleEndian: littleEndian) :
+                        UInt64(try readUInt32(b, section + 36, littleEndian: littleEndian))
+                    let sectionOffset = Int(try readUInt32(b, section + (isSegment64 ? 48 : 40), littleEndian: littleEndian))
+                    guard sectionSizeValue <= 1_048_576, sectionSizeValue <= UInt64(Int.max) else {
+                        throw StaticInspectionError.malformed("__cstring区段超过1MiB安全上限")
+                    }
+                    let sectionLength = Int(sectionSizeValue)
+                    let sectionEnd = try checkedEnd(sectionOffset, sectionLength, label: "__cstring区段")
+                    guard sectionOffset >= commandEnd, sectionEnd <= b.count else {
+                        throw StaticInspectionError.truncated("__cstring区段越过当前Mach-O切片或Load Commands区域")
+                    }
+                    if sectionLength == 0 { continue }
+                    cstringRanges.append((sectionOffset, sectionEnd))
+                    var stringCursor = sectionOffset
+                    while stringCursor < sectionEnd {
+                        let start = stringCursor
+                        while stringCursor < sectionEnd && b[stringCursor] != 0 { stringCursor += 1 }
+                        guard stringCursor < sectionEnd else {
+                            throw StaticInspectionError.malformed("__cstring字符串缺少区段内NUL终止符")
+                        }
+                        let length = stringCursor - start
+                        stringCursor += 1
+                        if length == 0 { continue }
+                        guard length <= 1024 else {
+                            omittedStringLiteralCount += 1
+                            continue
+                        }
+                        let total = aggregateCStringBytes.addingReportingOverflow(length)
+                        guard !total.overflow else {
+                            throw StaticInspectionError.malformed("__cstring累计字符串预算溢出")
+                        }
+                        guard total.partialValue <= 65_536, stringLiterals.count < 256 else {
+                            omittedStringLiteralCount += 1
+                            continue
+                        }
+                        aggregateCStringBytes = total.partialValue
+                        guard let value = String(bytes: b[start..<(start + length)], encoding: .utf8),
+                              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                            omittedStringLiteralCount += 1
+                            continue
+                        }
+                        stringLiterals.append(MachOStringLiteral(
+                            sectionName: "__cstring", recordIndex: stringLiterals.count,
+                            fileOffset: start, value: value
+                        ))
+                    }
+                }
             } else if command == 0x00000002 {
                 guard !seenSymtab else { throw StaticInspectionError.malformed("Mach-O包含重复LC_SYMTAB") }
                 seenSymtab = true
@@ -576,6 +660,10 @@ public struct StaticInspector: Sendable {
             }
             cursor = commandRangeEnd
         }
+        let sortedCStringRanges = cstringRanges.sorted { $0.start < $1.start }
+        for pair in zip(sortedCStringRanges, sortedCStringRanges.dropFirst()) where pair.0.end > pair.1.start {
+            throw StaticInspectionError.malformed("__cstring区段范围重叠")
+        }
         guard cursor == commandEnd else {
             throw StaticInspectionError.malformed("Load Commands实际长度与头部声明不一致")
         }
@@ -591,9 +679,10 @@ public struct StaticInspector: Sendable {
         facts.append("运行时搜索路径（LC_RPATH）：\(runtimePaths.isEmpty ? "无" : runtimePaths.joined(separator: "；"))。")
         facts.append("符号表线索：\(symbolFacts.isEmpty ? (seenSymtab ? "存在符号表，但未提取到可显示名称" : "无LC_SYMTAB") : symbolFacts.joined(separator: "、"))。")
         facts.append("符号名称最多展示\(maximumRenderedSymbols)项；仅读取受边界约束的符号字符串表，不执行二进制。")
+        facts.append("__cstring可打印常量：\(stringLiterals.count)项；另有\(omittedStringLiteralCount)项因资源上限、编码或空值策略未收录。仅为静态字节观察。")
         return MachOLoadCommandSummary(
             facts: facts, dependencies: dependencies,
-            runtimeSearchPaths: runtimePaths, symbols: symbolFacts
+            runtimeSearchPaths: runtimePaths, symbols: symbolFacts, stringLiterals: stringLiterals
         )
     }
 
@@ -626,7 +715,7 @@ public struct StaticInspector: Sendable {
             cpuType: cpu, cpuSubtype: subtype, fileType: fileType,
             is64Bit: is64Bit, byteOrder: littleEndian ? .littleEndian : .bigEndian,
             loadCommandCount: Int(commandCount), dependencies: commandSummary.dependencies,
-            runtimeSearchPaths: commandSummary.runtimeSearchPaths, symbols: commandSummary.symbols
+            runtimeSearchPaths: commandSummary.runtimeSearchPaths, symbols: commandSummary.symbols, stringLiterals: commandSummary.stringLiterals
         )
         return ([
             "位数：\(is64Bit ? 64 : 32)-bit",

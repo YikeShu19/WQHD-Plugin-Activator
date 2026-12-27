@@ -10,6 +10,20 @@ public enum MachOByteOrder: String, Codable, Equatable, Sendable {
     case bigEndian
 }
 
+public struct MachOStringLiteral: Codable, Equatable, Sendable {
+    public let sectionName: String
+    public let recordIndex: Int
+    public let fileOffset: Int
+    public let value: String
+
+    public init(sectionName: String, recordIndex: Int, fileOffset: Int, value: String) {
+        self.sectionName = sectionName
+        self.recordIndex = recordIndex
+        self.fileOffset = fileOffset
+        self.value = value
+    }
+}
+
 public struct MachODependency: Codable, Equatable, Sendable {
     public let loadCommand: String
     public let installName: String
@@ -30,10 +44,11 @@ public struct MachOSliceAnalysis: Codable, Equatable, Sendable {
     public let dependencies: [MachODependency]
     public let runtimeSearchPaths: [String]
     public let symbols: [String]
+    public let stringLiterals: [MachOStringLiteral]?
 
     public init(cpuType: UInt32, cpuSubtype: UInt32, fileType: UInt32, is64Bit: Bool,
                 byteOrder: MachOByteOrder, loadCommandCount: Int,
-                dependencies: [MachODependency], runtimeSearchPaths: [String], symbols: [String]) {
+                dependencies: [MachODependency], runtimeSearchPaths: [String], symbols: [String], stringLiterals: [MachOStringLiteral]? = nil) {
         self.cpuType = cpuType
         self.cpuSubtype = cpuSubtype
         self.fileType = fileType
@@ -43,6 +58,7 @@ public struct MachOSliceAnalysis: Codable, Equatable, Sendable {
         self.dependencies = dependencies
         self.runtimeSearchPaths = runtimeSearchPaths
         self.symbols = symbols
+        self.stringLiterals = stringLiterals
     }
 }
 
@@ -72,6 +88,7 @@ public struct MachOAnalysis: Codable, Equatable, Sendable {
             guard slice.loadCommandCount >= 0, slice.loadCommandCount <= 100_000,
                   slice.dependencies.count <= 64, slice.runtimeSearchPaths.count <= 64,
                   slice.symbols.count <= 64,
+                  (slice.stringLiterals?.count ?? 0) <= 256,\n                  (slice.stringLiterals?.count ?? 0) <= 256,
                   slice.dependencies.allSatisfy({
                       !$0.loadCommand.isEmpty && $0.loadCommand.utf8.count <= 64 &&
                       !$0.installName.isEmpty && $0.installName.utf8.count <= 4096
@@ -84,7 +101,16 @@ public struct MachOAnalysis: Codable, Equatable, Sendable {
                 throw StaticInspectionError.malformed("Mach-O结构化分析包含重复架构声明")
             }
             let strings = slice.dependencies.flatMap { [$0.loadCommand, $0.installName] } +
-                slice.runtimeSearchPaths + slice.symbols
+                slice.runtimeSearchPaths + slice.symbols + (slice.stringLiterals ?? []).map(\.value)
+            if let literals = slice.stringLiterals {
+                for literal in literals {
+                    guard literal.sectionName == "__cstring", literal.recordIndex >= 0,
+                          literal.fileOffset >= 0, !literal.value.isEmpty,
+                          literal.value.utf8.count <= 1024 else {
+                        throw StaticInspectionError.malformed("Mach-O字符串常量记录无效或超过上限")
+                    }
+                }
+            }
             for value in strings {
                 let total = aggregateStringBytes.addingReportingOverflow(value.utf8.count)
                 guard !total.overflow, total.partialValue <= Self.maximumAggregateStringBytes else {
@@ -101,4 +127,5 @@ struct MachOLoadCommandSummary: Sendable {
     let dependencies: [MachODependency]
     let runtimeSearchPaths: [String]
     let symbols: [String]
+    let stringLiterals: [MachOStringLiteral]
 }
