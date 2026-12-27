@@ -48,7 +48,7 @@ final class PluginMaterialSetAnalysisTests: XCTestCase {
         XCTAssertEqual(edge.matchKind, .uniqueBasenameCandidate)
         XCTAssertEqual(edge.candidateTargetFileIDs, ["support"])
         XCTAssertEqual(edge.matchingArchitectureCandidateFileIDs, ["support"])
-        XCTAssertEqual(edge.sourceEvidenceReferenceID, "evidence.0001")
+        XCTAssertEqual(edge.sourceEvidenceReferenceID, "evidence.0002")
     }
 
     func testDuplicateBasenameProducesAmbiguousCandidates() throws {
