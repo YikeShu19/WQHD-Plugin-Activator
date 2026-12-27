@@ -56,6 +56,7 @@ public struct PluginMaterialSetAnalysis: Codable, Equatable {
     public static let maximumFileCount = 4_096
     public static let maximumDependencyEdgeCount = 65_536
     public static let maximumAggregateStringBytes = 4 * 1024 * 1024
+    public static let maximumAggregateReportBytes = 16 * 1024 * 1024
     public static let maximumIdentifierBytes = 128
     public static let maximumPathBytes = 4_096
 
@@ -96,6 +97,9 @@ public struct PluginMaterialSetAnalysis: Codable, Equatable {
 
         var fileByID: [String: PluginMaterialFile] = [:]
         var aggregateBytes = 0
+        var aggregateReportBytes = 0
+        var expectedEdgeCount = 0
+        let encoder = JSONEncoder()
         func add(_ value: String) throws {
             let total = aggregateBytes.addingReportingOverflow(value.utf8.count)
             guard !total.overflow, total.partialValue <= Self.maximumAggregateStringBytes else {
@@ -113,8 +117,25 @@ public struct PluginMaterialSetAnalysis: Codable, Equatable {
             }
             try add(file.id)
             try add(file.logicalPath)
+            let encodedReport = try encoder.encode(file.report)
+            let reportBytes = aggregateReportBytes.addingReportingOverflow(encodedReport.count)
+            guard !reportBytes.overflow, reportBytes.partialValue <= Self.maximumAggregateReportBytes else {
+                throw StaticInspectionError.malformed("多文件关联报告累计嵌套报告超过资源预算")
+            }
+            aggregateReportBytes = reportBytes.partialValue
+            let validatedReport = try InspectionReport.decodeValidatedJSON(encodedReport)
+            guard validatedReport == file.report else {
+                throw StaticInspectionError.malformed("多文件关联材料报告未通过完整校验")
+            }
             if let analysis = file.report.machOAnalysis {
                 try analysis.validate()
+                for slice in analysis.slices {
+                    let totalEdges = expectedEdgeCount.addingReportingOverflow(slice.dependencies.count)
+                    guard !totalEdges.overflow, totalEdges.partialValue <= Self.maximumDependencyEdgeCount else {
+                        throw StaticInspectionError.malformed("多文件依赖边数量超过上限")
+                    }
+                    expectedEdgeCount = totalEdges.partialValue
+                }
                 guard (file.report.kind == .machO && analysis.format == .thin) ||
                       (file.report.kind == .universalMachO && analysis.format == .universal) else {
                     throw StaticInspectionError.malformed("材料报告Mach-O类型与切片模型不一致")
@@ -122,6 +143,10 @@ public struct PluginMaterialSetAnalysis: Codable, Equatable {
             }
             fileByID[file.id] = file
         }
+        guard expectedEdgeCount == dependencyEdges.count else {
+            throw StaticInspectionError.malformed("多文件依赖边未完整覆盖所有Mach-O依赖记录")
+        }
+        var seenDependencyLocations = Set<String>()
 
         for edge in dependencyEdges {
             guard !edge.id.isEmpty, edge.id.utf8.count <= Self.maximumIdentifierBytes,
@@ -143,6 +168,10 @@ public struct PluginMaterialSetAnalysis: Codable, Equatable {
             guard expected.kind == edge.matchKind,
                   expected.fileIDs == edge.candidateTargetFileIDs else {
                 throw StaticInspectionError.malformed("多文件依赖候选与install name匹配结果不一致")
+            }
+            let locationKey = "\(edge.sourceFileID):\(edge.sourceSliceIndex):\(edge.dependencyIndex)"
+            guard seenDependencyLocations.insert(locationKey).inserted else {
+                throw StaticInspectionError.malformed("多文件依赖边重复引用同一依赖记录")
             }
             let sourceSlice = sourceAnalysis.slices[edge.sourceSliceIndex]
             let expectedArchitectureMatches = expected.fileIDs.filter { candidateID in
