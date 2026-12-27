@@ -30,12 +30,6 @@ final class StaticInspectorTests: XCTestCase {
     }
 
 
-    private func put64LE(_ value: UInt64, into bytes: inout [UInt8]) {
-        for shift in stride(from: 0, through: 56, by: 8) {
-            bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
-        }
-    }
-
     private func makeCStringMachO64(payload: [UInt8], cpu: UInt32 = 0x0100000c,
                                     sectionOffsetOverride: UInt32? = nil) -> [UInt8] {
         let sectionOffset = sectionOffsetOverride ?? 184
