@@ -2,6 +2,22 @@ import Foundation
 import XCTest
 @testable import WQHDCoreByteViewPrototype
 
+private final class InspectionCancellationSpy: @unchecked Sendable {
+    private let lock = NSLock()
+    private let cancelOnCheck: Int
+    private var checks = 0
+    init(cancelOnCheck: Int) { self.cancelOnCheck = cancelOnCheck }
+    func shouldCancel() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        checks += 1
+        return checks >= cancelOnCheck
+    }
+    var checkCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return checks
+    }
+}
+
 final class StaticInspectorTests: XCTestCase {
     private func put16(_ value: UInt16, into bytes: inout [UInt8]) {
         bytes += [UInt8(value & 0xff), UInt8((value >> 8) & 0xff)]
@@ -299,6 +315,16 @@ final class StaticInspectorTests: XCTestCase {
         symbol += [0x0f, 0, 0, 0]
         for _ in 0..<8 { symbol.append(0) }
         return makeMachO64(commands: [symtab], trailing: symbol + stringTable)
+    }
+
+    func testZIPInspectionObservesDeterministicCancellationDuringParsing() throws {
+        let entries = (0..<128).map { "Payload/\($0)/Plugin.dylib" }
+        let data = makeMultiEntryZIP(entries)
+        let cancellation = InspectionCancellationSpy(cancelOnCheck: 100)
+        XCTAssertThrowsError(try StaticInspector().inspect(data: data, fileName: "many-entries.zip", cancellationCheck: { cancellation.shouldCancel() })) {
+            XCTAssertEqual($0 as? StaticInspectionError, .cancelled)
+        }
+        XCTAssertGreaterThanOrEqual(cancellation.checkCount, 100)
     }
 
     func testDetectsZIPWithoutExecutingContents() throws {

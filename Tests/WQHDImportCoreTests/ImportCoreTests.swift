@@ -1053,6 +1053,18 @@ extension ImportCoreTests {
     }
 }
 
+private struct CancellationAwareBlockingInspector: StagedMaterialInspector, Sendable {
+    let entered: DispatchSemaphore
+    let resume: DispatchSemaphore
+    func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus { .ready }
+    func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String, cancellationCheck: @escaping @Sendable () -> Bool) throws -> InspectionStatus {
+        entered.signal()
+        guard resume.wait(timeout: .now() + 5) == .success else { throw TestFailure.injectedReadFailure }
+        if cancellationCheck() { throw StagingStoreError.cancelled }
+        return .ready
+    }
+}
+
 private struct ReadyInspector: StagedMaterialInspector, Sendable {
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus { .ready }
 }
@@ -4083,6 +4095,45 @@ extension ImportCoreTests {
             atPath: stagingRoot.appendingPathComponent("objects").path
         ).isEmpty)
         XCTAssertEqual(try firstRepository.loadSnapshot().batches.first?.terminalOutcome?.status, .cancelled)
+    }
+
+    func testIndependentImportManagerCanCancelAnotherDuringStaticInspection() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = DocumentSelection(displayName: "inspection-cancel.bin", declaredExtension: "bin", reportedSize: 4)
+        let batchID = UUID()
+        let enteredInspection = DispatchSemaphore(value: 0)
+        let resumeInspection = DispatchSemaphore(value: 0)
+        defer { resumeInspection.signal() }
+        let stagingRoot = root.appendingPathComponent("staging")
+        let inventoryRoot = root.appendingPathComponent("inventory")
+        let firstRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let secondRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
+        let firstManager = ImportManager(
+            sourceAdapter: FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])]),
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: firstRepository,
+            inspector: CancellationAwareBlockingInspector(entered: enteredInspection, resume: resumeInspection)
+        )
+        let secondManager = ImportManager(
+            sourceAdapter: FakeDocumentSourceAdapter(sources: [:]),
+            stagingStore: try makeStore(at: stagingRoot),
+            repository: secondRepository,
+            inspector: ReadyInspector()
+        )
+        let policy = testPolicy(single: 100, batch: 100)
+        let task = Task {
+            try await firstManager.importBatch(selections: [selection], policy: policy, batchID: batchID)
+        }
+        XCTAssertEqual(enteredInspection.wait(timeout: .now() + 3), .success)
+        _ = try await secondManager.requestCancellation(batchID: batchID)
+        resumeInspection.signal()
+        let result = try await task.value
+        XCTAssertEqual(result.batch.status, .cancelled)
+        XCTAssertEqual(result.materials.count, 1)
+        XCTAssertEqual(result.materials.first?.transferStatus, .cancelled)
+        XCTAssertNil(result.materials.first?.stagedObjectID)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: stagingRoot.appendingPathComponent("objects").path).isEmpty)
     }
 
     func testIndependentImportManagerCanCancelAnotherAfterMaterialPublication() async throws {

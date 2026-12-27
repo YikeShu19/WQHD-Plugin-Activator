@@ -5,6 +5,7 @@ public enum StaticInspectionError: Error, Equatable, CustomStringConvertible {
     case truncated(String)
     case malformed(String)
     case unsupported(String)
+    case cancelled
 
     public var code: String {
         switch self {
@@ -12,6 +13,7 @@ public enum StaticInspectionError: Error, Equatable, CustomStringConvertible {
         case .truncated: return "truncated"
         case .malformed: return "malformed"
         case .unsupported: return "unsupported"
+        case .cancelled: return "cancelled"
         }
     }
 
@@ -21,6 +23,7 @@ public enum StaticInspectionError: Error, Equatable, CustomStringConvertible {
         case .truncated(let reason): return "文件被截断：\(reason)"
         case .malformed(let reason): return "文件结构异常：\(reason)"
         case .unsupported(let reason): return "暂不支持：\(reason)"
+        case .cancelled: return "静态检查已取消"
         }
     }
 }
@@ -279,17 +282,24 @@ private struct ByteView: RandomAccessCollection {
     private let storage: UnsafeRawBufferPointer
     private let offset: Int
     private let length: Int
+    private let cancellationCheck: @Sendable () -> Bool
 
-    init(_ storage: UnsafeRawBufferPointer) {
+    init(_ storage: UnsafeRawBufferPointer, cancellationCheck: @escaping @Sendable () -> Bool) {
         self.storage = storage
         self.offset = 0
         self.length = storage.count
+        self.cancellationCheck = cancellationCheck
     }
 
-    private init(storage: UnsafeRawBufferPointer, offset: Int, length: Int) {
+    private init(storage: UnsafeRawBufferPointer, offset: Int, length: Int, cancellationCheck: @escaping @Sendable () -> Bool) {
         self.storage = storage
         self.offset = offset
         self.length = length
+        self.cancellationCheck = cancellationCheck
+    }
+
+    func checkCancellation() throws {
+        if cancellationCheck() { throw StaticInspectionError.cancelled }
     }
 
     var startIndex: Int { 0 }
@@ -305,7 +315,8 @@ private struct ByteView: RandomAccessCollection {
         return ByteView(
             storage: storage,
             offset: offset + bounds.lowerBound,
-            length: bounds.count
+            length: bounds.count,
+            cancellationCheck: cancellationCheck
         )
     }
 
@@ -325,14 +336,19 @@ public struct StaticInspector: Sendable {
         self.maximumInputBytes = max(0, min(maximumInputBytes, 256 * 1024 * 1024))
     }
 
-    public func inspect(data: Data, fileName: String) throws -> InspectionReport {
+    public func inspect(
+        data: Data,
+        fileName: String,
+        cancellationCheck: @escaping @Sendable () -> Bool = { false }
+    ) throws -> InspectionReport {
         guard data.count <= maximumInputBytes else {
             throw StaticInspectionError.inputTooLarge(limit: maximumInputBytes)
         }
 
         // The view is valid only inside this closure. No full [UInt8](data) copy is made.
         return try data.withUnsafeBytes { rawBuffer in
-            let bytes = ByteView(rawBuffer)
+            let bytes = ByteView(rawBuffer, cancellationCheck: cancellationCheck)
+            try bytes.checkCancellation()
             let kind = Self.detectKind(bytes)
             let facts: [String]
             var archiveTree: ArchiveTree?
@@ -359,6 +375,7 @@ public struct StaticInspector: Sendable {
                 facts = ["未匹配当前支持的Mach-O、ar/Deb或ZIP签名。"]
             }
 
+            try bytes.checkCancellation()
             return InspectionReport(
                 fileName: fileName,
                 byteCount: data.count,
@@ -495,6 +512,7 @@ public struct StaticInspector: Sendable {
         let maximumStringTableBytes = 8 * 1024 * 1024
 
         for index in 0..<commandCount {
+            try b.checkCancellation()
             guard cursor >= headerSize, cursor <= commandEnd - 8 else {
                 throw StaticInspectionError.truncated("第\(index)条Load Command头部不完整")
             }
@@ -576,6 +594,7 @@ public struct StaticInspector: Sendable {
                     throw StaticInspectionError.malformed("segment Load Command长度与section数量不一致")
                 }
                 for sectionIndex in 0..<sectionCount {
+                    try b.checkCancellation()
                     let section = cursor + fixedSize + sectionIndex * sectionSize
                     let nameBytes = Array(b[section..<(section + 16)])
                     let nul = nameBytes.firstIndex(of: 0) ?? nameBytes.count
@@ -616,8 +635,12 @@ public struct StaticInspector: Sendable {
                     var stringCursor = sectionOffset
                     var sectionRecordIndex = 0
                     while stringCursor < sectionEnd {
+                        try b.checkCancellation()
                         let start = stringCursor
-                        while stringCursor < sectionEnd && b[stringCursor] != 0 { stringCursor += 1 }
+                        while stringCursor < sectionEnd && b[stringCursor] != 0 {
+                            if (stringCursor & 0xFF) == 0 { try b.checkCancellation() }
+                            stringCursor += 1
+                        }
                         guard stringCursor < sectionEnd else {
                             throw StaticInspectionError.malformed("__cstring字符串缺少区段内NUL终止符")
                         }
@@ -677,6 +700,7 @@ public struct StaticInspector: Sendable {
                 }
                 if symbolCount > 0 && stringSize > 0 {
                     for symbolIndex in 0..<symbolCount where symbolFacts.count < maximumRenderedSymbols {
+                        try b.checkCancellation()
                         let entry = symbolOffset + symbolIndex * entrySize
                         let stringIndex = Int(try readUInt32(b, entry, littleEndian: littleEndian))
                         let typeOffset = entry + 4
@@ -786,6 +810,7 @@ public struct StaticInspector: Sendable {
         var slices: [(start: Int, end: Int, cpu: UInt32, subtype: UInt32, align: UInt32, name: String)] = []
         var architectureKeys = Set<String>()
         for index in 0..<count {
+            try b.checkCancellation()
             let base = 8 + index * entrySize
             let cpu = try readUInt32(b, base, littleEndian: isLittle)
             let subtype = try readUInt32(b, base + 4, littleEndian: isLittle)
@@ -844,6 +869,7 @@ public struct StaticInspector: Sendable {
         // hostile fat tables from making the same large byte range be copied repeatedly.
         var sliceAnalyses: [MachOSliceAnalysis] = []
         for slice in slices {
+            try b.checkCancellation()
             let result = try inspectThinMachO(b[slice.start..<slice.end])
             sliceAnalyses.append(result.analysis)
         }
@@ -867,6 +893,7 @@ public struct StaticInspector: Sendable {
         let maximumARNameBytes = 4096
         var memberCount = 0
         while offset < b.count {
+            try b.checkCancellation()
             guard memberCount < maximumArchiveEntries else {
                 throw StaticInspectionError.malformed("ar成员数量超过\(maximumArchiveEntries)")
             }
@@ -923,7 +950,10 @@ public struct StaticInspector: Sendable {
                     throw StaticInspectionError.malformed("GNU ar长文件名偏移无效")
                 }
                 var end = nameOffset
-                while end < gnuNameTable.count && gnuNameTable[end] != 0x0a && gnuNameTable[end] != 0 { end += 1 }
+                while end < gnuNameTable.count && gnuNameTable[end] != 0x0a && gnuNameTable[end] != 0 {
+                    if (end & 0xFF) == 0 { try b.checkCancellation() }
+                    end += 1
+                }
                 guard end < gnuNameTable.count else {
                     throw StaticInspectionError.malformed("GNU ar长文件名缺少终止符")
                 }
@@ -954,6 +984,7 @@ public struct StaticInspector: Sendable {
         }
         var seen = Set<String>()
         for member in rawMembers {
+            try b.checkCancellation()
             guard seen.insert(member.name).inserted else {
                 throw StaticInspectionError.malformed("ar存在重复成员名称：\(member.name)")
             }
@@ -981,6 +1012,7 @@ public struct StaticInspector: Sendable {
         var eocd: Int?
         if b.count >= 22 {
             for candidate in stride(from: b.count - 22, through: lowerBound, by: -1) {
+                try b.checkCancellation()
                 if b[candidate] == 0x50 && b[candidate + 1] == 0x4b &&
                    b[candidate + 2] == 0x05 && b[candidate + 3] == 0x06 {
                     let comment = Int(try readUInt16(b, candidate + 20, littleEndian: true))
@@ -1023,6 +1055,7 @@ public struct StaticInspector: Sendable {
         var encryptedCount = 0
         var compressionMethods = Set<Int>()
         for index in 0..<totalEntries {
+            try b.checkCancellation()
             guard cursor <= centralEnd - 46 else { throw StaticInspectionError.truncated("ZIP第\(index)条中央目录头部不完整") }
             guard Array(b[cursor..<(cursor + 4)]) == [0x50, 0x4b, 0x01, 0x02] else {
                 throw StaticInspectionError.malformed("ZIP中央目录签名无效")
@@ -1052,6 +1085,7 @@ public struct StaticInspector: Sendable {
             var extraCursor = extraStart
             let extraEnd = extraStart + extraLength
             while extraCursor < extraEnd {
+                try b.checkCancellation()
                 guard extraEnd - extraCursor >= 4 else { throw StaticInspectionError.malformed("ZIP扩展字段头部不完整") }
                 let fieldID = Int(try readUInt16(b, extraCursor, littleEndian: true))
                 let fieldSize = Int(try readUInt16(b, extraCursor + 2, littleEndian: true))
@@ -1101,6 +1135,7 @@ public struct StaticInspector: Sendable {
             let localExtraEnd = dataStart
             var localExtraCursor = localNameEnd
             while localExtraCursor < localExtraEnd {
+                try b.checkCancellation()
                 guard localExtraEnd - localExtraCursor >= 4 else { throw StaticInspectionError.malformed("ZIP本地扩展字段头部不完整") }
                 let fieldID = Int(try readUInt16(b, localExtraCursor, littleEndian: true))
                 let fieldSize = Int(try readUInt16(b, localExtraCursor + 2, littleEndian: true))

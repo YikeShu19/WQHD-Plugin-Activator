@@ -21,6 +21,13 @@ public final class ImportCancellation: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Throttled parser checkpoints avoid a manifest read for every parsed record.
+    /// Persistent cancellation is re-read every interval checkpoints.
+    public func makeCheckpoint(interval: Int = 64) -> @Sendable () -> Bool {
+        let checkpoint = ImportCancellationCheckpoint(cancellation: self, interval: max(1, interval))
+        return { checkpoint.shouldCancel() }
+    }
+
     public var isCancelled: Bool {
         lock.lock()
         let localCancellation = cancelled
@@ -40,5 +47,24 @@ public final class ImportCancellation: @unchecked Sendable {
         guard !cancelled else { return false }
         try operation()
         return true
+    }
+}
+
+
+private final class ImportCancellationCheckpoint: @unchecked Sendable {
+    private let lock = NSLock()
+    private let cancellation: ImportCancellation
+    private let interval: Int
+    private var invocationCount = 0
+    init(cancellation: ImportCancellation, interval: Int) {
+        self.cancellation = cancellation
+        self.interval = interval
+    }
+    func shouldCancel() -> Bool {
+        lock.lock()
+        invocationCount += 1
+        let shouldPoll = invocationCount == 1 || invocationCount % interval == 0
+        lock.unlock()
+        return shouldPoll && cancellation.isCancelled
     }
 }

@@ -2,6 +2,15 @@ import Foundation
 
 public protocol StagedMaterialInspector: Sendable {
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus
+    func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String, cancellationCheck: @escaping @Sendable () -> Bool) throws -> InspectionStatus
+}
+
+public extension StagedMaterialInspector {
+    /// Compatibility path for inspectors without mid-operation cancellation support.
+    func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String, cancellationCheck: @escaping @Sendable () -> Bool) throws -> InspectionStatus {
+        if cancellationCheck() { throw StagingStoreError.cancelled }
+        return try inspect(objectID: objectID, fileName: fileName, expectedByteCount: expectedByteCount, expectedSHA256: expectedSHA256)
+    }
 }
 
 public struct ImportBatchResult: Sendable, Equatable {
@@ -169,7 +178,8 @@ public actor ImportManager {
                         objectID: receipt.stagedObjectID,
                         fileName: SafeDisplayName.normalize(selection.displayName),
                         expectedByteCount: receipt.byteCount,
-                        expectedSHA256: receipt.sha256
+                        expectedSHA256: receipt.sha256,
+                        cancellationCheck: cancellation.makeCheckpoint(interval: 64)
                     )
                 } catch {
                     let cancellationWasPersisted = try hasPersistentCancellation(

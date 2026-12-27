@@ -16,14 +16,15 @@ public struct StagedObjectInspector: StagedMaterialInspector, Sendable {
         objectID: UUID,
         fileName: String,
         expectedByteCount: Int64,
-        expectedSHA256: String
+        expectedSHA256: String,
+        cancellationCheck: @escaping @Sendable () -> Bool = { false }
     ) throws -> InspectionReport {
         try stagingStore.withVerifiedReadOnlyData(
             objectID: objectID,
             expectedByteCount: expectedByteCount,
             expectedSHA256: expectedSHA256
         ) { data in
-            try parser.inspect(data: data, fileName: fileName)
+            try parser.inspect(data: data, fileName: fileName, cancellationCheck: cancellationCheck)
         }
     }
 
@@ -33,12 +34,23 @@ public struct StagedObjectInspector: StagedMaterialInspector, Sendable {
         expectedByteCount: Int64,
         expectedSHA256: String
     ) throws -> InspectionStatus {
+        try inspect(objectID: objectID, fileName: fileName, expectedByteCount: expectedByteCount, expectedSHA256: expectedSHA256, cancellationCheck: { false })
+    }
+
+    public func inspect(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String,
+        cancellationCheck: @escaping @Sendable () -> Bool
+    ) throws -> InspectionStatus {
         do {
             let report = try inspectReport(
                 objectID: objectID,
                 fileName: fileName,
                 expectedByteCount: expectedByteCount,
-                expectedSHA256: expectedSHA256
+                expectedSHA256: expectedSHA256,
+                cancellationCheck: cancellationCheck
             )
             return report.kind == .unknown ? .unsupported : .ready
         } catch let error as StaticInspectionError {
@@ -47,6 +59,7 @@ public struct StagedObjectInspector: StagedMaterialInspector, Sendable {
             case .malformed: return .malformed
             case .unsupported: return .unsupported
             case .inputTooLarge: return .failed
+            case .cancelled: throw StagingStoreError.cancelled
             }
         }
     }
