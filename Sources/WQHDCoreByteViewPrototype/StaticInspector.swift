@@ -482,6 +482,11 @@ public struct StaticInspector: Sendable {
         var dependencies: [MachODependency] = []
         var runtimePaths: [String] = []
         var symbolFacts: [String] = []
+        var stringLiterals: [MachOStringLiteral] = []
+        var omittedStringLiteralCount = 0
+        var aggregateCStringBytes = 0
+        var aggregateCStringSectionBytes = 0
+        var cstringRanges: [(start: Int, end: Int)] = []
         var seenSymtab = false
         let maximumRenderedCommands = 128
         let maximumRenderedDependencies = 64
@@ -588,6 +593,7 @@ public struct StaticInspector: Sendable {
                     if sectionLength == 0 { continue }
                     cstringRanges.append((sectionOffset, sectionEnd))
                     var stringCursor = sectionOffset
+                    var sectionRecordIndex = 0
                     while stringCursor < sectionEnd {
                         let start = stringCursor
                         while stringCursor < sectionEnd && b[stringCursor] != 0 { stringCursor += 1 }
@@ -595,6 +601,8 @@ public struct StaticInspector: Sendable {
                             throw StaticInspectionError.malformed("__cstring字符串缺少区段内NUL终止符")
                         }
                         let length = stringCursor - start
+                        let currentSectionRecordIndex = sectionRecordIndex
+                        sectionRecordIndex += 1
                         stringCursor += 1
                         if length == 0 { continue }
                         guard length <= 1024 else {
@@ -616,8 +624,8 @@ public struct StaticInspector: Sendable {
                             continue
                         }
                         stringLiterals.append(MachOStringLiteral(
-                            sectionName: "__cstring", recordIndex: stringLiterals.count,
-                            fileOffset: start, value: value
+                            sectionName: "__cstring", sectionIndex: sectionIndex,
+                            recordIndex: currentSectionRecordIndex, fileOffset: start, value: value
                         ))
                     }
                 }
