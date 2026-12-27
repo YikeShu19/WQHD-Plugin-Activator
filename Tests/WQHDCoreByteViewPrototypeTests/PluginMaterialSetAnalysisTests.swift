@@ -139,6 +139,22 @@ final class PluginMaterialSetAnalysisTests: XCTestCase {
         XCTAssertThrowsError(try PluginMaterialSetAnalysis.decodeValidatedJSON(forged))
     }
 
+    func testValidatedJSONRejectsOmittedDependencyEdge() throws {
+        let source = try report(fileName: "main.dylib", slices: [
+            slice(dependencies: ["@rpath/libSupport.dylib"])
+        ])
+        let target = try report(fileName: "libSupport.dylib", slices: [slice()])
+        let result = try PluginMaterialSetAnalysis(files: [
+            PluginMaterialFile(id: "main", logicalPath: "main.dylib", report: source),
+            PluginMaterialFile(id: "support", logicalPath: "libSupport.dylib", report: target)
+        ])
+        let encoded = try JSONEncoder().encode(result)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object["dependencyEdges"] = [[String: Any]]()
+        let forged = try JSONSerialization.data(withJSONObject: object)
+        XCTAssertThrowsError(try PluginMaterialSetAnalysis.decodeValidatedJSON(forged))
+    }
+
     func testRejectsDuplicateMaterialIDs() throws {
         let first = try report(fileName: "a.dylib", slices: [slice()])
         let second = try report(fileName: "b.dylib", slices: [slice()])
