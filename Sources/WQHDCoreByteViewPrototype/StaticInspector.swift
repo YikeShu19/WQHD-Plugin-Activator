@@ -625,7 +625,7 @@ public struct StaticInspector: Sendable {
                         }
                         stringLiterals.append(MachOStringLiteral(
                             sectionName: "__cstring", sectionIndex: sectionIndex,
-                            recordIndex: currentSectionRecordIndex, fileOffset: start, value: value
+                            recordIndex: stringLiterals.count, fileOffset: start, value: value
                         ))
                     }
                 }
@@ -695,7 +695,8 @@ public struct StaticInspector: Sendable {
         facts.append("__cstring可打印常量：\(stringLiterals.count)项；另有\(omittedStringLiteralCount)项因资源上限、编码或空值策略未收录。仅为静态字节观察。")
         return MachOLoadCommandSummary(
             facts: facts, dependencies: dependencies,
-            runtimeSearchPaths: runtimePaths, symbols: symbolFacts, stringLiterals: stringLiterals
+            runtimeSearchPaths: runtimePaths, symbols: symbolFacts, stringLiterals: stringLiterals,
+            omittedStringLiteralCount: omittedStringLiteralCount
         )
     }
 
@@ -728,7 +729,9 @@ public struct StaticInspector: Sendable {
             cpuType: cpu, cpuSubtype: subtype, fileType: fileType,
             is64Bit: is64Bit, byteOrder: littleEndian ? .littleEndian : .bigEndian,
             loadCommandCount: Int(commandCount), dependencies: commandSummary.dependencies,
-            runtimeSearchPaths: commandSummary.runtimeSearchPaths, symbols: commandSummary.symbols, stringLiterals: commandSummary.stringLiterals
+            runtimeSearchPaths: commandSummary.runtimeSearchPaths, symbols: commandSummary.symbols,
+            stringLiterals: commandSummary.stringLiterals,
+            omittedStringLiteralCount: commandSummary.omittedStringLiteralCount
         )
         return ([
             "位数：\(is64Bit ? 64 : 32)-bit",

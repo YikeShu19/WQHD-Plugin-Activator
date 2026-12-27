@@ -134,4 +134,5 @@ struct MachOLoadCommandSummary: Sendable {
     let runtimeSearchPaths: [String]
     let symbols: [String]
     let stringLiterals: [MachOStringLiteral]
+    let omittedStringLiteralCount: Int
 }
