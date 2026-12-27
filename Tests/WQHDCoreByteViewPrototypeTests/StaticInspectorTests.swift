@@ -31,7 +31,10 @@ final class StaticInspectorTests: XCTestCase {
 
 
     private func makeCStringMachO64(payload: [UInt8], cpu: UInt32 = 0x0100000c,
-                                    sectionOffsetOverride: UInt32? = nil) -> [UInt8] {
+                                    sectionOffsetOverride: UInt32? = nil,
+                                    sectionFlagsOverride: UInt32? = nil,
+                                    segmentFileOffsetOverride: UInt64? = nil,
+                                    segmentFileSizeOverride: UInt64? = nil) -> [UInt8] {
         let sectionOffset = sectionOffsetOverride ?? 184
         var bytes: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]
         put32(cpu, into: &bytes); put32(0, into: &bytes)
@@ -40,13 +43,14 @@ final class StaticInspectorTests: XCTestCase {
         put32(0x19, into: &bytes); put32(152, into: &bytes)
         bytes += Array("__TEXT".utf8) + Array(repeating: 0, count: 10)
         put64LE(0, into: &bytes); put64LE(UInt64(184 + payload.count), into: &bytes)
-        put64LE(0, into: &bytes); put64LE(UInt64(184 + payload.count), into: &bytes)
+        put64LE(segmentFileOffsetOverride ?? 0, into: &bytes)
+        put64LE(segmentFileSizeOverride ?? UInt64(184 + payload.count), into: &bytes)
         put32(7, into: &bytes); put32(5, into: &bytes); put32(1, into: &bytes); put32(0, into: &bytes)
         bytes += Array("__cstring".utf8) + Array(repeating: 0, count: 7)
         bytes += Array("__TEXT".utf8) + Array(repeating: 0, count: 10)
         put64LE(184, into: &bytes); put64LE(UInt64(payload.count), into: &bytes)
         put32(sectionOffset, into: &bytes); put32(0, into: &bytes)
-        put32(0, into: &bytes); put32(0, into: &bytes); put32(2, into: &bytes)
+        put32(0, into: &bytes); put32(0, into: &bytes); put32(sectionFlagsOverride ?? 2, into: &bytes)
         put32(0, into: &bytes); put32(0, into: &bytes); put32(0, into: &bytes)
         bytes += payload
         return bytes
@@ -1034,6 +1038,41 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertNoThrow(try legacy.validate())
     }
 
+    func testMachOAnalysisRejectsInvalidCStringRecordIndexesAndBudgets() throws {
+        let valid = MachOSliceAnalysis(
+            cpuType: 0x0100000c, cpuSubtype: 0, fileType: 6, is64Bit: true,
+            byteOrder: .littleEndian, loadCommandCount: 0, dependencies: [],
+            runtimeSearchPaths: [], symbols: [],
+            stringLiterals: [
+                MachOStringLiteral(sectionName: "__cstring", sectionIndex: 0, recordIndex: 0, fileOffset: 100, value: "A"),
+                MachOStringLiteral(sectionName: "__cstring", sectionIndex: 0, recordIndex: 1, fileOffset: 102, value: "B")
+            ]
+        )
+        XCTAssertNoThrow(try MachOAnalysis(format: .thin, slices: [valid]))
+        let duplicateIndex = MachOSliceAnalysis(
+            cpuType: 0x0100000c, cpuSubtype: 0, fileType: 6, is64Bit: true,
+            byteOrder: .littleEndian, loadCommandCount: 0, dependencies: [],
+            runtimeSearchPaths: [], symbols: [],
+            stringLiterals: [
+                MachOStringLiteral(sectionName: "__cstring", sectionIndex: 0, recordIndex: 0, fileOffset: 100, value: "A"),
+                MachOStringLiteral(sectionName: "__cstring", sectionIndex: 0, recordIndex: 0, fileOffset: 102, value: "B")
+            ]
+        )
+        XCTAssertThrowsError(try MachOAnalysis(format: .thin, slices: [duplicateIndex]))
+        let oversized = MachOSliceAnalysis(
+            cpuType: 0x0100000c, cpuSubtype: 0, fileType: 6, is64Bit: true,
+            byteOrder: .littleEndian, loadCommandCount: 0, dependencies: [],
+            runtimeSearchPaths: [], symbols: [],
+            stringLiterals: [
+                MachOStringLiteral(sectionName: "__cstring", sectionIndex: 0, recordIndex: 0,
+                                   fileOffset: 100, value: String(repeating: "A", count: 1024)),
+                MachOStringLiteral(sectionName: "__cstring", sectionIndex: 0, recordIndex: 1,
+                                   fileOffset: 1125, value: String(repeating: "B", count: 1024))
+            ]
+        )
+        XCTAssertNoThrow(try MachOAnalysis(format: .thin, slices: [oversized]))
+    }
+
     func testMachOAnalysisIsIncludedInValidatedJSONRoundTrip() throws {
         let report = try StaticInspector().inspect(
             data: Data(makeSymbolTableMachO64(symbolName: "_StructuredEntry")), fileName: "structured.dylib"
@@ -1180,6 +1219,21 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertThrowsError(try StaticInspector().inspect(
             data: Data(makeCStringMachO64(payload: [65, 0], sectionOffsetOverride: UInt32.max)),
             fileName: "out-of-range"
+        ))
+    }
+
+    func testCStringSectionRequiresCStringTypeAndOwningSegmentFileRange() {
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: [65, 0], sectionFlagsOverride: 0)),
+            fileName: "wrong-section-type"
+        ))
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: [65, 0], segmentFileSizeOverride: 184)),
+            fileName: "outside-owning-segment"
+        ))
+        XCTAssertThrowsError(try StaticInspector().inspect(
+            data: Data(makeCStringMachO64(payload: [65, 0], segmentFileOffsetOverride: 185)),
+            fileName: "before-owning-segment"
         ))
     }
 

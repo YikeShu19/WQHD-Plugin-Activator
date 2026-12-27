@@ -109,12 +109,16 @@ public struct MachOAnalysis: Codable, Equatable, Sendable {
             let strings = slice.dependencies.flatMap { [$0.loadCommand, $0.installName] } +
                 slice.runtimeSearchPaths + slice.symbols + (slice.stringLiterals ?? []).map(\.value)
             if let literals = slice.stringLiterals {
-                for literal in literals {
-                    guard literal.sectionName == "__cstring", literal.sectionIndex >= 0, literal.recordIndex >= 0,
-                          literal.fileOffset >= 0, !literal.value.isEmpty,
-                          literal.value.utf8.count <= 1024 else {
-                        throw StaticInspectionError.malformed("Mach-O字符串常量记录无效或超过上限")
+                var literalByteCount = 0
+                for (recordIndex, literal) in literals.enumerated() {
+                    let nextLiteralBytes = literalByteCount.addingReportingOverflow(literal.value.utf8.count)
+                    guard literal.sectionName == "__cstring", literal.sectionIndex >= 0, literal.sectionIndex < 4096,
+                          literal.recordIndex == recordIndex, literal.fileOffset >= 0,
+                          !literal.value.isEmpty, literal.value.utf8.count <= 1024,
+                          !nextLiteralBytes.overflow, nextLiteralBytes.partialValue <= 65_536 else {
+                        throw StaticInspectionError.malformed("Mach-O字符串常量记录索引、范围或资源预算无效")
                     }
+                    literalByteCount = nextLiteralBytes.partialValue
                 }
             }
             for value in strings {

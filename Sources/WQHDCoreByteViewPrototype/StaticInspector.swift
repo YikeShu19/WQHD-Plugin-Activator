@@ -557,6 +557,16 @@ public struct StaticInspector: Sendable {
                 guard sectionCount <= 4096 else {
                     throw StaticInspectionError.malformed("Mach-O section数量超过4096")
                 }
+                let segmentFileOffset = isSegment64 ?
+                    try readUInt64(b, cursor + 40, littleEndian: littleEndian) :
+                    UInt64(try readUInt32(b, cursor + 32, littleEndian: littleEndian))
+                let segmentFileSize = isSegment64 ?
+                    try readUInt64(b, cursor + 48, littleEndian: littleEndian) :
+                    UInt64(try readUInt32(b, cursor + 36, littleEndian: littleEndian))
+                let segmentFileEnd = segmentFileOffset.addingReportingOverflow(segmentFileSize)
+                guard !segmentFileEnd.overflow, segmentFileEnd.partialValue <= UInt64(b.count) else {
+                    throw StaticInspectionError.malformed("Mach-O segment文件范围越界或溢出")
+                }
                 let sectionBytes = sectionCount.multipliedReportingOverflow(by: sectionSize)
                 guard !sectionBytes.overflow else {
                     throw StaticInspectionError.malformed("Mach-O section表长度溢出")
@@ -573,14 +583,25 @@ public struct StaticInspector: Sendable {
                         throw StaticInspectionError.malformed("Mach-O section名称不是有效UTF-8")
                     }
                     guard sectionName == "__cstring" else { continue }
+                    let sectionFlags = try readUInt32(b, section + (isSegment64 ? 64 : 56), littleEndian: littleEndian)
+                    guard (sectionFlags & 0x000000ff) == 0x2 else {
+                        throw StaticInspectionError.malformed("__cstring区段类型不是S_CSTRING_LITERALS")
+                    }
                     let sectionSizeValue: UInt64 = isSegment64 ?
                         try readUInt64(b, section + 40, littleEndian: littleEndian) :
                         UInt64(try readUInt32(b, section + 36, littleEndian: littleEndian))
-                    let sectionOffset = Int(try readUInt32(b, section + (isSegment64 ? 48 : 40), littleEndian: littleEndian))
-                    guard sectionSizeValue <= 1_048_576, sectionSizeValue <= UInt64(Int.max) else {
+                    let sectionOffsetValue = UInt64(try readUInt32(b, section + (isSegment64 ? 48 : 40), littleEndian: littleEndian))
+                    guard sectionSizeValue <= 1_048_576, sectionSizeValue <= UInt64(Int.max),
+                          sectionOffsetValue >= segmentFileOffset else {
                         throw StaticInspectionError.malformed("__cstring区段超过1MiB安全上限")
                     }
                     let sectionLength = Int(sectionSizeValue)
+                    let sectionEndValue = sectionOffsetValue.addingReportingOverflow(sectionSizeValue)
+                    guard !sectionEndValue.overflow, sectionEndValue.partialValue <= segmentFileEnd.partialValue,
+                          sectionOffsetValue <= UInt64(Int.max) else {
+                        throw StaticInspectionError.malformed("__cstring区段不在所属segment文件范围内")
+                    }
+                    let sectionOffset = Int(sectionOffsetValue)
                     let sectionBudget = aggregateCStringSectionBytes.addingReportingOverflow(sectionLength)
                     guard !sectionBudget.overflow, sectionBudget.partialValue <= 4 * 1024 * 1024 else {
                         throw StaticInspectionError.malformed("__cstring区段累计范围超过4MiB安全预算")
