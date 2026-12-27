@@ -66,7 +66,7 @@ public enum InspectionReportExporter {
             ]
             for node in tree.nodes.prefix(maximumRenderedArchiveNodes) {
                 let classification = node.fileClassification.map {
-                    "；类型候选：\($0.kind.rawValue)，依据：\($0.basis.rawValue)，观察值：\($0.observedValue)"
+                    "；类型候选：\($0.kind.rawValue)，依据：\($0.basis.rawValue)，观察值：\(inline($0.observedValue))"
                 } ?? ""
                 lines.append("- \(inline(node.path))（\(node.kind.rawValue)\(node.isImplicit ? "，隐式目录" : "")\(classification)）")
             }

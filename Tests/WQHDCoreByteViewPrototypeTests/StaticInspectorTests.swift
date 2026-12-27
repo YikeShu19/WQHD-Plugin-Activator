@@ -1295,7 +1295,7 @@ final class StaticInspectorTests: XCTestCase {
 
         let markdown = try InspectionReportExporter.renderMarkdown(report)
         XCTAssertTrue(markdown.contains("## 证据索引"))
-        XCTAssertTrue(markdown.contains("evidence."))
+        XCTAssertTrue(markdown.contains("evidence\\."))
         XCTAssertTrue(markdown.contains("## 静态功能候选线索"))
         XCTAssertTrue(markdown.contains("E0"))
         XCTAssertTrue(markdown.contains("不证明插件已加载"))
@@ -1311,7 +1311,7 @@ final class StaticInspectorTests: XCTestCase {
             evidenceLevel: "E0"
         )
         let markdown = try InspectionReportExporter.renderMarkdown(report)
-        XCTAssertTrue(markdown.contains("first line \\#\\# forged heading[31m"))
+        XCTAssertTrue(markdown.contains("first line \\#\\# forged heading\\[31m"))
         XCTAssertFalse(markdown.contains("\n## forged heading"))
     }
 
@@ -1323,10 +1323,18 @@ final class StaticInspectorTests: XCTestCase {
             facts: ["legacy observation"],
             evidenceLevel: "E0"
         )
-        let markdown = try InspectionReportExporter.renderMarkdown(report)
+        let currentJSON = try JSONEncoder().encode(report)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: currentJSON) as? [String: Any])
+        object.removeValue(forKey: "evidenceIndex")
+        object.removeValue(forKey: "staticFeatureHints")
+        let legacyJSON = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let legacyReport = try InspectionReport.decodeValidatedJSON(legacyJSON)
+        XCTAssertNil(legacyReport.evidenceIndex)
+        XCTAssertNil(legacyReport.staticFeatureHints)
+        let markdown = try InspectionReportExporter.renderMarkdown(legacyReport)
         XCTAssertTrue(markdown.contains("此旧版报告未包含结构化证据索引"))
         XCTAssertTrue(markdown.contains("此旧版报告未包含功能线索索引"))
-        XCTAssertNoThrow(try InspectionReportExporter.encodeJSON(report))
+        XCTAssertNoThrow(try InspectionReportExporter.encodeJSON(legacyReport))
     }
 
     func testPluginMaterialSetExporterIncludesDependencyCandidatesAndNestedReports() throws {
@@ -1351,7 +1359,7 @@ final class StaticInspectorTests: XCTestCase {
         XCTAssertTrue(markdown.contains("WQHD插件材料集离线分析报告"))
         XCTAssertTrue(markdown.contains("source"))
         XCTAssertTrue(markdown.contains("target"))
-        XCTAssertTrue(markdown.contains("@rpath/Target.dylib"))
+        XCTAssertTrue(markdown.contains("@rpath/Target\\.dylib"))
         XCTAssertTrue(markdown.contains("uniqueBasenameCandidate"))
         XCTAssertTrue(markdown.contains("不证明依赖会被加载"))
     }
