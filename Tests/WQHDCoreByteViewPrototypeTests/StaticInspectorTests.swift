@@ -1282,4 +1282,78 @@ final class StaticInspectorTests: XCTestCase {
         }
     }
 
+    func testInspectionReportExporterProducesDeterministicJSONAndEvidenceRichMarkdown() throws {
+        let command = makeDylibCommand(0x0000000c, path: "/System/Library/Frameworks/Network.framework/Network")
+        let report = try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: [command])),
+            fileName: "Network.dylib"
+        )
+        let firstJSON = try InspectionReportExporter.encodeJSON(report)
+        let secondJSON = try InspectionReportExporter.encodeJSON(report)
+        XCTAssertEqual(firstJSON, secondJSON)
+        XCTAssertEqual(try InspectionReport.decodeValidatedJSON(firstJSON), report)
+
+        let markdown = try InspectionReportExporter.renderMarkdown(report)
+        XCTAssertTrue(markdown.contains("## 证据索引"))
+        XCTAssertTrue(markdown.contains("evidence."))
+        XCTAssertTrue(markdown.contains("## 静态功能候选线索"))
+        XCTAssertTrue(markdown.contains("E0"))
+        XCTAssertTrue(markdown.contains("不证明插件已加载"))
+        XCTAssertTrue(markdown.contains("不验证运行时加载"))
+    }
+
+    func testInspectionReportMarkdownEscapesInjectedHeadingsAndControlCharacters() throws {
+        let report = InspectionReport(
+            fileName: "plugin[one].dylib",
+            byteCount: 3,
+            kind: .unknown,
+            facts: ["first line\n## forged heading\u{001B}[31m"],
+            evidenceLevel: "E0"
+        )
+        let markdown = try InspectionReportExporter.renderMarkdown(report)
+        XCTAssertTrue(markdown.contains("first line ## forged heading[31m"))
+        XCTAssertFalse(markdown.contains("\n## forged heading"))
+    }
+
+    func testInspectionReportExporterSupportsLegacyReportsWithoutEvidenceIndexes() throws {
+        let report = InspectionReport(
+            fileName: "legacy.bin",
+            byteCount: 1,
+            kind: .unknown,
+            facts: ["legacy observation"],
+            evidenceLevel: "E0"
+        )
+        let markdown = try InspectionReportExporter.renderMarkdown(report)
+        XCTAssertTrue(markdown.contains("此旧版报告未包含结构化证据索引"))
+        XCTAssertTrue(markdown.contains("此旧版报告未包含功能线索索引"))
+        XCTAssertNoThrow(try InspectionReportExporter.encodeJSON(report))
+    }
+
+    func testPluginMaterialSetExporterIncludesDependencyCandidatesAndNestedReports() throws {
+        let sourceCommand = makeDylibCommand(0x0000000c, path: "@rpath/Target.dylib")
+        let sourceReport = try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: [sourceCommand])),
+            fileName: "Source.dylib"
+        )
+        let targetReport = try StaticInspector().inspect(
+            data: Data(makeMachO64(commands: [])),
+            fileName: "Target.dylib"
+        )
+        let analysis = try PluginMaterialSetAnalysis(files: [
+            PluginMaterialFile(id: "source", logicalPath: "Source.dylib", report: sourceReport),
+            PluginMaterialFile(id: "target", logicalPath: "Frameworks/Target.dylib", report: targetReport)
+        ])
+        let firstJSON = try InspectionReportExporter.encodeJSON(analysis)
+        XCTAssertEqual(firstJSON, try InspectionReportExporter.encodeJSON(analysis))
+        XCTAssertEqual(try PluginMaterialSetAnalysis.decodeValidatedJSON(firstJSON), analysis)
+
+        let markdown = try InspectionReportExporter.renderMarkdown(analysis)
+        XCTAssertTrue(markdown.contains("WQHD插件材料集离线分析报告"))
+        XCTAssertTrue(markdown.contains("source"))
+        XCTAssertTrue(markdown.contains("target"))
+        XCTAssertTrue(markdown.contains("@rpath/Target.dylib"))
+        XCTAssertTrue(markdown.contains("uniqueBasenameCandidate"))
+        XCTAssertTrue(markdown.contains("不证明依赖会被加载"))
+    }
+
 }
