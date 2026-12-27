@@ -1311,7 +1311,7 @@ final class StaticInspectorTests: XCTestCase {
             evidenceLevel: "E0"
         )
         let markdown = try InspectionReportExporter.renderMarkdown(report)
-        XCTAssertTrue(markdown.contains("first line ## forged heading[31m"))
+        XCTAssertTrue(markdown.contains("first line \\#\\# forged heading[31m"))
         XCTAssertFalse(markdown.contains("\n## forged heading"))
     }
 

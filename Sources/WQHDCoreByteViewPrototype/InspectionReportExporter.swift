@@ -185,9 +185,9 @@ public enum InspectionReportExporter {
             for line in nested.split(separator: "\n", omittingEmptySubsequences: false) {
                 let value = String(line)
                 if value.hasPrefix("## ") {
-                    lines.append("##### " + value.dropFirst(3))
+                    lines.append("##### " + String(value.dropFirst(3)))
                 } else if value.hasPrefix("# ") {
-                    lines.append("#### " + value.dropFirst(2))
+                    lines.append("#### " + String(value.dropFirst(2)))
                 } else {
                     lines.append(value)
                 }
@@ -244,7 +244,7 @@ public enum InspectionReportExporter {
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
         var result = ""
-        let special = "\\\`*_{}[]<>()#+-.!|"
+        let special = "\\`*_{}[]<>()#+-.!|"
         for scalar in flattened.unicodeScalars {
             if CharacterSet.controlCharacters.contains(scalar) { continue }
             if special.unicodeScalars.contains(scalar) { result.append("\\") }
