@@ -1366,6 +1366,46 @@ extension ImportCoreTests {
 }
 #endif
 
+
+private enum InjectedIntegrityFailure: Sendable {
+    case objectMissing
+    case invalidExpectedByteCount
+    case byteCountLimitExceeded
+    case byteCountMismatch
+    case digestMismatch
+    case digestOutputInvalid
+
+    var error: StagedObjectIntegrityError {
+        switch self {
+        case .objectMissing:
+            return .objectMissing
+        case .invalidExpectedByteCount:
+            return .invalidExpectedByteCount
+        case .byteCountLimitExceeded:
+            return .byteCountLimitExceeded(limit: 64, actual: 65)
+        case .byteCountMismatch:
+            return .byteCountMismatch(expected: 4, actual: 3)
+        case .digestMismatch:
+            return .digestMismatch
+        case .digestOutputInvalid:
+            return .digestOutputInvalid
+        }
+    }
+}
+
+private struct IntegrityFailingInspector: StagedMaterialInspector {
+    let failure: InjectedIntegrityFailure
+
+    func inspect(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) throws -> InspectionStatus {
+        throw failure.error
+    }
+}
+
 private struct FailingInspector: StagedMaterialInspector {
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus {
         throw TestFailure.injectedReadFailure
@@ -1503,8 +1543,64 @@ extension ImportCoreTests {
         XCTAssertEqual(result.batch.status, .completedWithIssues)
         XCTAssertEqual(result.materials.first?.transferStatus, .staged)
         XCTAssertEqual(result.materials.first?.inspectionStatus, .failed)
+        XCTAssertEqual(result.issues.first?.code, "inspection_failed")
         XCTAssertEqual(result.issues.first?.stage, "INSPECTION")
+        XCTAssertEqual(result.issues.first?.retryable, true)
         XCTAssertNotNil(result.materials.first?.stagedObjectID)
+    }
+
+    func testImportManagerPersistsSpecificStagedObjectIntegrityIssues() async throws {
+        let cases: [(InjectedIntegrityFailure, String, Bool)] = [
+            (.objectMissing, "staged_object_missing", false),
+            (.invalidExpectedByteCount, "invalid_expected_byte_count", false),
+            (.byteCountLimitExceeded, "staged_object_too_large", false),
+            (.byteCountMismatch, "staged_object_length_mismatch", false),
+            (.digestMismatch, "staged_object_digest_mismatch", false),
+            (.digestOutputInvalid, "digest_output_invalid", true)
+        ]
+
+        for (failure, expectedCode, expectedRetryable) in cases {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let input = Data([1, 2, 3, 4])
+            let selection = DocumentSelection(
+                displayName: "integrity-case.bin",
+                declaredExtension: "bin",
+                reportedSize: Int64(input.count)
+            )
+            let adapter = FakeDocumentSourceAdapter(sources: [selection.id: input])
+            let store = try makeStore(at: root.appendingPathComponent("staging"))
+            let inventoryURL = root.appendingPathComponent("inventory")
+            let repository = try JSONInventoryRepository(directoryURL: inventoryURL)
+            let manager = ImportManager(
+                sourceAdapter: adapter,
+                stagingStore: store,
+                repository: repository,
+                inspector: IntegrityFailingInspector(failure: failure)
+            )
+
+            let result = try await manager.importBatch(
+                selections: [selection],
+                policy: testPolicy(single: 10_000, batch: 10_000)
+            )
+
+            XCTAssertEqual(result.batch.status, .completedWithIssues)
+            XCTAssertEqual(result.materials.first?.transferStatus, .staged)
+            XCTAssertEqual(result.materials.first?.inspectionStatus, .failed)
+            XCTAssertNotNil(result.materials.first?.stagedObjectID)
+
+            let issue = try XCTUnwrap(result.issues.first)
+            XCTAssertEqual(issue.code, expectedCode)
+            XCTAssertEqual(issue.stage, "INTEGRITY")
+            XCTAssertEqual(issue.retryable, expectedRetryable)
+            XCTAssertFalse(issue.message.isEmpty)
+
+            let reopened = try JSONInventoryRepository(directoryURL: inventoryURL)
+            let persisted = try XCTUnwrap(reopened.loadSnapshot().issues.first)
+            XCTAssertEqual(persisted, issue)
+        }
     }
 }
 

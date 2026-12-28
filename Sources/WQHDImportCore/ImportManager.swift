@@ -192,15 +192,11 @@ public actor ImportManager {
                         throw StagingStoreError.cancelled
                     }
                     inspection = .failed
-                    let issue = ImportIssueRecord(
+                    pendingIssue = Self.inspectionIssue(
+                        for: error,
                         batchID: batch.id,
-                        materialID: materialID,
-                        code: "inspection_failed",
-                        stage: "INSPECTION",
-                        message: "材料已暂存，但静态检查失败。",
-                        retryable: true
+                        materialID: materialID
                     )
-                    pendingIssue = issue
                 }
 
                 let material = ImportedMaterialRecord(
@@ -477,6 +473,61 @@ public actor ImportManager {
         // Set the gate only after the complete recovery pass returns successfully.
         // If a removal or repository read fails, the next import retries the idempotent pass.
         hasCompletedStagingRecovery = true
+    }
+
+    private static func inspectionIssue(
+        for error: Error,
+        batchID: UUID,
+        materialID: UUID
+    ) -> ImportIssueRecord {
+        let code: String
+        let stage: String
+        let message: String
+        let retryable: Bool
+
+        if let integrityError = error as? StagedObjectIntegrityError {
+            stage = "INTEGRITY"
+            switch integrityError {
+            case .objectMissing:
+                code = "staged_object_missing"
+                message = "暂存对象已不存在，请重新导入该材料。"
+                retryable = false
+            case .invalidExpectedByteCount:
+                code = "invalid_expected_byte_count"
+                message = "导入记录中的材料长度无效，无法完成完整性检查。"
+                retryable = false
+            case .byteCountLimitExceeded:
+                code = "staged_object_too_large"
+                message = "暂存对象超过当前允许的单文件大小上限。"
+                retryable = false
+            case .byteCountMismatch:
+                code = "staged_object_length_mismatch"
+                message = "暂存对象长度与导入记录不一致，请重新导入该材料。"
+                retryable = false
+            case .digestMismatch:
+                code = "staged_object_digest_mismatch"
+                message = "暂存对象摘要与导入记录不一致，请重新导入该材料。"
+                retryable = false
+            case .digestOutputInvalid:
+                code = "digest_output_invalid"
+                message = "完整性校验未能生成有效摘要，请重试检查。"
+                retryable = true
+            }
+        } else {
+            code = "inspection_failed"
+            stage = "INSPECTION"
+            message = "材料已暂存，但静态检查失败。"
+            retryable = true
+        }
+
+        return ImportIssueRecord(
+            batchID: batchID,
+            materialID: materialID,
+            code: code,
+            stage: stage,
+            message: message,
+            retryable: retryable
+        )
     }
 
     private static func issueCode(for error: Error) -> String {
