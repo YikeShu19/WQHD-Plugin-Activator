@@ -1,5 +1,12 @@
 import Foundation
 
+struct ImportFailureClassification: Equatable {
+    let code: String
+    let stage: String
+    let message: String
+    let retryable: Bool
+}
+
 public protocol StagedMaterialInspector: Sendable {
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String, cancellationCheck: @escaping @Sendable () -> Bool) throws -> InspectionStatus
@@ -292,13 +299,14 @@ public actor ImportManager {
                     break
                 }
 
+                let classification = Self.failureClassification(for: error)
                 let issue = ImportIssueRecord(
                     batchID: batch.id,
                     materialID: materialID,
-                    code: Self.issueCode(for: error),
-                    stage: Self.issueStage(for: error),
-                    message: "该材料未能完成导入；已清理未完成的暂存文件。",
-                    retryable: true
+                    code: classification.code,
+                    stage: classification.stage,
+                    message: classification.message,
+                    retryable: classification.retryable
                 )
                 let material = ImportedMaterialRecord(
                     id: materialID,
@@ -530,38 +538,147 @@ public actor ImportManager {
         )
     }
 
-    private static func issueCode(for error: Error) -> String {
+    static func failureClassification(for error: Error) -> ImportFailureClassification {
         if let sourceError = error as? DocumentSourceAccessError {
             switch sourceError {
-            case .accessDenied: return "access_denied"
-            case .selectionUnavailable: return "source_unavailable"
-            case .coordinationFailed(let code): return code.map { "coordination_failed_\($0)" } ?? "coordination_failed"
+            case .accessDenied:
+                return ImportFailureClassification(
+                    code: "access_denied", stage: "ACCESS",
+                    message: "无法访问所选材料，请重新授权文件访问后再导入。",
+                    retryable: false
+                )
+            case .selectionUnavailable:
+                return ImportFailureClassification(
+                    code: "source_unavailable", stage: "ACCESS",
+                    message: "所选材料已不可用，请重新选择该文件。",
+                    retryable: false
+                )
+            case .coordinationFailed(let code):
+                return ImportFailureClassification(
+                    code: code.map { "coordination_failed_\($0)" } ?? "coordination_failed",
+                    stage: "ACCESS",
+                    message: "系统未能安全协调材料读取，请稍后重新导入。",
+                    retryable: true
+                )
             }
         }
+
         if let budgetError = error as? ImportBudgetError {
             switch budgetError {
-            case .singleItemLimitExceeded, .batchByteLimitExceeded, .batchItemLimitExceeded:
-                return "input_too_large"
-            case .capacityUnavailable, .insufficientFreeSpace:
-                return "storage_unavailable"
-            default: return "read_failed"
+            case .singleItemLimitExceeded:
+                return ImportFailureClassification(
+                    code: "input_too_large", stage: "BUDGET",
+                    message: "材料超过当前单文件大小上限，请选择较小的文件。",
+                    retryable: false
+                )
+            case .batchByteLimitExceeded:
+                return ImportFailureClassification(
+                    code: "batch_size_limit_exceeded", stage: "BUDGET",
+                    message: "本批材料总量超过当前上限，请减少本批材料后重试。",
+                    retryable: false
+                )
+            case .batchItemLimitExceeded:
+                return ImportFailureClassification(
+                    code: "batch_item_limit_exceeded", stage: "BUDGET",
+                    message: "本批材料数量超过当前上限，请减少选择数量。",
+                    retryable: false
+                )
+            case .capacityUnavailable:
+                return ImportFailureClassification(
+                    code: "storage_unavailable", stage: "BUDGET",
+                    message: "暂时无法确认可用存储空间，请检查存储状态后重试。",
+                    retryable: true
+                )
+            case .insufficientFreeSpace:
+                return ImportFailureClassification(
+                    code: "insufficient_free_space", stage: "BUDGET",
+                    message: "可用存储空间不足，请释放空间后重试。",
+                    retryable: true
+                )
+            case .invalidByteCount:
+                return ImportFailureClassification(
+                    code: "invalid_byte_count", stage: "BUDGET",
+                    message: "材料长度信息无效，无法继续导入。",
+                    retryable: false
+                )
+            case .arithmeticOverflow:
+                return ImportFailureClassification(
+                    code: "budget_overflow", stage: "BUDGET",
+                    message: "材料容量计算超出安全范围，已停止导入。",
+                    retryable: false
+                )
+            case .itemAlreadyInProgress, .noItemInProgress:
+                return ImportFailureClassification(
+                    code: "budget_state_invalid", stage: "BUDGET",
+                    message: "导入容量状态不一致，已停止当前材料导入。",
+                    retryable: false
+                )
             }
         }
+
         if let stagingError = error as? StagingStoreError {
             switch stagingError {
-            case .emptyInput: return "empty_input"
-            case .sourceLengthMismatch, .digestOutputInvalid: return "integrity_error"
-            case .cancelled: return "cancelled"
-            default: return "staging_write_failed"
+            case .emptyInput:
+                return ImportFailureClassification(
+                    code: "empty_input", stage: "STAGING",
+                    message: "所选材料为空，无法完成导入。",
+                    retryable: false
+                )
+            case .sourceLengthMismatch:
+                return ImportFailureClassification(
+                    code: "source_length_mismatch", stage: "STAGING",
+                    message: "读取到的材料长度与来源信息不一致，请重新选择材料。",
+                    retryable: false
+                )
+            case .readerMadeNoProgress:
+                return ImportFailureClassification(
+                    code: "reader_no_progress", stage: "STAGING",
+                    message: "材料读取未能继续推进，已停止导入。",
+                    retryable: false
+                )
+            case .cancelled:
+                return ImportFailureClassification(
+                    code: "cancelled", stage: "STAGING",
+                    message: "导入已取消。",
+                    retryable: false
+                )
+            case .chunkExceedsRequestedMaximum:
+                return ImportFailureClassification(
+                    code: "reader_contract_violation", stage: "STAGING",
+                    message: "材料读取组件返回了超出请求范围的数据，已停止导入。",
+                    retryable: false
+                )
+            case .digestOutputInvalid:
+                return ImportFailureClassification(
+                    code: "digest_output_invalid", stage: "STAGING",
+                    message: "暂时无法生成有效的材料摘要，请稍后重试。",
+                    retryable: true
+                )
+            case .objectAlreadyExists:
+                return ImportFailureClassification(
+                    code: "staging_object_collision", stage: "STAGING",
+                    message: "暂存对象发生名称冲突，请重新尝试导入。",
+                    retryable: true
+                )
+            case .coordinationFailed:
+                return ImportFailureClassification(
+                    code: "staging_coordination_failed", stage: "STAGING",
+                    message: "暂存目录无法安全协调访问，已停止导入。",
+                    retryable: false
+                )
+            case .invalidOrphanGracePeriod:
+                return ImportFailureClassification(
+                    code: "invalid_recovery_configuration", stage: "STAGING",
+                    message: "暂存恢复参数无效，已停止导入。",
+                    retryable: false
+                )
             }
         }
-        return "persistence_failed"
-    }
 
-    private static func issueStage(for error: Error) -> String {
-        if error is DocumentSourceAccessError { return "ACCESS" }
-        if error is ImportBudgetError { return "PREFLIGHT" }
-        if error is StagingStoreError { return "STAGING" }
-        return "PERSISTENCE"
+        return ImportFailureClassification(
+            code: "import_failed", stage: "IMPORT",
+            message: "导入过程中发生未分类错误，当前材料未能完成导入。",
+            retryable: false
+        )
     }
 }

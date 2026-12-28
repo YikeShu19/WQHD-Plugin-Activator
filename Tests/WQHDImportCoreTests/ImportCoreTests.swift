@@ -4614,3 +4614,109 @@ extension ImportCoreTests {
         }
     }
 }
+
+extension ImportCoreTests {
+    func testImportFailureClassificationCoversSourceBudgetAndStagingErrors() {
+        let cases: [(Error, String, String, Bool)] = [
+            (DocumentSourceAccessError.accessDenied, "access_denied", "ACCESS", false),
+            (DocumentSourceAccessError.selectionUnavailable, "source_unavailable", "ACCESS", false),
+            (DocumentSourceAccessError.coordinationFailed(731), "coordination_failed_731", "ACCESS", true),
+            (ImportBudgetError.invalidByteCount, "invalid_byte_count", "BUDGET", false),
+            (ImportBudgetError.batchItemLimitExceeded, "batch_item_limit_exceeded", "BUDGET", false),
+            (ImportBudgetError.batchByteLimitExceeded, "batch_size_limit_exceeded", "BUDGET", false),
+            (ImportBudgetError.singleItemLimitExceeded, "input_too_large", "BUDGET", false),
+            (ImportBudgetError.itemAlreadyInProgress, "budget_state_invalid", "BUDGET", false),
+            (ImportBudgetError.noItemInProgress, "budget_state_invalid", "BUDGET", false),
+            (ImportBudgetError.capacityUnavailable, "storage_unavailable", "BUDGET", true),
+            (ImportBudgetError.insufficientFreeSpace, "insufficient_free_space", "BUDGET", true),
+            (ImportBudgetError.arithmeticOverflow, "budget_overflow", "BUDGET", false),
+            (StagingStoreError.emptyInput, "empty_input", "STAGING", false),
+            (StagingStoreError.sourceLengthMismatch(expected: 4, actual: 3), "source_length_mismatch", "STAGING", false),
+            (StagingStoreError.readerMadeNoProgress, "reader_no_progress", "STAGING", false),
+            (StagingStoreError.cancelled, "cancelled", "STAGING", false),
+            (StagingStoreError.chunkExceedsRequestedMaximum, "reader_contract_violation", "STAGING", false),
+            (StagingStoreError.digestOutputInvalid, "digest_output_invalid", "STAGING", true),
+            (StagingStoreError.objectAlreadyExists, "staging_object_collision", "STAGING", true),
+            (StagingStoreError.coordinationFailed(ESTALE), "staging_coordination_failed", "STAGING", false),
+            (StagingStoreError.invalidOrphanGracePeriod, "invalid_recovery_configuration", "STAGING", false),
+            (TestFailure.injectedReadFailure, "import_failed", "IMPORT", false)
+        ]
+
+        for (error, expectedCode, expectedStage, expectedRetryable) in cases {
+            let result = ImportManager.failureClassification(for: error)
+            XCTAssertEqual(result.code, expectedCode)
+            XCTAssertEqual(result.stage, expectedStage)
+            XCTAssertEqual(result.retryable, expectedRetryable)
+            XCTAssertFalse(result.message.isEmpty)
+        }
+    }
+
+    func testImportManagerPersistsNonRetryableBudgetAccessAndStagingFailures() async throws {
+        // A declared size beyond policy is rejected before the source is opened.
+        do {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let selection = DocumentSelection(displayName: "oversized.bin", declaredExtension: "bin", reportedSize: 65)
+            let adapter = GeneratedDocumentSourceAdapter(sizes: [selection.id: 65])
+            let store = try makeStore(at: root.appendingPathComponent("staging"))
+            let inventoryURL = root.appendingPathComponent("inventory")
+            let repository = try JSONInventoryRepository(directoryURL: inventoryURL)
+            let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+            let result = try await manager.importBatch(
+                selections: [selection], policy: testPolicy(single: 64, batch: 100)
+            )
+            let issue = try XCTUnwrap(result.issues.first)
+            XCTAssertEqual(result.batch.status, .failed)
+            XCTAssertEqual(result.materials.first?.transferStatus, .failed)
+            XCTAssertEqual(issue.code, "input_too_large")
+            XCTAssertEqual(issue.stage, "BUDGET")
+            XCTAssertFalse(issue.retryable)
+            let reopened = try JSONInventoryRepository(directoryURL: inventoryURL)
+            XCTAssertEqual(try reopened.loadSnapshot().issues.first, issue)
+        }
+
+        // A permission denial requires a new authorization/selection, not a blind retry.
+        do {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let selection = DocumentSelection(displayName: "locked.bin", declaredExtension: "bin", reportedSize: 4)
+            let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data([1, 2, 3, 4])], accessAllowed: false)
+            let store = try makeStore(at: root.appendingPathComponent("staging"))
+            let inventoryURL = root.appendingPathComponent("inventory")
+            let repository = try JSONInventoryRepository(directoryURL: inventoryURL)
+            let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+            let result = try await manager.importBatch(
+                selections: [selection], policy: testPolicy(single: 64, batch: 100)
+            )
+            let issue = try XCTUnwrap(result.issues.first)
+            XCTAssertEqual(result.batch.status, .failed)
+            XCTAssertEqual(issue.code, "access_denied")
+            XCTAssertEqual(issue.stage, "ACCESS")
+            XCTAssertFalse(issue.retryable)
+            let reopened = try JSONInventoryRepository(directoryURL: inventoryURL)
+            XCTAssertEqual(try reopened.loadSnapshot().issues.first, issue)
+        }
+
+        // An empty source is a material problem; retrying the same selected object cannot fix it.
+        do {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let selection = DocumentSelection(displayName: "empty.bin", declaredExtension: "bin", reportedSize: 0)
+            let adapter = FakeDocumentSourceAdapter(sources: [selection.id: Data()])
+            let store = try makeStore(at: root.appendingPathComponent("staging"))
+            let inventoryURL = root.appendingPathComponent("inventory")
+            let repository = try JSONInventoryRepository(directoryURL: inventoryURL)
+            let manager = ImportManager(sourceAdapter: adapter, stagingStore: store, repository: repository, inspector: ReadyInspector())
+            let result = try await manager.importBatch(
+                selections: [selection], policy: testPolicy(single: 64, batch: 100)
+            )
+            let issue = try XCTUnwrap(result.issues.first)
+            XCTAssertEqual(result.batch.status, .failed)
+            XCTAssertEqual(issue.code, "empty_input")
+            XCTAssertEqual(issue.stage, "STAGING")
+            XCTAssertFalse(issue.retryable)
+            let reopened = try JSONInventoryRepository(directoryURL: inventoryURL)
+            XCTAssertEqual(try reopened.loadSnapshot().issues.first, issue)
+        }
+    }
+}
