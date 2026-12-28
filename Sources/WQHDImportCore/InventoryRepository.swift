@@ -173,9 +173,49 @@ public struct ImportProgressEvent: Sendable, Equatable {
     }
 }
 
+public enum StagedObjectRemovalDisposition: String, Sendable, Equatable {
+    case notApplicable
+    case stillReferenced
+    case deleted
+    case alreadyAbsent
+    case cleanupPending
+}
+
+/// Result of a completed manifest removal and its separate staging-object cleanup.
 public struct RemovalResult: Sendable, Equatable {
     public let removedMaterialID: UUID
     public let stagedObjectID: UUID?
+    public let remainingReferenceCount: Int
+    public let objectDisposition: StagedObjectRemovalDisposition
+
+    public init(
+        removedMaterialID: UUID,
+        stagedObjectID: UUID?,
+        remainingReferenceCount: Int = 0,
+        objectDisposition: StagedObjectRemovalDisposition = .cleanupPending
+    ) {
+        self.removedMaterialID = removedMaterialID
+        self.stagedObjectID = stagedObjectID
+        self.remainingReferenceCount = remainingReferenceCount
+        self.objectDisposition = objectDisposition
+    }
+}
+
+/// Keeps a non-active batch exclusively reserved while a material-maintenance operation runs.
+public final class InventoryBatchMaintenanceLease: @unchecked Sendable {
+    private let lease: POSIXFileLockLease
+    public let batchID: UUID
+    public let generation: UUID
+
+    fileprivate init(lease: POSIXFileLockLease, batchID: UUID, generation: UUID) {
+        self.lease = lease
+        self.batchID = batchID
+        self.generation = generation
+    }
+
+    public func release() {
+        lease.release()
+    }
 }
 
 /// Keeps a batch marked as importing while its ImportManager operation is alive.
@@ -204,6 +244,7 @@ public enum InventoryRepositoryError: Error, Equatable {
     case invalidMaterialRecord
     case invalidIssueRecord
     case inconsistentReferences
+    case missingMaterial
     case batchAlreadyActive
     case invalidBatchTransition
     case staleGeneration
@@ -400,6 +441,8 @@ public protocol InventoryRepository: Sendable {
     func commitOutcome(_ material: ImportedMaterialRecord, issue: ImportIssueRecord?, generation: UUID) throws
     func commitCancelledOutcome(_ material: ImportedMaterialRecord, generation: UUID) throws
     func commitTerminalBatch(batchID: UUID, generation: UUID, status: ImportBatchStatus) throws
+    func acquireBatchMaintenanceLease(batchID: UUID) throws -> InventoryBatchMaintenanceLease
+    func removeMaterial(id: UUID, maintenanceLease: InventoryBatchMaintenanceLease) throws -> RemovalResult
     func removeMaterial(id: UUID) throws -> RemovalResult
     func referencedStagedObjectIDs() throws -> Set<UUID>
 }
@@ -1032,19 +1075,105 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         try writeValidated(snapshot, to: manifestURL)
     }
 
-    public func removeMaterial(id: UUID) throws -> RemovalResult {
+    /// Reserves a batch for maintenance without waiting on a live importer.
+    /// Lock order: batch-activity barrier (shared) -> per-batch activity lock (try only).
+    /// The barrier is released before any staging recovery barrier or inventory lock is awaited.
+    public func acquireBatchMaintenanceLease(batchID: UUID) throws -> InventoryBatchMaintenanceLease {
+        let barrierLease = try batchActivityBarrierLock.acquire(exclusive: false)
+        defer { barrierLease.release() }
+
+        let activityLock = try batchActivityLock(for: batchID)
+        guard let activityLease = try activityLock.tryAcquire(exclusive: true) else {
+            throw InventoryRepositoryError.batchAlreadyActive
+        }
+        do {
+            let inventoryLease = try directoryLock.acquire(exclusive: false)
+            defer { inventoryLease.release() }
+            let snapshot = try loadSnapshotUnlocked()
+            guard let batch = snapshot.batches.first(where: { $0.id == batchID }) else {
+                throw InventoryRepositoryError.missingBatch
+            }
+            // An importing manifest without a live activity lock is stale/interrupted state.
+            // Reconciliation owns that transition; deletion must not silently rewrite it.
+            guard batch.status != .importing else {
+                throw InventoryRepositoryError.invalidBatchTransition
+            }
+            return InventoryBatchMaintenanceLease(
+                lease: activityLease, batchID: batchID, generation: batch.generation
+            )
+        } catch {
+            activityLease.release()
+            throw error
+        }
+    }
+
+    /// Commits only the manifest half of deletion. The caller must hold the matching
+    /// maintenance lease and must perform physical cleanup through LocalStagingStore.
+    public func removeMaterial(
+        id: UUID,
+        maintenanceLease: InventoryBatchMaintenanceLease
+    ) throws -> RemovalResult {
         let lease = try directoryLock.acquire(exclusive: true)
         defer { lease.release() }
         var snapshot = try loadSnapshotUnlocked()
         guard let index = snapshot.materials.firstIndex(where: { $0.id == id }) else {
+            throw InventoryRepositoryError.missingMaterial
+        }
+        let material = snapshot.materials[index]
+        guard material.batchID == maintenanceLease.batchID else {
             throw InventoryRepositoryError.inconsistentReferences
         }
-        let material = snapshot.materials.remove(at: index)
-        if let batchIndex = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) {
-            snapshot.batches[batchIndex].materialIDs.removeAll { $0 == id }
+        guard let batchIndex = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) else {
+            throw InventoryRepositoryError.missingBatch
+        }
+        let batch = snapshot.batches[batchIndex]
+        guard batch.generation == maintenanceLease.generation else {
+            throw InventoryRepositoryError.staleGeneration
+        }
+        guard batch.status != .importing else {
+            throw InventoryRepositoryError.invalidBatchTransition
+        }
+        snapshot.materials.remove(at: index)
+        snapshot.batches[batchIndex].materialIDs.removeAll { $0 == id }
+
+        // TerminalBatchOutcome is an immutable historical snapshot. Do not rebuild it
+        // when the current material list is edited.
+        let remainingReferences: Int
+        if let objectID = material.stagedObjectID {
+            remainingReferences = snapshot.materials.filter {
+                $0.transferStatus == .staged && $0.stagedObjectID == objectID
+            }.count
+        } else {
+            remainingReferences = 0
         }
         try writeValidated(snapshot, to: manifestURL)
-        return RemovalResult(removedMaterialID: id, stagedObjectID: material.stagedObjectID)
+        let disposition: StagedObjectRemovalDisposition
+        if material.stagedObjectID == nil {
+            disposition = .notApplicable
+        } else if remainingReferences > 0 {
+            disposition = .stillReferenced
+        } else {
+            disposition = .cleanupPending
+        }
+        return RemovalResult(
+            removedMaterialID: id,
+            stagedObjectID: material.stagedObjectID,
+            remainingReferenceCount: remainingReferences,
+            objectDisposition: disposition
+        )
+    }
+
+    /// Compatibility manifest-only removal. It now reserves the batch against live import,
+    /// but intentionally leaves staging cleanup to orphan recovery; new callers use ImportManager.
+    @available(*, deprecated, message: "Use ImportManager.removeMaterial(id:) for coordinated object cleanup.")
+    public func removeMaterial(id: UUID) throws -> RemovalResult {
+        let snapshot = try loadSnapshot()
+        guard let material = snapshot.materials.first(where: { $0.id == id }) else {
+            throw InventoryRepositoryError.missingMaterial
+        }
+        let maintenanceLease = try acquireBatchMaintenanceLease(batchID: material.batchID)
+        defer { maintenanceLease.release() }
+        return try removeMaterial(id: id, maintenanceLease: maintenanceLease)
     }
 
     public func referencedStagedObjectIDs() throws -> Set<UUID> {

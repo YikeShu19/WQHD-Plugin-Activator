@@ -985,6 +985,9 @@ extension ImportCoreTests {
             transferStatus: .staged, inspectionStatus: .notStarted
         )
         try repository.commitMaterial(material)
+        try repository.commitTerminalBatch(
+            batchID: batch.id, generation: batch.generation, status: .completed
+        )
         let removed = try repository.removeMaterial(id: material.id)
         XCTAssertEqual(removed.stagedObjectID, objectID)
         XCTAssertFalse(try repository.referencedStagedObjectIDs().contains(objectID))
@@ -2419,7 +2422,7 @@ extension ImportCoreTests {
         XCTAssertFalse(fm.fileExists(atPath: orphan.path))
 
         // Crash point C: manifest committed; a reopened process preserves the referenced object.
-        let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 2)
+        let batch = ImportBatchRecord(createdAtMilliseconds: 10, requestedItemCount: 1)
         try secondRepository.insertBatchForTesting(batch)
         let validBytes = Data([0xcf, 0xfa, 0xed, 0xfe])
         var budget = try BatchBudget(policy: testPolicy(single: 100, batch: 100))
@@ -2436,6 +2439,9 @@ extension ImportCoreTests {
             transferStatus: .staged, inspectionStatus: .notStarted
         )
         try secondRepository.commitMaterial(validMaterial)
+        try secondRepository.commitTerminalBatch(
+            batchID: batch.id, generation: batch.generation, status: .completed
+        )
         let thirdRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
         let thirdStore = try makeStore(at: stagingRoot)
         let thirdRecovery = try thirdRepository.recoverStagingStore(thirdStore)
@@ -2451,14 +2457,19 @@ extension ImportCoreTests {
         XCTAssertThrowsError(try fourthStore.withReadOnlyData(objectID: receipt.stagedObjectID) { $0 })
 
         // Crash point E: metadata references an object that is already missing; recovery never fabricates it.
+        let missingBatch = ImportBatchRecord(createdAtMilliseconds: 12, requestedItemCount: 1)
+        try fourthRepository.insertBatchForTesting(missingBatch)
         let missingID = UUID()
         let missingMaterial = ImportedMaterialRecord(
-            batchID: batch.id, selectionIndex: 1, createdAtMilliseconds: 12,
+            batchID: missingBatch.id, selectionIndex: 0, createdAtMilliseconds: 12,
             safeDisplayName: "missing.bin", declaredExtension: "bin", byteCount: 4,
             sha256: String(repeating: "a", count: 64), stagedObjectID: missingID,
             transferStatus: .staged, inspectionStatus: .notStarted
         )
         try fourthRepository.commitMaterial(missingMaterial)
+        try fourthRepository.commitTerminalBatch(
+            batchID: missingBatch.id, generation: missingBatch.generation, status: .completed
+        )
         let fifthRepository = try JSONInventoryRepository(directoryURL: inventoryRoot)
         let fifthStore = try makeStore(at: stagingRoot)
         _ = try fifthRepository.recoverStagingStore(fifthStore)
@@ -3775,6 +3786,17 @@ private final class OutcomeSignallingInventoryRepository: InventoryRepository, @
         try base.commitTerminalBatch(batchID: batchID, generation: generation, status: status)
     }
 
+    func acquireBatchMaintenanceLease(batchID: UUID) throws -> InventoryBatchMaintenanceLease {
+        try base.acquireBatchMaintenanceLease(batchID: batchID)
+    }
+
+    func removeMaterial(
+        id: UUID,
+        maintenanceLease: InventoryBatchMaintenanceLease
+    ) throws -> RemovalResult {
+        try base.removeMaterial(id: id, maintenanceLease: maintenanceLease)
+    }
+
     func removeMaterial(id: UUID) throws -> RemovalResult {
         try base.removeMaterial(id: id)
     }
@@ -3852,18 +3874,19 @@ private final class FailTwiceSnapshotCommitter: InventorySnapshotCommitter, @unc
     }
 }
 
-private final class FailOnceStagedObjectRemovalFileManager: FileManager, @unchecked Sendable {
+private final class FailOnceStagedObjectUnlinker: @unchecked Sendable {
     private let failureLock = NSLock()
     private var shouldFail = true
 
-    override func removeItem(at URL: URL) throws {
+    func call(_ directory: Int32, _ name: UnsafePointer<CChar>, _ flags: Int32) -> POSIXDirectoryLockSyscallResult {
         failureLock.lock()
-        let isStagedObject = URL.deletingLastPathComponent().lastPathComponent == "objects"
-        let fail = shouldFail && isStagedObject
-        if fail { shouldFail = false }
+        let fail = shouldFail
+        shouldFail = false
         failureLock.unlock()
-        if fail { throw TestFailure.injectedCleanupFailure }
-        try super.removeItem(at: URL)
+        if fail {
+            return POSIXDirectoryLockSyscallResult(returnValue: -1, errorCode: EIO)
+        }
+        return POSIXDirectoryLockSyscallResult.capture { unlinkat(directory, name, flags) }
     }
 }
 
@@ -3873,12 +3896,12 @@ extension ImportCoreTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let stagingRoot = root.appendingPathComponent("staging")
         let inventoryRoot = root.appendingPathComponent("inventory")
-        let fileManager = FailOnceStagedObjectRemovalFileManager()
+        let unlinker = FailOnceStagedObjectUnlinker()
         let store = try LocalStagingStore(
             rootURL: stagingRoot,
             capacityProvider: FixedCapacityProvider(capacity: 10_000),
             digestFactory: TestDigestFactory(shouldFail: false),
-            fileManager: fileManager
+            removalSyscalls: StagingObjectRemovalSyscalls(unlinkAtCall: unlinker.call)
         )
         let repository = try JSONInventoryRepository(
             directoryURL: inventoryRoot,
@@ -3914,7 +3937,7 @@ extension ImportCoreTests {
         let orphanID = try XCTUnwrap(UUID(uuidString: orphanURL.lastPathComponent))
         XCTAssertFalse(try repository.referencedStagedObjectIDs().contains(orphanID))
 
-        try fileManager.setAttributes(
+        try FileManager.default.setAttributes(
             [.modificationDate: Date(timeIntervalSinceNow: -48 * 60 * 60)],
             ofItemAtPath: orphanURL.path
         )
@@ -3923,7 +3946,7 @@ extension ImportCoreTests {
             minimumOrphanAge: 0
         )
         XCTAssertEqual(recovered.removedOrphanCount, 1)
-        XCTAssertFalse(fileManager.fileExists(atPath: orphanURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
     }
 }
 

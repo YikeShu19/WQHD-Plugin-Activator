@@ -65,11 +65,27 @@ public enum StagingStoreError: Error, Equatable {
     case objectAlreadyExists
     case coordinationFailed(Int32)
     case invalidOrphanGracePeriod
+    case unsafeObjectType
 }
 
 public struct RecoverySummary: Sendable, Equatable {
     public let removedPartialCount: Int
     public let removedOrphanCount: Int
+}
+
+public enum StagingObjectRemovalResult: Sendable, Equatable {
+    case deleted
+    case alreadyAbsent
+    case stillReferenced
+}
+
+/// Narrow syscall seam for deterministic cleanup-failure tests.
+struct StagingObjectRemovalSyscalls: @unchecked Sendable {
+    var unlinkAtCall: (Int32, UnsafePointer<CChar>, Int32) -> POSIXDirectoryLockSyscallResult
+
+    static let live = StagingObjectRemovalSyscalls { directory, name, flags in
+        .capture { unlinkat(directory, name, flags) }
+    }
 }
 
 /// Holds the staging recovery barrier from object creation through manifest publication.
@@ -120,13 +136,32 @@ public final class LocalStagingStore: @unchecked Sendable {
     private let objectsDirectoryHandle: POSIXDirectoryHandle
     private let rootLock: POSIXDirectoryFileLock
     private let recoveryBarrierLock: POSIXDirectoryFileLock
+    private let removalSyscalls: StagingObjectRemovalSyscalls
 
-    public init(
+    public convenience init(
         rootURL: URL,
         capacityProvider: any StorageCapacityProvider,
         digestFactory: any DigestFactory,
         fileManager: FileManager = .default,
         objectCommitter: (any StagingObjectCommitter)? = nil
+    ) throws {
+        try self.init(
+            rootURL: rootURL,
+            capacityProvider: capacityProvider,
+            digestFactory: digestFactory,
+            fileManager: fileManager,
+            objectCommitter: objectCommitter,
+            removalSyscalls: .live
+        )
+    }
+
+    init(
+        rootURL: URL,
+        capacityProvider: any StorageCapacityProvider,
+        digestFactory: any DigestFactory,
+        fileManager: FileManager = .default,
+        objectCommitter: (any StagingObjectCommitter)? = nil,
+        removalSyscalls: StagingObjectRemovalSyscalls
     ) throws {
         self.rootURL = rootURL
         self.temporaryURL = rootURL.appendingPathComponent("tmp", isDirectory: true)
@@ -135,6 +170,7 @@ public final class LocalStagingStore: @unchecked Sendable {
         self.digestFactory = digestFactory
         self.fileManager = fileManager
         self.objectCommitter = objectCommitter ?? FileManagerStagingObjectCommitter(fileManager: fileManager)
+        self.removalSyscalls = removalSyscalls
         try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: objectsURL, withIntermediateDirectories: true)
         let directoryHandle = try POSIXDirectoryHandle(rootURL: rootURL)
@@ -327,6 +363,79 @@ public final class LocalStagingStore: @unchecked Sendable {
         return try body(data)
     }
 
+    /// Removes an object only after taking the exclusive recovery barrier and reading
+    /// the current manifest references inside that barrier. Lock order is:
+    /// recovery barrier -> inventory reference read -> staging root lock.
+    public func removeIfUnreferenced(
+        objectID: UUID,
+        referencedIDsProvider: () throws -> Set<UUID>
+    ) throws -> StagingObjectRemovalResult {
+        let recoveryLease = try acquireRecoveryBarrier(exclusive: true)
+        defer { recoveryLease.release() }
+
+        let referencedIDs = try referencedIDsProvider()
+        guard !referencedIDs.contains(objectID) else { return .stillReferenced }
+
+        let rootLease = try acquireRootLock(exclusive: true)
+        defer { rootLease.release() }
+        try validateRootPathIdentity()
+
+        let name = objectID.uuidString.lowercased()
+        var namedMetadata = stat()
+        let statResult = name.withCString {
+            fstatat(objectsDirectoryHandle.descriptor, $0, &namedMetadata, AT_SYMLINK_NOFOLLOW)
+        }
+        guard statResult == 0 else {
+            let code = errno
+            if code == ENOENT { return .alreadyAbsent }
+            throw StagingStoreError.coordinationFailed(code)
+        }
+        guard (namedMetadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw StagingStoreError.unsafeObjectType
+        }
+
+        // Pin the exact regular file without following a substituted symlink. O_NONBLOCK
+        // ensures a hostile FIFO cannot stall this validation path.
+        let descriptor = name.withCString {
+            openat(
+                objectsDirectoryHandle.descriptor,
+                $0,
+                O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW,
+                mode_t(0)
+            )
+        }
+        guard descriptor >= 0 else {
+            let code = errno
+            if code == ENOENT { return .alreadyAbsent }
+            throw StagingStoreError.coordinationFailed(code)
+        }
+        defer { _ = close(descriptor) }
+
+        var openedMetadata = stat()
+        guard fstat(descriptor, &openedMetadata) == 0 else {
+            throw StagingStoreError.coordinationFailed(errno)
+        }
+        guard (openedMetadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw StagingStoreError.unsafeObjectType
+        }
+        guard openedMetadata.st_dev == namedMetadata.st_dev,
+              openedMetadata.st_ino == namedMetadata.st_ino else {
+            throw StagingStoreError.coordinationFailed(ESTALE)
+        }
+
+        let unlinkResult = name.withCString {
+            removalSyscalls.unlinkAtCall(objectsDirectoryHandle.descriptor, $0, 0)
+        }
+        guard unlinkResult.returnValue == 0 else {
+            let code = unlinkResult.errorCode
+            if code == ENOENT { return .alreadyAbsent }
+            throw StagingStoreError.coordinationFailed(code)
+        }
+        return .deleted
+    }
+
+    /// Legacy low-level deletion. New product flows must use removeIfUnreferenced.
+    @available(*, deprecated, message: "Use removeIfUnreferenced(objectID:referencedIDsProvider:).")
     public func remove(objectID: UUID) throws {
         let rootLease = try rootLock.acquire(exclusive: true)
         defer { rootLease.release() }

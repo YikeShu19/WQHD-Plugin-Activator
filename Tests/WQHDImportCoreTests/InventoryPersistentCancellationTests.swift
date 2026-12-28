@@ -77,6 +77,7 @@ final class InventoryPersistentCancellationTests: XCTestCase {
         XCTAssertEqual(stored.terminalOutcome?.summaryFingerprint.count, 16)
         XCTAssertTrue(String(decoding: stored.terminalOutcome!.canonicalSummary, as: UTF8.self).contains("cancelled.bin"))
         let immutableOutcome = stored.terminalOutcome
+        lease.release()
 
         // Removing a user-visible material row must not erase the historical terminal summary.
         _ = try second.removeMaterial(id: cancelled.id)
@@ -190,6 +191,10 @@ final class InventoryPersistentCancellationTests: XCTestCase {
             inspectionStatus: .ready
         )
         try repository.commitOutcome(material, issue: nil, generation: lease.generation)
+        try repository.commitTerminalBatch(
+            batchID: lease.batch.id, generation: lease.generation, status: .completed
+        )
+        lease.release()
 
         let removal = try repository.removeMaterial(id: material.id)
         XCTAssertEqual(removal.stagedObjectID, receipt.stagedObjectID)

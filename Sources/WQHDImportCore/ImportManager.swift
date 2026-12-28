@@ -74,6 +74,70 @@ public actor ImportManager {
         return result
     }
 
+    /// Removes one material row and then safely removes its staged object only when
+    /// the post-commit manifest has no remaining references to that object.
+    public func removeMaterial(id: UUID) throws -> RemovalResult {
+        let snapshot = try repository.loadSnapshot()
+        guard let material = snapshot.materials.first(where: { $0.id == id }) else {
+            throw InventoryRepositoryError.missingMaterial
+        }
+
+        // Try the target batch's activity lock before global interruption reconciliation.
+        // A live importer holds the shared activity barrier; reconciling first would wait
+        // for that importer instead of promptly rejecting deletion of its active batch.
+        let maintenanceLease: InventoryBatchMaintenanceLease
+        do {
+            maintenanceLease = try repository.acquireBatchMaintenanceLease(batchID: material.batchID)
+        } catch InventoryRepositoryError.invalidBatchTransition {
+            // No live activity lease exists, so an importing manifest is interrupted state.
+            // Reconcile it only after releasing the failed maintenance attempt, then retry.
+            _ = try repository.reconcileInterruptedBatches()
+            let refreshedSnapshot = try repository.loadSnapshot()
+            guard let refreshedMaterial = refreshedSnapshot.materials.first(where: { $0.id == id }) else {
+                throw InventoryRepositoryError.missingMaterial
+            }
+            maintenanceLease = try repository.acquireBatchMaintenanceLease(batchID: refreshedMaterial.batchID)
+        }
+        defer { maintenanceLease.release() }
+
+        var result = try repository.removeMaterial(id: id, maintenanceLease: maintenanceLease)
+        guard let objectID = result.stagedObjectID,
+              result.remainingReferenceCount == 0 else {
+            return result
+        }
+
+        do {
+            let cleanup = try stagingStore.removeIfUnreferenced(objectID: objectID) {
+                try repository.referencedStagedObjectIDs()
+            }
+            let disposition: StagedObjectRemovalDisposition
+            switch cleanup {
+            case .deleted:
+                disposition = .deleted
+            case .alreadyAbsent:
+                disposition = .alreadyAbsent
+            case .stillReferenced:
+                disposition = .stillReferenced
+            }
+            result = RemovalResult(
+                removedMaterialID: result.removedMaterialID,
+                stagedObjectID: result.stagedObjectID,
+                remainingReferenceCount: result.remainingReferenceCount,
+                objectDisposition: disposition
+            )
+        } catch {
+            // The manifest commit is authoritative. Never reinsert the material row;
+            // leave the now-unreferenced object for a safe retry or age-based recovery.
+            result = RemovalResult(
+                removedMaterialID: result.removedMaterialID,
+                stagedObjectID: result.stagedObjectID,
+                remainingReferenceCount: result.remainingReferenceCount,
+                objectDisposition: .cleanupPending
+            )
+        }
+        return result
+    }
+
     public func importBatch(
         selections: [DocumentSelection],
         policy: ImportPolicy,
@@ -183,6 +247,9 @@ public actor ImportManager {
                 )
                 if cancellation.isCancelled || Task.isCancelled || cancellationWasPersisted {
                     cancellation.cancel()
+                    // Compensation takes the exclusive recovery barrier. Release this
+                    // import's shared transaction first; flock cannot be upgraded in place.
+                    importTransaction.release()
                     discardUnreferencedStagedObject(receipt.stagedObjectID)
                     unreferencedStagedObjectID = nil
                     throw StagingStoreError.cancelled
@@ -203,6 +270,7 @@ public actor ImportManager {
                     )
                     if cancellation.isCancelled || Task.isCancelled || cancellationWasPersisted {
                         cancellation.cancel()
+                        importTransaction.release()
                         discardUnreferencedStagedObject(receipt.stagedObjectID)
                         unreferencedStagedObjectID = nil
                         throw StagingStoreError.cancelled
@@ -241,6 +309,7 @@ public actor ImportManager {
                     )
                 }
                 guard published else {
+                    importTransaction.release()
                     discardUnreferencedStagedObject(receipt.stagedObjectID)
                     unreferencedStagedObjectID = nil
                     throw StagingStoreError.cancelled
@@ -442,9 +511,9 @@ public actor ImportManager {
     /// If either the reference read or deletion fails, leave the object for orphan recovery.
     private func discardUnreferencedStagedObject(_ objectID: UUID) {
         do {
-            let referencedIDs = try repository.referencedStagedObjectIDs()
-            guard !referencedIDs.contains(objectID) else { return }
-            try stagingStore.remove(objectID: objectID)
+            _ = try stagingStore.removeIfUnreferenced(objectID: objectID) {
+                try repository.referencedStagedObjectIDs()
+            }
         } catch {
             // Fail closed. The recovery pass will re-check manifest references and age.
         }
@@ -685,6 +754,12 @@ public actor ImportManager {
                 return ImportFailureClassification(
                     code: "invalid_recovery_configuration", stage: "STAGING",
                     message: "暂存恢复参数无效，已停止导入。",
+                    retryable: false
+                )
+            case .unsafeObjectType:
+                return ImportFailureClassification(
+                    code: "unsafe_staged_object_type", stage: "STAGING",
+                    message: "暂存对象类型不符合安全要求，已拒绝文件操作。",
                     retryable: false
                 )
             }
