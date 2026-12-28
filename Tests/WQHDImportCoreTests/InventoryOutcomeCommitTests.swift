@@ -117,7 +117,7 @@ final class InventoryOutcomeCommitTests: XCTestCase {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let committer = FailingCommitNumbersSnapshotCommitter(failingCommitNumbers: [4, 5])
+        let committer = FailingCommitNumbersSnapshotCommitter(failingCommitNumbers: [5, 6])
         let repository = try JSONInventoryRepository(
             directoryURL: root.appendingPathComponent("inventory"),
             snapshotCommitter: committer
@@ -247,13 +247,15 @@ final class InventoryOutcomeCommitTests: XCTestCase {
         )
 
         XCTAssertEqual(result.batch.status, .cancelled)
-        XCTAssertEqual(result.materials.map(\.selectionIndex), [0])
-        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged])
+        XCTAssertEqual(result.materials.map(\.selectionIndex), [0, 1])
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged, .cancelled])
         XCTAssertEqual(adapter.startedSelectionIDs, [first.id])
         let snapshot = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
             .loadSnapshot()
         XCTAssertEqual(snapshot.batches.first?.status, .cancelled)
-        XCTAssertEqual(snapshot.materials.map(\.selectionIndex), [0])
+        XCTAssertEqual(snapshot.materials.map(\.selectionIndex), [0, 1])
+        XCTAssertEqual(snapshot.materials.map(\.transferStatus), [.staged, .cancelled])
+        XCTAssertEqual(snapshot.batches.first?.materialIDs, result.materials.map(\.id))
     }
 
     private var outcomeTestPolicy: ImportPolicy {

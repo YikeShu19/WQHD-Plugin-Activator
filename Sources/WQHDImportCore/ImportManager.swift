@@ -78,7 +78,8 @@ public actor ImportManager {
         selections: [DocumentSelection],
         policy: ImportPolicy,
         batchID: UUID = UUID(),
-        createdAtMilliseconds: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        createdAtMilliseconds: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        progress: (@Sendable (ImportProgressEvent) -> Void)? = nil
     ) async throws -> ImportBatchResult {
         try policy.validate()
         guard !selections.isEmpty else { throw ImportManagerError.emptySelection }
@@ -97,9 +98,16 @@ public actor ImportManager {
             requestedItemCount: selections.count,
             status: .importing
         )
-        // The repository creates and persists the generation in the same exclusive snapshot
-        // transaction that changes the batch to importing.
-        let activityLease = try repository.beginBatchAndAcquireActivity(requestedBatch)
+        let initialMaterials = selections.enumerated().map { index, selection in
+            ImportedMaterialRecord(
+                batchID: batchID, selectionIndex: index, createdAtMilliseconds: createdAtMilliseconds,
+                safeDisplayName: SafeDisplayName.normalize(selection.displayName),
+                declaredExtension: selection.declaredExtension, reportedByteCount: selection.reportedSize,
+                byteCount: 0, sha256: nil, stagedObjectID: nil,
+                transferStatus: .queued, inspectionStatus: .notStarted
+            )
+        }
+        let activityLease = try repository.beginBatchAndAcquireActivity(requestedBatch, initialMaterials: initialMaterials)
         let batch = activityLease.batch
         defer { activityLease.release() }
 
@@ -120,7 +128,8 @@ public actor ImportManager {
                 selections: selections,
                 policy: policy,
                 batch: batch,
-                cancellation: cancellation
+                cancellation: cancellation,
+                progress: progress
             )
         } onCancel: {
             cancellation.cancel()
@@ -131,13 +140,11 @@ public actor ImportManager {
         selections: [DocumentSelection],
         policy: ImportPolicy,
         batch initialBatch: ImportBatchRecord,
-        cancellation: ImportCancellation
+        cancellation: ImportCancellation,
+        progress: (@Sendable (ImportProgressEvent) -> Void)?
     ) async throws -> ImportBatchResult {
         var batch = initialBatch
         var budget = try BatchBudget(policy: policy)
-        var outcomes: [MaterialOutcome] = []
-        var committedMaterials: [ImportedMaterialRecord] = []
-        var committedIssues: [ImportIssueRecord] = []
 
         for (index, selection) in selections.enumerated() {
             if Task.isCancelled { cancellation.cancel() }
@@ -146,11 +153,13 @@ public actor ImportManager {
             }
             if cancellation.isCancelled { break }
 
-            let materialID = UUID()
+            let materialID = initialBatch.materialIDs[index]
             var unreferencedStagedObjectID: UUID?
             var pendingIssue: ImportIssueRecord?
 
             do {
+                try repository.markMaterialReading(materialID: materialID, generation: batch.generation)
+                progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .reading, expectedBytes: selection.reportedSize))
                 // Hold a shared recovery barrier from staging through inspection and
                 // manifest publication. Recovery cannot observe an in-flight orphan.
                 let importTransaction = try stagingStore.beginImportTransaction()
@@ -213,6 +222,7 @@ public actor ImportManager {
                     createdAtMilliseconds: batch.createdAtMilliseconds,
                     safeDisplayName: SafeDisplayName.normalize(selection.displayName),
                     declaredExtension: selection.declaredExtension,
+                    reportedByteCount: selection.reportedSize,
                     byteCount: receipt.byteCount,
                     sha256: receipt.sha256,
                     stagedObjectID: receipt.stagedObjectID,
@@ -237,13 +247,7 @@ public actor ImportManager {
                 }
 
                 unreferencedStagedObjectID = nil
-                if let pendingIssue {
-                    committedIssues.append(pendingIssue)
-                    batch.issueIDs.append(pendingIssue.id)
-                }
-                committedMaterials.append(material)
-                batch.materialIDs.append(material.id)
-                outcomes.append(MaterialOutcome(transfer: .staged, inspection: inspection))
+                progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .staged, completedBytes: receipt.byteCount, expectedBytes: selection.reportedSize))
             } catch InventoryRepositoryError.cancellationRequested {
                 cancellation.cancel()
                 if let objectID = unreferencedStagedObjectID {
@@ -257,9 +261,7 @@ public actor ImportManager {
                     selection: selection
                 )
                 try repository.commitCancelledOutcome(material, generation: batch.generation)
-                committedMaterials.append(material)
-                batch.materialIDs.append(material.id)
-                outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
+                progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .cancelled, expectedBytes: selection.reportedSize))
                 break
             } catch StagingStoreError.cancelled {
                 if let objectID = unreferencedStagedObjectID {
@@ -272,9 +274,7 @@ public actor ImportManager {
                     selection: selection
                 )
                 try repository.commitCancelledOutcome(material, generation: batch.generation)
-                committedMaterials.append(material)
-                batch.materialIDs.append(material.id)
-                outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
+                progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .cancelled, expectedBytes: selection.reportedSize))
                 cancellation.cancel()
                 break
             } catch {
@@ -293,9 +293,7 @@ public actor ImportManager {
                         selection: selection
                     )
                     try repository.commitCancelledOutcome(material, generation: batch.generation)
-                    committedMaterials.append(material)
-                    batch.materialIDs.append(material.id)
-                    outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
+                    progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .cancelled, expectedBytes: selection.reportedSize))
                     break
                 }
 
@@ -315,6 +313,7 @@ public actor ImportManager {
                     createdAtMilliseconds: batch.createdAtMilliseconds,
                     safeDisplayName: SafeDisplayName.normalize(selection.displayName),
                     declaredExtension: selection.declaredExtension,
+                    reportedByteCount: selection.reportedSize,
                     byteCount: 0,
                     sha256: nil,
                     stagedObjectID: nil,
@@ -332,16 +331,10 @@ public actor ImportManager {
                         selection: selection
                     )
                     try repository.commitCancelledOutcome(cancelled, generation: batch.generation)
-                    committedMaterials.append(cancelled)
-                    batch.materialIDs.append(cancelled.id)
-                    outcomes.append(MaterialOutcome(transfer: .cancelled, inspection: .notStarted))
+                    progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .cancelled, expectedBytes: selection.reportedSize))
                     break
                 }
-                committedIssues.append(issue)
-                batch.issueIDs.append(issue.id)
-                committedMaterials.append(material)
-                batch.materialIDs.append(material.id)
-                outcomes.append(MaterialOutcome(transfer: .failed, inspection: .notStarted))
+                progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .failed, expectedBytes: selection.reportedSize))
             }
 
             if Task.isCancelled { cancellation.cancel() }
@@ -349,14 +342,33 @@ public actor ImportManager {
             await Task.yield()
         }
 
+        let persistentCancellation = try hasPersistentCancellation(batchID: batch.id, generation: batch.generation)
+        if cancellation.isCancelled || Task.isCancelled || persistentCancellation {
+            cancellation.cancel()
+            try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
+            let remaining = try repository.loadSnapshot().materials.filter { $0.batchID == batch.id && $0.transferStatus == .queued }
+            for queued in remaining {
+                let cancelled = ImportedMaterialRecord(
+                    id: queued.id, batchID: queued.batchID, selectionIndex: queued.selectionIndex,
+                    createdAtMilliseconds: queued.createdAtMilliseconds, safeDisplayName: queued.safeDisplayName,
+                    declaredExtension: queued.declaredExtension, reportedByteCount: queued.reportedByteCount,
+                    byteCount: 0, sha256: nil, stagedObjectID: nil,
+                    transferStatus: .cancelled, inspectionStatus: .notStarted
+                )
+                try repository.commitCancelledOutcome(cancelled, generation: batch.generation)
+                progress?(ImportProgressEvent(batchID: batch.id, materialID: queued.id, selectionIndex: queued.selectionIndex, status: .cancelled, expectedBytes: queued.reportedByteCount))
+            }
+        }
+
         // The final batch state uses the same cancellation gate as material publication.
         // If cancellation wins before this commit, publish a cancelled state instead.
         let completed: Bool
         do {
             completed = try cancellation.performIfNotCancelled {
+                let persistedMaterials = try repository.loadSnapshot().materials.filter { $0.batchID == batch.id }
                 batch.status = ImportBatchStateDeriver.derive(
                     requestedItemCount: selections.count,
-                    outcomes: outcomes,
+                    outcomes: persistedMaterials.sorted { $0.selectionIndex < $1.selectionIndex }.map { MaterialOutcome(transfer: $0.transferStatus, inspection: $0.inspectionStatus) },
                     isCancelled: false,
                     isImporting: false
                 )
@@ -368,7 +380,8 @@ public actor ImportManager {
             batch.status = .cancelled
             try Self.commitTerminalBatchWithSingleRetry(batch, repository: repository)
             let persisted = try repository.loadSnapshot().batches.first(where: { $0.id == batch.id }) ?? batch
-            return ImportBatchResult(batch: persisted, materials: committedMaterials, issues: committedIssues)
+            let snapshot = try repository.loadSnapshot()
+            return ImportBatchResult(batch: persisted, materials: snapshot.materials.filter { $0.batchID == batch.id }.sorted { $0.selectionIndex < $1.selectionIndex }, issues: snapshot.issues.filter { $0.batchID == batch.id })
         }
         if !completed {
             try ensurePersistentCancellation(batchID: batch.id, generation: batch.generation)
@@ -377,10 +390,11 @@ public actor ImportManager {
         }
 
         let persisted = try repository.loadSnapshot().batches.first(where: { $0.id == batch.id }) ?? batch
+        let snapshot = try repository.loadSnapshot()
         return ImportBatchResult(
             batch: persisted,
-            materials: committedMaterials,
-            issues: committedIssues
+            materials: snapshot.materials.filter { $0.batchID == batch.id }.sorted { $0.selectionIndex < $1.selectionIndex },
+            issues: snapshot.issues.filter { $0.batchID == batch.id }
         )
     }
 
@@ -465,6 +479,7 @@ public actor ImportManager {
             createdAtMilliseconds: createdAtMilliseconds,
             safeDisplayName: SafeDisplayName.normalize(selection.displayName),
             declaredExtension: selection.declaredExtension,
+            reportedByteCount: selection.reportedSize,
             byteCount: 0,
             sha256: nil,
             stagedObjectID: nil,

@@ -527,7 +527,7 @@ final class InventoryPersistentCancellationTests: XCTestCase {
         let repository = try JSONInventoryRepository(directoryURL: root)
         let migrated = try repository.loadSnapshot()
         XCTAssertEqual(migrated.schemaVersion, 2)
-        XCTAssertEqual(migrated.writerProtocolEpoch, 2)
+        XCTAssertEqual(migrated.writerProtocolEpoch, 3)
         XCTAssertEqual(migrated.batches.count, 2)
         XCTAssertTrue(migrated.batches.allSatisfy { $0.terminalOutcome != nil })
         XCTAssertNotNil(migrated.batches.first(where: { $0.id == cancelled.id })?.cancellationRequestID)

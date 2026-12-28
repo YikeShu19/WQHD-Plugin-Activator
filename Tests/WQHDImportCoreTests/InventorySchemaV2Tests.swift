@@ -75,7 +75,7 @@ final class InventorySchemaV2Tests: XCTestCase {
         let migratedRepository = try JSONInventoryRepository(directoryURL: root)
         let migrated = try migratedRepository.loadSnapshot()
         XCTAssertEqual(migrated.schemaVersion, 2)
-        XCTAssertEqual(migrated.writerProtocolEpoch, 2)
+        XCTAssertEqual(migrated.writerProtocolEpoch, 3)
         XCTAssertEqual(migrated.batches.count, 1)
         XCTAssertEqual(migrated.batches[0].id, batchID)
         XCTAssertEqual(migrated.batches[0].status, .interrupted)
@@ -112,12 +112,16 @@ final class InventorySchemaV2Tests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = try JSONInventoryRepository(directoryURL: root)
-        let lease = try repository.beginBatchAndAcquireActivity(
-            ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
-        )
-        let batch = lease.batch
-        let material = ImportedMaterialRecord(
+        let batch = ImportBatchRecord(createdAtMilliseconds: 1, requestedItemCount: 1)
+        let queued = ImportedMaterialRecord(
             batchID: batch.id, selectionIndex: 0, createdAtMilliseconds: 2,
+            safeDisplayName: "late.bin", declaredExtension: "bin", byteCount: 0,
+            sha256: nil, stagedObjectID: nil, transferStatus: .queued, inspectionStatus: .notStarted
+        )
+        let lease = try repository.beginBatchAndAcquireActivity(batch, initialMaterials: [queued])
+        let activeBatch = lease.batch
+        let material = ImportedMaterialRecord(
+            id: queued.id, batchID: activeBatch.id, selectionIndex: 0, createdAtMilliseconds: 2,
             safeDisplayName: "late.bin", declaredExtension: "bin", byteCount: 0,
             sha256: nil, stagedObjectID: nil, transferStatus: .failed, inspectionStatus: .notStarted
         )
@@ -126,25 +130,31 @@ final class InventorySchemaV2Tests: XCTestCase {
         }
         XCTAssertEqual(
             try repository.requestCancellation(
-                batchID: batch.id,
-                generation: batch.generation,
+                batchID: activeBatch.id,
+                generation: activeBatch.generation,
                 requestID: UUID()
             ),
             .accepted
         )
-        try repository.commitTerminalBatch(batchID: batch.id, generation: batch.generation, status: .cancelled)
-        XCTAssertThrowsError(try repository.commitOutcome(material, issue: nil, generation: batch.generation)) {
+        let cancelled = ImportedMaterialRecord(
+            id: queued.id, batchID: activeBatch.id, selectionIndex: 0, createdAtMilliseconds: 2,
+            safeDisplayName: "late.bin", declaredExtension: "bin", byteCount: 0,
+            sha256: nil, stagedObjectID: nil, transferStatus: .cancelled, inspectionStatus: .notStarted
+        )
+        try repository.commitCancelledOutcome(cancelled, generation: activeBatch.generation)
+        try repository.commitTerminalBatch(batchID: activeBatch.id, generation: activeBatch.generation, status: .cancelled)
+        XCTAssertThrowsError(try repository.commitOutcome(material, issue: nil, generation: activeBatch.generation)) {
             XCTAssertEqual($0 as? InventoryRepositoryError, .invalidBatchTransition)
         }
-        XCTAssertThrowsError(try repository.commitTerminalBatch(batchID: batch.id, generation: batch.generation, status: .completed)) {
+        XCTAssertThrowsError(try repository.commitTerminalBatch(batchID: activeBatch.id, generation: activeBatch.generation, status: .completed)) {
             XCTAssertEqual($0 as? InventoryRepositoryError, .terminalBatchConflict)
         }
         lease.release()
         XCTAssertThrowsError(try repository.beginBatchAndAcquireActivity(
             ImportBatchRecord(
-                id: batch.id,
-                createdAtMilliseconds: batch.createdAtMilliseconds,
-                requestedItemCount: batch.requestedItemCount
+                id: activeBatch.id,
+                createdAtMilliseconds: activeBatch.createdAtMilliseconds,
+                requestedItemCount: activeBatch.requestedItemCount
             )
         )) {
             XCTAssertEqual($0 as? InventoryRepositoryError, .duplicateBatchID)

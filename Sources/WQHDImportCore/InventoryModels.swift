@@ -128,6 +128,9 @@ public enum ImportBatchStateDeriver {
         guard requestedItemCount > 0 else { return .cancelled }
         guard outcomes.count == requestedItemCount else { return .importing }
 
+        guard outcomes.allSatisfy({ $0.transfer == .staged || $0.transfer == .failed || $0.transfer == .cancelled }) else {
+            return .importing
+        }
         let staged = outcomes.filter { $0.transfer == .staged }
         if staged.isEmpty {
             let allFailedOrCancelled = outcomes.allSatisfy {

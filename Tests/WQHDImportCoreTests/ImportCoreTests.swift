@@ -178,6 +178,16 @@ final class ImportCoreTests: XCTestCase {
             requestedItemCount: 2, outcomes: [clean], isCancelled: false, isImporting: false
         ), .importing)
         XCTAssertEqual(ImportBatchStateDeriver.derive(
+            requestedItemCount: 2,
+            outcomes: [clean, MaterialOutcome(transfer: .queued, inspection: .notStarted)],
+            isCancelled: false, isImporting: false
+        ), .importing)
+        XCTAssertEqual(ImportBatchStateDeriver.derive(
+            requestedItemCount: 1,
+            outcomes: [MaterialOutcome(transfer: .reading, inspection: .notStarted)],
+            isCancelled: false, isImporting: false
+        ), .importing)
+        XCTAssertEqual(ImportBatchStateDeriver.derive(
             requestedItemCount: 1, outcomes: [clean], isCancelled: true, isImporting: false
         ), .cancelled)
     }
@@ -1894,13 +1904,11 @@ extension ImportCoreTests {
         )
 
         XCTAssertEqual(result.batch.status, .cancelled)
-        XCTAssertEqual(result.materials.count, 2)
-        XCTAssertEqual(result.materials[0].transferStatus, .staged)
-        XCTAssertEqual(result.materials[1].transferStatus, .cancelled)
-        XCTAssertEqual(result.materials[0].selectionIndex, 0)
-        XCTAssertEqual(result.materials[1].selectionIndex, 1)
+        XCTAssertEqual(result.materials.count, 3)
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged, .cancelled, .cancelled])
+        XCTAssertEqual(result.materials.map(\.selectionIndex), [0, 1, 2])
         XCTAssertEqual(adapter.startedIDs, [first.id, second.id])
-        XCTAssertEqual(try repository.loadSnapshot().materials.count, 2)
+        XCTAssertEqual(try repository.loadSnapshot().materials.count, 3)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("staging/tmp").path).isEmpty)
     }
 
@@ -3677,7 +3685,7 @@ extension ImportCoreTests {
         let store = try makeStore(at: root.appendingPathComponent("staging"))
         let repository = try JSONInventoryRepository(
             directoryURL: root.appendingPathComponent("inventory"),
-            snapshotCommitter: FailOnceSnapshotCommitter(failingCommitIndex: 3)
+            snapshotCommitter: FailOnceSnapshotCommitter(failingCommitIndex: 4)
         )
         let manager = ImportManager(
             sourceAdapter: adapter,
@@ -3724,6 +3732,14 @@ private final class OutcomeSignallingInventoryRepository: InventoryRepository, @
 
     func beginBatchAndAcquireActivity(_ batch: ImportBatchRecord) throws -> InventoryBatchActivityLease {
         try base.beginBatchAndAcquireActivity(batch)
+    }
+
+    func beginBatchAndAcquireActivity(_ batch: ImportBatchRecord, initialMaterials: [ImportedMaterialRecord]) throws -> InventoryBatchActivityLease {
+        try base.beginBatchAndAcquireActivity(batch, initialMaterials: initialMaterials)
+    }
+
+    func markMaterialReading(materialID: UUID, generation: UUID) throws {
+        try base.markMaterialReading(materialID: materialID, generation: generation)
     }
 
     func reconcileInterruptedBatches() throws -> Int {
@@ -3829,7 +3845,7 @@ private final class FailTwiceSnapshotCommitter: InventorySnapshotCommitter, @unc
         commitCount += 1
         let current = commitCount
         lock.unlock()
-        if current == 3 || current == 4 {
+        if current == 4 || current == 5 {
             throw TestFailure.injectedCommitFailure
         }
         try data.write(to: destinationURL, options: [.atomic])
@@ -4721,5 +4737,175 @@ extension ImportCoreTests {
             let reopened = try JSONInventoryRepository(directoryURL: inventoryURL)
             XCTAssertEqual(try reopened.loadSnapshot().issues.first, issue)
         }
+    }
+}
+
+extension ImportCoreTests {
+    func testImportManagerPersistsStableSelectionIDsAndTerminalStatuses() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = DocumentSelection(displayName: "first.deb", declaredExtension: "deb", reportedSize: 4)
+        let second = DocumentSelection(displayName: "second.dylib", declaredExtension: "dylib", reportedSize: 3)
+        let adapter = FakeDocumentSourceAdapter(sources: [first.id: Data([1, 2, 3, 4]), second.id: Data([5, 6, 7])])
+        let repository = try JSONInventoryRepository(directoryURL: root.appendingPathComponent("inventory"))
+        let manager = ImportManager(
+            sourceAdapter: adapter,
+            stagingStore: try makeStore(at: root.appendingPathComponent("staging")),
+            repository: repository,
+            inspector: ReadyInspector()
+        )
+        let result = try await manager.importBatch(
+            selections: [first, second], policy: testPolicy(single: 64, batch: 100)
+        )
+        XCTAssertEqual(result.batch.status, .completed)
+        XCTAssertEqual(result.materials.count, 2)
+        XCTAssertEqual(result.materials.map(\.selectionIndex), [0, 1])
+        XCTAssertEqual(result.materials.map(\.transferStatus), [.staged, .staged])
+        XCTAssertEqual(result.batch.materialIDs, result.materials.map(\.id))
+        XCTAssertEqual(try repository.loadSnapshot().materials, result.materials)
+    }
+
+    func testBatchCreationAtomicallyPersistsCompleteQueuedSelectionManifest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batchID = UUID()
+        let selections = [
+            DocumentSelection(displayName: "first.deb", declaredExtension: "deb", reportedSize: 123),
+            DocumentSelection(displayName: "second.dylib", declaredExtension: "dylib", reportedSize: nil)
+        ]
+        let materials = selections.enumerated().map { index, selection in
+            ImportedMaterialRecord(
+                batchID: batchID, selectionIndex: index, createdAtMilliseconds: 10,
+                safeDisplayName: SafeDisplayName.normalize(selection.displayName),
+                declaredExtension: selection.declaredExtension, reportedByteCount: selection.reportedSize,
+                byteCount: 0, sha256: nil, stagedObjectID: nil,
+                transferStatus: .queued, inspectionStatus: .notStarted
+            )
+        }
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(id: batchID, createdAtMilliseconds: 10, requestedItemCount: 2, status: .importing),
+            initialMaterials: materials
+        )
+        defer { lease.release() }
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.materials.map(\.id), materials.map(\.id))
+        XCTAssertEqual(snapshot.materials.map(\.selectionIndex), [0, 1])
+        XCTAssertEqual(snapshot.batches.first?.materialIDs, materials.map(\.id))
+        XCTAssertEqual(snapshot.materials.map(\.transferStatus), [.queued, .queued])
+        XCTAssertEqual(snapshot.materials[0].reportedByteCount, 123)
+        XCTAssertNil(snapshot.materials[1].reportedByteCount)
+    }
+
+    func testQueuedMaterialTransitionsToReadingThenStagedWithoutDuplicateRow() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batchID = UUID()
+        let material = ImportedMaterialRecord(
+            batchID: batchID, selectionIndex: 0, createdAtMilliseconds: 20,
+            safeDisplayName: "sample.dylib", declaredExtension: "dylib", reportedByteCount: 4,
+            byteCount: 0, sha256: nil, stagedObjectID: nil,
+            transferStatus: .queued, inspectionStatus: .notStarted
+        )
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(id: batchID, createdAtMilliseconds: 20, requestedItemCount: 1, status: .importing),
+            initialMaterials: [material]
+        )
+        defer { lease.release() }
+        try repository.markMaterialReading(materialID: material.id, generation: lease.generation)
+        XCTAssertEqual(try repository.loadSnapshot().materials.first?.transferStatus, .reading)
+        let staged = ImportedMaterialRecord(
+            id: material.id, batchID: batchID, selectionIndex: 0, createdAtMilliseconds: 20,
+            safeDisplayName: material.safeDisplayName, declaredExtension: "dylib", reportedByteCount: 4,
+            byteCount: 4, sha256: String(repeating: "a", count: 64), stagedObjectID: UUID(),
+            transferStatus: .staged, inspectionStatus: .ready
+        )
+        try repository.commitOutcome(staged, issue: nil, generation: lease.generation)
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.materials.count, 1)
+        XCTAssertEqual(snapshot.materials.first, staged)
+        XCTAssertEqual(snapshot.batches.first?.materialIDs, [material.id])
+    }
+
+    func testCancellationReplacesQueuedSelectionsAndPersistsCompleteManifest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let batchID = UUID()
+        let queued = (0..<2).map { index in
+            ImportedMaterialRecord(
+                batchID: batchID, selectionIndex: index, createdAtMilliseconds: 30,
+                safeDisplayName: "item-\(index).deb", declaredExtension: "deb", reportedByteCount: nil,
+                byteCount: 0, sha256: nil, stagedObjectID: nil,
+                transferStatus: .queued, inspectionStatus: .notStarted
+            )
+        }
+        let lease = try repository.beginBatchAndAcquireActivity(
+            ImportBatchRecord(id: batchID, createdAtMilliseconds: 30, requestedItemCount: 2, status: .importing),
+            initialMaterials: queued
+        )
+        defer { lease.release() }
+        _ = try repository.requestCancellation(batchID: batchID, generation: lease.generation, requestID: UUID())
+        for item in queued {
+            let cancelled = ImportedMaterialRecord(
+                id: item.id, batchID: batchID, selectionIndex: item.selectionIndex,
+                createdAtMilliseconds: item.createdAtMilliseconds, safeDisplayName: item.safeDisplayName,
+                declaredExtension: item.declaredExtension, reportedByteCount: item.reportedByteCount,
+                byteCount: 0, sha256: nil, stagedObjectID: nil,
+                transferStatus: .cancelled, inspectionStatus: .notStarted
+            )
+            try repository.commitCancelledOutcome(cancelled, generation: lease.generation)
+        }
+        try repository.commitTerminalBatch(batchID: batchID, generation: lease.generation, status: .cancelled)
+        let snapshot = try repository.loadSnapshot()
+        XCTAssertEqual(snapshot.materials.map(\.transferStatus), [.cancelled, .cancelled])
+        XCTAssertEqual(snapshot.batches.first?.materialIDs, queued.map(\.id))
+        XCTAssertEqual(snapshot.batches.first?.terminalOutcome?.materialIDs.count, 2)
+    }
+
+    func testEpochTwoImportingBatchMigratesToEpochThreeAsInterrupted() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let batch = ImportBatchRecord(
+            id: UUID(), generation: UUID(), createdAtMilliseconds: 40,
+            requestedItemCount: 1, status: .importing
+        )
+        let legacy = InventorySnapshot(
+            schemaVersion: InventorySnapshot.currentSchemaVersion,
+            writerProtocolEpoch: 2, batches: [batch], materials: [], issues: []
+        )
+        let data = try JSONEncoder().encode(legacy)
+        try data.write(to: root.appendingPathComponent("inventory-v1.json"), options: [])
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let migrated = try repository.loadSnapshot()
+        XCTAssertEqual(migrated.writerProtocolEpoch, 3)
+        XCTAssertEqual(migrated.batches.first?.status, .interrupted)
+        XCTAssertTrue(migrated.issues.contains(where: { $0.code == "writer_protocol_migration_interrupted" }))
+    }
+}
+
+extension ImportCoreTests {
+    func testEpochTwoMigrationHonorsPersistedCancellationRequest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let requestID = UUID()
+        let batch = ImportBatchRecord(
+            id: UUID(), generation: UUID(), createdAtMilliseconds: 41,
+            requestedItemCount: 2, status: .importing, cancellationRequestID: requestID
+        )
+        let legacy = InventorySnapshot(
+            schemaVersion: InventorySnapshot.currentSchemaVersion,
+            writerProtocolEpoch: 2, batches: [batch], materials: [], issues: []
+        )
+        try JSONEncoder().encode(legacy).write(to: root.appendingPathComponent("inventory-v1.json"), options: [])
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        let migrated = try repository.loadSnapshot()
+        XCTAssertEqual(migrated.batches.first?.status, .cancelled)
+        XCTAssertEqual(migrated.batches.first?.cancellationRequestID, requestID)
+        XCTAssertEqual(migrated.batches.first?.terminalOutcome?.status, .cancelled)
+        XCTAssertTrue(migrated.issues.contains(where: { $0.code == "writer_protocol_migration_cancelled" && !$0.retryable }))
     }
 }

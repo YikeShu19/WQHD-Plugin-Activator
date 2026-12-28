@@ -46,6 +46,7 @@ public struct ImportedMaterialRecord: Sendable, Equatable, Codable, Identifiable
     public let createdAtMilliseconds: Int64
     public let safeDisplayName: String
     public let declaredExtension: String?
+    public let reportedByteCount: Int64?
     public let byteCount: Int64
     public let sha256: String?
     public let stagedObjectID: UUID?
@@ -59,6 +60,7 @@ public struct ImportedMaterialRecord: Sendable, Equatable, Codable, Identifiable
         createdAtMilliseconds: Int64,
         safeDisplayName: String,
         declaredExtension: String?,
+        reportedByteCount: Int64? = nil,
         byteCount: Int64,
         sha256: String?,
         stagedObjectID: UUID?,
@@ -71,6 +73,7 @@ public struct ImportedMaterialRecord: Sendable, Equatable, Codable, Identifiable
         self.createdAtMilliseconds = createdAtMilliseconds
         self.safeDisplayName = safeDisplayName
         self.declaredExtension = declaredExtension
+        self.reportedByteCount = reportedByteCount
         self.byteCount = byteCount
         self.sha256 = sha256
         self.stagedObjectID = stagedObjectID
@@ -109,7 +112,7 @@ public struct ImportIssueRecord: Sendable, Equatable, Codable, Identifiable {
 
 public struct InventorySnapshot: Sendable, Equatable, Codable {
     public static let currentSchemaVersion = 2
-    public static let currentWriterProtocolEpoch = 2
+    public static let currentWriterProtocolEpoch = 3
     public let schemaVersion: Int
     public let writerProtocolEpoch: Int
     public var batches: [ImportBatchRecord]
@@ -150,6 +153,24 @@ private struct LegacyV1InventorySnapshot: Decodable {
     let batches: [LegacyV1BatchRecord]
     let materials: [ImportedMaterialRecord]
     let issues: [ImportIssueRecord]
+}
+
+public struct ImportProgressEvent: Sendable, Equatable {
+    public let batchID: UUID
+    public let materialID: UUID
+    public let selectionIndex: Int
+    public let status: TransferStatus
+    public let completedBytes: Int64
+    public let expectedBytes: Int64?
+
+    public init(batchID: UUID, materialID: UUID, selectionIndex: Int, status: TransferStatus, completedBytes: Int64 = 0, expectedBytes: Int64? = nil) {
+        self.batchID = batchID
+        self.materialID = materialID
+        self.selectionIndex = selectionIndex
+        self.status = status
+        self.completedBytes = completedBytes
+        self.expectedBytes = expectedBytes
+    }
 }
 
 public struct RemovalResult: Sendable, Equatable {
@@ -372,6 +393,8 @@ public protocol InventoryRepository: Sendable {
     func loadSnapshot() throws -> InventorySnapshot
     /// Starts a queued batch and returns the generation committed with its importing state.
     func beginBatchAndAcquireActivity(_ batch: ImportBatchRecord) throws -> InventoryBatchActivityLease
+    func beginBatchAndAcquireActivity(_ batch: ImportBatchRecord, initialMaterials: [ImportedMaterialRecord]) throws -> InventoryBatchActivityLease
+    func markMaterialReading(materialID: UUID, generation: UUID) throws
     func reconcileInterruptedBatches() throws -> Int
     func requestCancellation(batchID: UUID, generation: UUID, requestID: UUID) throws -> CancellationRequestResult
     func commitOutcome(_ material: ImportedMaterialRecord, issue: ImportIssueRecord?, generation: UUID) throws
@@ -464,7 +487,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
                 try Self.validate(try loadSnapshotUnlocked())
                 return
             }
-            guard initialSnapshot.writerProtocolEpoch == 1 else {
+            guard initialSnapshot.writerProtocolEpoch == 1 || initialSnapshot.writerProtocolEpoch == 2 else {
                 throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(initialSnapshot.writerProtocolEpoch)
             }
 
@@ -490,7 +513,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
                 try Self.validate(current)
                 return
             }
-            guard current.writerProtocolEpoch == 1 else {
+            guard current.writerProtocolEpoch == 1 || current.writerProtocolEpoch == 2 else {
                 throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(current.writerProtocolEpoch)
             }
             try writeValidated(Self.migrateProtocolV1Snapshot(current), to: manifestURL)
@@ -523,7 +546,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             let current = try JSONDecoder().decode(InventorySnapshot.self, from: currentData)
             if current.writerProtocolEpoch == InventorySnapshot.currentWriterProtocolEpoch {
                 try Self.validate(current)
-            } else if current.writerProtocolEpoch == 1 {
+            } else if current.writerProtocolEpoch == 1 || current.writerProtocolEpoch == 2 {
                 try writeValidated(Self.migrateProtocolV1Snapshot(current), to: manifestURL)
             } else {
                 throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(current.writerProtocolEpoch)
@@ -616,6 +639,13 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
     public func beginBatchAndAcquireActivity(
         _ batch: ImportBatchRecord
     ) throws -> InventoryBatchActivityLease {
+        try beginBatchAndAcquireActivity(batch, initialMaterials: [])
+    }
+
+    public func beginBatchAndAcquireActivity(
+        _ batch: ImportBatchRecord,
+        initialMaterials: [ImportedMaterialRecord]
+    ) throws -> InventoryBatchActivityLease {
         let barrierLease = try batchActivityBarrierLock.acquire(exclusive: false)
         defer { barrierLease.release() }
 
@@ -630,11 +660,19 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             guard batch.requestedItemCount >= 0, batch.createdAtMilliseconds >= 0 else {
                 throw InventoryRepositoryError.invalidBatchCount
             }
+            guard initialMaterials.isEmpty || initialMaterials.count == batch.requestedItemCount,
+                  initialMaterials.allSatisfy({ $0.batchID == batch.id && $0.transferStatus == .queued && $0.inspectionStatus == .notStarted && $0.byteCount == 0 && $0.sha256 == nil && $0.stagedObjectID == nil }),
+                  Set(initialMaterials.map(\.id)).count == initialMaterials.count,
+                  initialMaterials.map(\.selectionIndex).sorted() == Array(0..<initialMaterials.count) else {
+                throw InventoryRepositoryError.invalidMaterialRecord
+            }
+            let orderedMaterials = initialMaterials.sorted { $0.selectionIndex < $1.selectionIndex }
             let active = ImportBatchRecord(
                 id: batch.id, generation: UUID(),
                 createdAtMilliseconds: batch.createdAtMilliseconds,
                 requestedItemCount: batch.requestedItemCount,
-                status: .importing
+                status: .importing,
+                materialIDs: orderedMaterials.map(\.id)
             )
             if let index = snapshot.batches.firstIndex(where: { $0.id == batch.id }) {
                 guard snapshot.batches[index].status == .queued,
@@ -645,12 +683,32 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             } else {
                 snapshot.batches.append(active)
             }
+            for material in orderedMaterials {
+                try Self.validate(material)
+                guard !snapshot.materials.contains(where: { $0.id == material.id }) else {
+                    throw InventoryRepositoryError.duplicateMaterialID
+                }
+            }
+            snapshot.materials.append(contentsOf: orderedMaterials)
             try writeValidated(snapshot, to: manifestURL)
             return InventoryBatchActivityLease(lease: activityLease, batch: active)
         } catch {
             activityLease.release()
             throw error
         }
+    }
+
+    public func markMaterialReading(materialID: UUID, generation: UUID) throws {
+        let lease = try directoryLock.acquire(exclusive: true)
+        defer { lease.release() }
+        var snapshot = try loadSnapshotUnlocked()
+        guard let index = snapshot.materials.firstIndex(where: { $0.id == materialID }) else { throw InventoryRepositoryError.inconsistentReferences }
+        let current = snapshot.materials[index]
+        guard let batch = snapshot.batches.first(where: { $0.id == current.batchID }) else { throw InventoryRepositoryError.missingBatch }
+        guard batch.generation == generation else { throw InventoryRepositoryError.staleGeneration }
+        guard batch.status == .importing, batch.cancellationRequestID == nil, current.transferStatus == .queued else { throw InventoryRepositoryError.invalidBatchTransition }
+        snapshot.materials[index] = Self.replacing(current, transfer: .reading, inspection: .notStarted)
+        try writeValidated(snapshot, to: manifestURL)
     }
 
     public func reconcileInterruptedBatches() throws -> Int {
@@ -680,9 +738,20 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
                 }
 
                 let batch = snapshot.batches[batchIndex]
-                let materials = snapshot.materials
-                    .filter { $0.batchID == batchID }
-                    .sorted { $0.selectionIndex < $1.selectionIndex }
+                if batch.cancellationRequestID != nil {
+                    for i in snapshot.materials.indices where snapshot.materials[i].batchID == batchID && (snapshot.materials[i].transferStatus == .queued || snapshot.materials[i].transferStatus == .reading) {
+                        snapshot.materials[i] = Self.replacing(snapshot.materials[i], transfer: .cancelled, inspection: .notStarted)
+                    }
+                } else {
+                    for i in snapshot.materials.indices where snapshot.materials[i].batchID == batchID && snapshot.materials[i].transferStatus == .reading {
+                        let current = snapshot.materials[i]
+                        snapshot.materials[i] = Self.replacing(current, transfer: .failed, inspection: .notStarted)
+                        let issue = ImportIssueRecord(batchID: batchID, materialID: current.id, code: "import_interrupted", stage: "RECOVERY", message: "导入进程中断；当前材料需要重新选择并导入。", retryable: true)
+                        snapshot.issues.append(issue)
+                        snapshot.batches[batchIndex].issueIDs.append(issue.id)
+                    }
+                }
+                let materials = snapshot.materials.filter { $0.batchID == batchID }.sorted { $0.selectionIndex < $1.selectionIndex }
                 let outcomes = materials.map {
                     MaterialOutcome(transfer: $0.transferStatus, inspection: $0.inspectionStatus)
                 }
@@ -734,6 +803,16 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         return reconciledCount
     }
 
+    private static func replacing(_ current: ImportedMaterialRecord, transfer: TransferStatus, inspection: InspectionStatus) -> ImportedMaterialRecord {
+        ImportedMaterialRecord(id: current.id, batchID: current.batchID, selectionIndex: current.selectionIndex,
+            createdAtMilliseconds: current.createdAtMilliseconds, safeDisplayName: current.safeDisplayName,
+            declaredExtension: current.declaredExtension, reportedByteCount: current.reportedByteCount,
+            byteCount: transfer == .staged ? current.byteCount : 0,
+            sha256: transfer == .staged ? current.sha256 : nil,
+            stagedObjectID: transfer == .staged ? current.stagedObjectID : nil,
+            transferStatus: transfer, inspectionStatus: inspection)
+    }
+
     private func activeGeneration(for batchID: UUID) throws -> UUID {
         let snapshot = try loadSnapshot()
         guard let batch = snapshot.batches.first(where: { $0.id == batchID }) else {
@@ -780,47 +859,43 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         issue: ImportIssueRecord?,
         generation: UUID
     ) throws {
-        guard material.transferStatus != .cancelled else {
-            throw InventoryRepositoryError.cancellationNotRequested
-        }
+        guard material.transferStatus != .cancelled else { throw InventoryRepositoryError.cancellationNotRequested }
         let lease = try directoryLock.acquire(exclusive: true)
         defer { lease.release() }
         var snapshot = try loadSnapshotUnlocked()
-        guard let batchIndex = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) else {
-            throw InventoryRepositoryError.missingBatch
-        }
-        guard snapshot.batches[batchIndex].generation == generation else {
-            throw InventoryRepositoryError.staleGeneration
-        }
-        guard snapshot.batches[batchIndex].status == .importing else {
-            throw InventoryRepositoryError.invalidBatchTransition
-        }
-        guard snapshot.batches[batchIndex].cancellationRequestID == nil else {
-            throw InventoryRepositoryError.cancellationRequested
-        }
-        guard !snapshot.materials.contains(where: { $0.id == material.id }) else {
-            throw InventoryRepositoryError.duplicateMaterialID
-        }
+        guard let batchIndex = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) else { throw InventoryRepositoryError.missingBatch }
+        let batch = snapshot.batches[batchIndex]
+        guard batch.generation == generation else { throw InventoryRepositoryError.staleGeneration }
+        guard batch.status == .importing else { throw InventoryRepositoryError.invalidBatchTransition }
+        guard batch.cancellationRequestID == nil else { throw InventoryRepositoryError.cancellationRequested }
         try Self.validate(material)
 
         if let issue {
-            guard issue.batchID == material.batchID, issue.materialID == material.id else {
-                throw InventoryRepositoryError.inconsistentReferences
-            }
-            guard !snapshot.issues.contains(where: { $0.id == issue.id }) else {
-                throw InventoryRepositoryError.duplicateIssueID
-            }
+            guard issue.batchID == material.batchID, issue.materialID == material.id else { throw InventoryRepositoryError.inconsistentReferences }
+            guard !snapshot.issues.contains(where: { $0.id == issue.id }) else { throw InventoryRepositoryError.duplicateIssueID }
             guard !issue.code.isEmpty, issue.code.utf8.count <= 128,
                   !issue.stage.isEmpty, issue.stage.utf8.count <= 32,
                   !issue.message.isEmpty, issue.message.unicodeScalars.count <= 512 else {
                 throw InventoryRepositoryError.invalidIssueRecord
             }
+        }
+
+        if let existingIndex = snapshot.materials.firstIndex(where: { $0.id == material.id }) {
+            let existing = snapshot.materials[existingIndex]
+            guard existing.batchID == material.batchID, existing.selectionIndex == material.selectionIndex,
+                  existing.transferStatus == .queued || existing.transferStatus == .reading else {
+                throw InventoryRepositoryError.invalidBatchTransition
+            }
+            snapshot.materials[existingIndex] = material
+        } else {
+            snapshot.materials.append(material)
+            snapshot.batches[batchIndex].materialIDs.append(material.id)
+        }
+
+        if let issue {
             snapshot.issues.append(issue)
             snapshot.batches[batchIndex].issueIDs.append(issue.id)
         }
-
-        snapshot.materials.append(material)
-        snapshot.batches[batchIndex].materialIDs.append(material.id)
         try writeValidated(snapshot, to: manifestURL)
     }
 
@@ -853,34 +928,30 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         _ material: ImportedMaterialRecord,
         generation: UUID
     ) throws {
-        guard material.transferStatus == .cancelled,
-              material.inspectionStatus == .notStarted,
-              material.stagedObjectID == nil,
-              material.byteCount == 0,
-              material.sha256 == nil else {
+        guard material.transferStatus == .cancelled, material.inspectionStatus == .notStarted,
+              material.stagedObjectID == nil, material.byteCount == 0, material.sha256 == nil else {
             throw InventoryRepositoryError.invalidMaterialRecord
         }
         let lease = try directoryLock.acquire(exclusive: true)
         defer { lease.release() }
         var snapshot = try loadSnapshotUnlocked()
-        guard let index = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) else {
-            throw InventoryRepositoryError.missingBatch
-        }
-        guard snapshot.batches[index].generation == generation else {
-            throw InventoryRepositoryError.staleGeneration
-        }
-        guard snapshot.batches[index].status == .importing else {
-            throw InventoryRepositoryError.invalidBatchTransition
-        }
-        guard snapshot.batches[index].cancellationRequestID != nil else {
-            throw InventoryRepositoryError.cancellationNotRequested
-        }
-        guard !snapshot.materials.contains(where: { $0.id == material.id }) else {
-            throw InventoryRepositoryError.duplicateMaterialID
-        }
+        guard let batchIndex = snapshot.batches.firstIndex(where: { $0.id == material.batchID }) else { throw InventoryRepositoryError.missingBatch }
+        let batch = snapshot.batches[batchIndex]
+        guard batch.generation == generation else { throw InventoryRepositoryError.staleGeneration }
+        guard batch.status == .importing else { throw InventoryRepositoryError.invalidBatchTransition }
+        guard batch.cancellationRequestID != nil else { throw InventoryRepositoryError.cancellationNotRequested }
         try Self.validate(material)
-        snapshot.materials.append(material)
-        snapshot.batches[index].materialIDs.append(material.id)
+        if let existingIndex = snapshot.materials.firstIndex(where: { $0.id == material.id }) {
+            let existing = snapshot.materials[existingIndex]
+            guard existing.batchID == material.batchID, existing.selectionIndex == material.selectionIndex,
+                  existing.transferStatus == .queued || existing.transferStatus == .reading else {
+                throw InventoryRepositoryError.invalidBatchTransition
+            }
+            snapshot.materials[existingIndex] = material
+        } else {
+            snapshot.materials.append(material)
+            snapshot.batches[batchIndex].materialIDs.append(material.id)
+        }
         try writeValidated(snapshot, to: manifestURL)
     }
 
@@ -945,6 +1016,10 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             throw InventoryRepositoryError.cancellationNotRequested
         }
         let materials = snapshot.materials.filter { $0.batchID == batchID }
+        guard materials.count == current.requestedItemCount,
+              materials.allSatisfy({ $0.transferStatus == .staged || $0.transferStatus == .failed || $0.transferStatus == .cancelled }) else {
+            throw InventoryRepositoryError.invalidBatchTransition
+        }
         let issues = snapshot.issues.filter { $0.batchID == batchID }
         let outcome = try TerminalBatchOutcome(
             status: status, batchID: batchID, generation: generation,
@@ -1000,7 +1075,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
 
     private static func migrateProtocolV1Snapshot(_ old: InventorySnapshot) throws -> InventorySnapshot {
         guard old.schemaVersion == InventorySnapshot.currentSchemaVersion,
-              old.writerProtocolEpoch == 1 else {
+              (old.writerProtocolEpoch == 1 || old.writerProtocolEpoch == 2) else {
             throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(old.writerProtocolEpoch)
         }
         var migratedIssues = old.issues
@@ -1009,14 +1084,17 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         for original in old.batches {
             var batch = original
             if batch.status == .importing {
-                batch.status = .interrupted
+                let cancellationWasRequested = batch.cancellationRequestID != nil
+                batch.status = cancellationWasRequested ? .cancelled : .interrupted
                 let issue = ImportIssueRecord(
                     batchID: batch.id,
                     materialID: nil,
-                    code: "writer_protocol_migration_interrupted",
+                    code: cancellationWasRequested ? "writer_protocol_migration_cancelled" : "writer_protocol_migration_interrupted",
                     stage: "MIGRATION",
-                    message: "旧写入协议下的导入任务已停止；任务被隔离为中断状态。",
-                    retryable: true
+                    message: cancellationWasRequested
+                        ? "升级前已收到取消请求；旧任务已按取消状态隔离。"
+                        : "旧写入协议下的导入任务已停止；任务被隔离为中断状态。",
+                    retryable: !cancellationWasRequested
                 )
                 migratedIssues.append(issue)
                 batch.issueIDs.append(issue.id)
@@ -1066,7 +1144,8 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
               material.createdAtMilliseconds >= 0,
               !material.safeDisplayName.isEmpty,
               material.safeDisplayName.unicodeScalars.count <= 256,
-              material.byteCount >= 0 else {
+              material.byteCount >= 0,
+              material.reportedByteCount.map({ $0 >= 0 }) ?? true else {
             throw InventoryRepositoryError.invalidMaterialRecord
         }
         if material.transferStatus == .staged {
