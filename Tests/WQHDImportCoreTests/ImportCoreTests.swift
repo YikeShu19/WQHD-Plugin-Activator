@@ -2371,7 +2371,10 @@ extension ImportCoreTests {
         XCTAssertEqual(result.materials.prefix(4).reduce(Int64(0)) { $0 + $1.byteCount }, batchLimit)
         XCTAssertEqual(result.materials.last?.byteCount, 0)
         XCTAssertEqual(result.issues.count, 1)
-        XCTAssertEqual(result.issues[0].code, "input_too_large")
+        XCTAssertEqual(result.issues[0].code, "batch_size_limit_exceeded")
+        XCTAssertEqual(result.issues[0].stage, "BUDGET")
+        XCTAssertFalse(result.issues[0].retryable)
+        XCTAssertEqual(try repository.loadSnapshot().issues.first, result.issues[0])
         XCTAssertEqual(try repository.loadSnapshot().materials.count, 5)
         XCTAssertEqual(try repository.referencedStagedObjectIDs().count, 4)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
