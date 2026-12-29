@@ -9,20 +9,16 @@ final class AdaptationFeatureGraphAndFormatTests: XCTestCase {
             valueType: "boolean", allowedValues: [.bool(false), .bool(true)],
             presenceSemantics: presence, writePolicy: write)
     }
-    func testSixKeyRolesAreRepresentable() {
-        XCTAssertEqual(Set(AdaptationKeyRole.allCases).count, 6)
-    }
+    func testSixKeyRolesAreRepresentable() { XCTAssertEqual(Set(AdaptationKeyRole.allCases).count, 6) }
     func testDerivedAndObservationOnlyMustRemainForbidden() {
         let graph = AdaptationFeatureGraphDefinition(featureID: "f1",
-            keys: [key("derived", role: .derived, write: .allowed),
-                   key("observed", role: .observationOnly, write: .readOnly)])
+            keys: [key("derived", role: .derived, write: .allowed), key("observed", role: .observationOnly, write: .readOnly)])
         let result = AdaptationFeatureGraphValidator().validate([graph])
         XCTAssertEqual(result.status, .fail)
         XCTAssertEqual(result.issues.filter { $0.code == "WQADP-GRP-007" }.count, 2)
     }
     func testOptionalUnknownPresenceIsUnknownNotPass() {
-        let graph = AdaptationFeatureGraphDefinition(featureID: "f1",
-            keys: [key("optional", role: .optional, presence: .unknown)])
+        let graph = AdaptationFeatureGraphDefinition(featureID: "f1", keys: [key("optional", role: .optional, presence: .unknown)])
         XCTAssertEqual(AdaptationFeatureGraphValidator().validate([graph]).status, .unknown)
     }
     func testPartialWriteIsRejected() {
@@ -40,8 +36,7 @@ final class AdaptationFeatureGraphAndFormatTests: XCTestCase {
     }
     func testDataFormatProfileUnknownsRemainUnknown() {
         let p = AdaptationDataFormatProfile(formatID: "fmt", revision: 1, containerFormat: "PLIST",
-            encoding: "BINARY", schemaVersion: "UNKNOWN", parserProfileID: "plist-v1",
-            roundTripGuarantee: "NOT_TESTED")
+            encoding: "BINARY", schemaVersion: "UNKNOWN", parserProfileID: "plist-v1", roundTripGuarantee: "NOT_TESTED")
         XCTAssertEqual(AdaptationDataFormatProfileValidator().validate(p).status, .unknown)
     }
     func testVerifiedFormatProfilePassesOnlyWhenRequiredFactsArePresent() {
