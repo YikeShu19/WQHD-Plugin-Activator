@@ -135,7 +135,7 @@ final class MaterialSetAnalysisCoordinatorTests: XCTestCase {
         let batch = ImportBatchRecord(
             id: batchID, generation: generation, createdAtMilliseconds: 1,
             requestedItemCount: 1, status: .completed,
-            materialIDs: [material.id], terminalOutcome: outcome
+            materialIDs: [], terminalOutcome: outcome
         )
         let repository = MaterialSetSnapshotRepository(InventorySnapshot(batches: [batch], materials: []))
         let current = try MaterialSetAnalysisCoordinator.analyzeCurrentBatch(
@@ -144,7 +144,8 @@ final class MaterialSetAnalysisCoordinatorTests: XCTestCase {
         let historical = try MaterialSetAnalysisCoordinator.analyzeHistoricalBatch(
             batchID: batchID, repository: repository, reportStore: store
         )
-        XCTAssertEqual(current.items.first?.coverageState, .materialRecordMissing)
+        XCTAssertTrue(current.items.isEmpty)
+        XCTAssertEqual(current.coverage.missingMaterialCount, 1)
         XCTAssertTrue(current.analysis.files.isEmpty)
         XCTAssertFalse(current.coverage.isComplete)
         XCTAssertEqual(historical.scope, .historicalTerminalSnapshot)
@@ -173,6 +174,7 @@ final class MaterialSetAnalysisCoordinatorTests: XCTestCase {
         XCTAssertEqual(try MaterialSetAnalysisResult.decodeValidatedJSON(encoded), result)
         let markdown = try InspectionReportExporter.renderMarkdown(result)
         XCTAssertTrue(markdown.contains("覆盖完整：是"))
+        XCTAssertTrue(markdown.contains("路径来源：displayNameOnly"))
         XCTAssertTrue(markdown.contains("unsafe\\|name.dylib"))
         XCTAssertLessThanOrEqual(markdown.utf8.count, InspectionReportExporter.maximumMaterialSetMarkdownBytes)
     }
