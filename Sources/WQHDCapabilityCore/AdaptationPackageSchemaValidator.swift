@@ -35,6 +35,14 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         for key in ["target_id","platform","bundle_id","distribution_channel","app_version_range","install_mode"] {
             requireString(target[key], "$.target."+key, issue)
         }
+        if let channel = target["distribution_channel"]?.stringValue,
+           !["APP_STORE","TEST_FLIGHT","ENTERPRISE","SIDELOADED","UNKNOWN"].contains(channel) {
+            issue("WQADP-SCH-009", "$.target.distribution_channel")
+        }
+        if let mode = target["install_mode"]?.stringValue,
+           !["INDEPENDENT_APP","LIVE_CONTAINER_GUEST","UNKNOWN"].contains(mode) {
+            issue("WQADP-SCH-009", "$.target.install_mode")
+        }
         requireString(target["os_version_range"], "$.target.os_version_range", issue)
         requireStringArray(target["app_build_range"], "$.target.app_build_range", issue)
         requireStringArray(target["os_build_allowlist"], "$.target.os_build_allowlist", issue)

@@ -65,6 +65,41 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         let result = AdaptationPackageSchemaValidator().validate(try parsed(Data(text.utf8)))
         XCTAssertTrue(result.contains { $0.code == "WQADP-ID-010" })
     }
+    func testPackageTargetMustBindToExternalIdentityContext() throws {
+        let lower = try NumericDottedVersion("1.0")
+        let upper = try NumericDottedVersion("2.0")
+        let range = VersionRange(lowerBound: VersionBound(lower, inclusive: true),
+            upperBound: VersionBound(upper, inclusive: false))
+        let snapshot = TargetAppIdentitySnapshot(snapshotID: "identity-snapshot", identityRevision: 1,
+            targetID: "other.target", platform: "iOS", bundleID: "com.example.synthetic",
+            appMarketingVersion: "1.2.0", appBuild: "120", osVersion: "26.1", osBuild: "SYNTHETIC",
+            distributionChannel: .appStore, architecture: .arm64,
+            executionContext: TargetExecutionContext(route: .standaloneOfficialApp),
+            capturedAt: Date(timeIntervalSince1970: 1), identityEvidenceReferences: [])
+        let applicability = TargetAppApplicability(applicabilityID: "identity-applicability",
+            targetID: "other.target", platform: "iOS", bundleID: "com.example.synthetic",
+            appVersionRange: range, appBuildConstraint: .exact("120"),
+            osVersionRange: range, osBuildConstraint: .exact("SYNTHETIC"),
+            allowedChannels: [.appStore], architectureConstraint: .allowList([.arm64]),
+            allowedRoutes: [.standaloneOfficialApp], requiredIdentityFields: [.targetID])
+        let identity = AdaptationIdentityValidationInput(snapshot: snapshot, applicability: applicability,
+            evidence: [], evaluatedAt: Date(timeIntervalSince1970: 10))
+        let context = AdaptationPackageValidationContext(identity: identity,
+            evaluatedAt: Date(timeIntervalSince1970: 10))
+        let report = AdaptationPackageValidator().validate(try parsed(), trustSnapshot: trusted(),
+            scopeID: "scope-a", context: context)
+        XCTAssertTrue(report.issues.contains { $0.code == "WQADP-ID-010" })
+        XCTAssertEqual(report.status, .fail)
+    }
+    func testUnknownTargetChannelAndInstallModeAreRejected() throws {
+        let text = String(decoding: json(), as: UTF8.self)
+            .replacingOccurrences(of: "\"distribution_channel\":\"APP_STORE\"",
+                                  with: "\"distribution_channel\":\"UNRECOGNIZED\"")
+            .replacingOccurrences(of: "\"install_mode\":\"INDEPENDENT_APP\"",
+                                  with: "\"install_mode\":\"AUTO_INJECT\"")
+        let result = AdaptationPackageSchemaValidator().validate(try parsed(Data(text.utf8)))
+        XCTAssertEqual(result.filter { $0.code == "WQADP-SCH-009" }.count, 2)
+    }
     func testMalformedFeatureEvidenceReferencesFailClosed() throws {
         let text = String(decoding: json(), as: UTF8.self)
             .replacingOccurrences(of: "\"evidence_refs\":[]", with: "\"evidence_refs\":[true]")

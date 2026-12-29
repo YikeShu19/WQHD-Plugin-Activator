@@ -13,6 +13,7 @@ public struct AdaptationPackageValidator: Sendable {
             knownDimensions: knownDimensions, changes: changes)
         var identity: AdaptationIdentityMatchResult?
         var evidenceLedger: AdaptationEvidenceLedgerResult?
+        var packageIdentityBindingFailed = false
         var issues = schemaIssues + semantic.issues + trust.issues
         issues += semantic.featureGraphs.flatMap(\.issues)
         issues += semantic.formatProfiles.flatMap(\.issues)
@@ -21,6 +22,35 @@ public struct AdaptationPackageValidator: Sendable {
                 applicability: input.applicability, evidence: input.evidence, evaluatedAt: input.evaluatedAt)
             if let identity, identity.status != .pass {
                 issues.append(.init(code: "WQADP-ID-008", status: identity.status, path: "target_identity"))
+            }
+            if let target = envelope.root.objectValue?["target"]?.objectValue {
+                let targetID = target["target_id"]?.stringValue
+                let platform = target["platform"]?.stringValue
+                let bundleID = target["bundle_id"]?.stringValue
+                let channel = target["distribution_channel"]?.stringValue
+                let installMode = target["install_mode"]?.stringValue
+                let routeMatches: Bool
+                switch installMode {
+                case "INDEPENDENT_APP":
+                    routeMatches = input.snapshot.executionContext.route == .standaloneOfficialApp &&
+                        input.applicability.allowedRoutes.contains(.standaloneOfficialApp)
+                case "LIVE_CONTAINER_GUEST":
+                    routeMatches = input.snapshot.executionContext.route == .liveContainerGuest &&
+                        input.applicability.allowedRoutes.contains(.liveContainerGuest)
+                default:
+                    routeMatches = false
+                }
+                let matches = targetID == input.snapshot.targetID &&
+                    targetID == input.applicability.targetID &&
+                    platform == input.snapshot.platform && platform == input.applicability.platform &&
+                    bundleID == input.snapshot.bundleID && bundleID == input.applicability.bundleID &&
+                    channel == input.snapshot.distributionChannel.rawValue &&
+                    input.applicability.allowedChannels.contains(input.snapshot.distributionChannel) &&
+                    routeMatches
+                if !matches {
+                    packageIdentityBindingFailed = true
+                    issues.append(.init(code: "WQADP-ID-010", status: .fail, path: "$.target"))
+                }
             }
         } else {
             issues.append(.init(code: "WQADP-ID-008", status: .unknown, path: "target_identity"))
@@ -63,7 +93,8 @@ public struct AdaptationPackageValidator: Sendable {
         let semanticUnknown = semantic.featureGraphs.contains { $0.status == .unknown } ||
             semantic.formatProfiles.contains { $0.status == .unknown }
         let status: AdaptationValidationStatus
-        if schemaIssues.contains(where: { $0.status == .fail }) || !semantic.issues.isEmpty || semanticFailure {
+        if packageIdentityBindingFailed || schemaIssues.contains(where: { $0.status == .fail }) ||
+            !semantic.issues.isEmpty || semanticFailure {
             status = .fail
         } else if trust.status == .quarantined {
             status = .quarantined

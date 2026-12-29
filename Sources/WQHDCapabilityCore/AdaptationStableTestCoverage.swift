@@ -231,7 +231,7 @@ ADP-ISO-022|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
 ADP-ISO-023|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
 ADP-ISO-024|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
 ADP-ISO-025|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
-ADP-UNK-001|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-001|V02|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownTargetChannelAndInstallModeAreRejected
 ADP-UNK-002|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-003|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-004|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
