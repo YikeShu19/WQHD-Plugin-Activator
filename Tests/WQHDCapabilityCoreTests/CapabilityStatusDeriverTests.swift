@@ -144,10 +144,10 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         XCTAssertTrue(EvidenceSourceLocator(kind: .sourceDocument, uri: "https://example.test/spec").isValid)
         XCTAssertTrue(EvidenceSourceLocator(kind: .sourceCode, sourceCommit: String(repeating: "a", count: 40),
                                             filePath: "Sources/A.swift", blobSHA: String(repeating: "b", count: 40)).isValid)
-        XCTAssertTrue(EvidenceSourceLocator(kind: .archiveEntry, archivePath: "plugin.deb", archiveSourceIndex: 0,
-                                            artifactSHA256: String(repeating: "d", count: 64)).isValid)
-        XCTAssertTrue(EvidenceSourceLocator(kind: .machoSlice, filePath: "Payload/App", sliceIndex: 0,
-                                            artifactSHA256: String(repeating: "e", count: 64)).isValid)
+        XCTAssertTrue(EvidenceSourceLocator(kind: .archiveEntry, artifactSHA256: String(repeating: "d", count: 64),
+                                            archivePath: "plugin.deb", archiveSourceIndex: 0).isValid)
+        XCTAssertTrue(EvidenceSourceLocator(kind: .machoSlice, artifactSHA256: String(repeating: "e", count: 64),
+                                            filePath: "Payload/App", sliceIndex: 0).isValid)
         for kind in [EvidenceSourceKind.syntheticArtifact, .testArtifact, .targetObservation, .restoreArtifact] {
             XCTAssertTrue(EvidenceSourceLocator(kind: kind, artifactSHA256: String(repeating: "c", count: 64),
                                                  methodSummary: "Synthetic evidence method").isValid)
