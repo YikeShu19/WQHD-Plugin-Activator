@@ -58,6 +58,19 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         XCTAssertTrue(AdaptationPackageSchemaValidator().validate(e).contains { $0.code == "WQADP-SCH-002" })
         XCTAssertTrue(AdaptationPackageSchemaValidator().validate(e).contains { $0.code == "WQADP-SCH-005" })
     }
+    func testFeatureApplicabilityMustReferenceDeclaredPackageTarget() throws {
+        let text = String(decoding: json(), as: UTF8.self)
+            .replacingOccurrences(of: "\"target_ref\":\"synthetic.target\"",
+                                  with: "\"target_ref\":\"another.target\"")
+        let result = AdaptationPackageSchemaValidator().validate(try parsed(Data(text.utf8)))
+        XCTAssertTrue(result.contains { $0.code == "WQADP-ID-010" })
+    }
+    func testMalformedFeatureEvidenceReferencesFailClosed() throws {
+        let text = String(decoding: json(), as: UTF8.self)
+            .replacingOccurrences(of: "\"evidence_refs\":[]", with: "\"evidence_refs\":[true]")
+        let result = AdaptationPackageSchemaValidator().validate(try parsed(Data(text.utf8)))
+        XCTAssertTrue(result.contains { $0.code == "WQADP-SCH-004" })
+    }
     func testDerivedAndObservationOnlyCannotBeWritable() throws {
         let text = String(decoding: json(), as: UTF8.self).replacingOccurrences(of: "\"REQUIRED\"", with: "\"DERIVED\"")
             .replacingOccurrences(of: "\"FORBIDDEN\"", with: "\"ALLOWED\"")
