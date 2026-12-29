@@ -39,15 +39,16 @@ public struct AdaptationFeatureGraphValidator: Sendable {
         var issues: [AdaptationValidationIssue] = []
         let ids = Set(features.map(\.featureID))
         if ids.count != features.count { issues.append(.init(code: "WQADP-SCH-008", status: .fail, path: "features")) }
-        var keyIDs = Set<String>(), paths = Set<String>()
+        
         for feature in features {
             if feature.partialWriteAllowed { issues.append(.init(code: "WQADP-GRP-012", status: .fail, path: feature.featureID)) }
+            var keyIDs = Set<String>(), paths = Set<String>()
             for key in feature.keys {
                 let duplicatePath = key.keyPath.map { !paths.insert($0).inserted } ?? false
                 if !key.isStructurallyValid || !keyIDs.insert(key.keyID).inserted || duplicatePath {
                     issues.append(.init(code: "WQADP-GRP-009", status: .fail, path: feature.featureID+"."+key.keyID))
                 }
-                if key.role == .optional && key.presenceSemantics == .unknown {
+                if key.presenceSemantics == .unknown || key.valueType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     issues.append(.init(code: "WQADP-GRP-013", status: .unknown, path: feature.featureID+"."+key.keyID))
                 }
                 if (key.role == .derived || key.role == .observationOnly) && key.writePolicy != .forbidden {
@@ -56,6 +57,9 @@ public struct AdaptationFeatureGraphValidator: Sendable {
             }
             for reference in feature.requires + feature.conflictsWith + feature.supersedes where !ids.contains(reference) {
                 issues.append(.init(code: "WQADP-GRP-006", status: .fail, path: feature.featureID+"."+reference))
+            }
+            for reference in Set(feature.requires).intersection(feature.conflictsWith) {
+                issues.append(.init(code: "WQADP-GRP-008", status: .fail, path: feature.featureID+"."+reference))
             }
         }
         if hasCycle(features, relation: { $0.requires }) { issues.append(.init(code: "WQADP-GRP-004", status: .fail, path: "requires")) }
@@ -85,13 +89,17 @@ public struct AdaptationDataFormatProfileValidator: Sendable {
     public func validate(_ profile: AdaptationDataFormatProfile) -> AdaptationValidationResult {
         var issues: [AdaptationValidationIssue] = []
         if !profile.isStructurallyValid { issues.append(.init(code: "WQADP-FMT-006", status: .fail, path: profile.formatID)) }
-        if profile.encoding == "UNKNOWN" || profile.containerFormat == "UNKNOWN" {
+        if profile.encoding == "UNKNOWN" || profile.containerFormat == "UNKNOWN" ||
+            profile.parserProfileVersion == "UNKNOWN" || profile.duplicateKeyPolicy == "UNKNOWN" ||
+            profile.unknownFieldPolicy == "UNKNOWN" || profile.truncationPolicy == "UNKNOWN" {
             issues.append(.init(code: "WQADP-FMT-002", status: .unknown, path: profile.formatID))
         }
         if profile.compressionState == "UNKNOWN" || profile.encryptionState == "UNKNOWN" {
             issues.append(.init(code: "WQADP-FMT-009", status: .unknown, path: profile.formatID))
         }
-        if profile.roundTripGuarantee != "VERIFIED" {
+        if profile.roundTripGuarantee == "FAILED" {
+            issues.append(.init(code: "WQADP-FMT-010", status: .fail, path: profile.formatID))
+        } else if profile.roundTripGuarantee != "VERIFIED" {
             issues.append(.init(code: "WQADP-FMT-010", status: .unknown, path: profile.formatID))
         }
         issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }

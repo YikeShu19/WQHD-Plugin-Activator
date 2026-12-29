@@ -8,63 +8,138 @@ public struct AdaptationPackageSchemaValidator: Sendable {
             issues.append(AdaptationValidationIssue(code: code, status: status, path: path))
         }
         guard let root = envelope.root.objectValue else { issue("WQADP-SCH-004", "$"); return issues }
-        let allowedRoot: Set<String> = ["schema_version", "manifest", "target", "features", "evidence"]
-        for key in root.keys where !allowedRoot.contains(key) { issue("WQADP-SCH-005", "$."+key) }
-        guard let version = root["schema_version"]?.stringValue else { issue("WQADP-SCH-001", "$.schema_version"); return sorted(issues) }
+        check(root, allowed: ["schema_version","manifest","target","features","evidence"],
+              required: ["schema_version","manifest","target","features","evidence"], path: "$", issue: issue)
+        guard let version = root["schema_version"]?.stringValue else {
+            issue("WQADP-SCH-004", "$.schema_version"); return sorted(issues)
+        }
         guard version == "1.0" else { issue("WQADP-SCH-002", "$.schema_version"); return sorted(issues) }
-        guard let manifest = root["manifest"]?.objectValue else { issue("WQADP-SCH-003", "$.manifest"); return sorted(issues) }
+        guard let manifest = root["manifest"]?.objectValue else { issue("WQADP-SCH-004", "$.manifest"); return sorted(issues) }
         check(manifest, allowed: ["manifest_id","package_revision","publisher_id","issued_at","expires_at","content_hash","signature"],
               required: ["manifest_id","package_revision","publisher_id","issued_at","expires_at","content_hash","signature"],
               path: "$.manifest", issue: issue)
-        guard let target = root["target"]?.objectValue else { issue("WQADP-SCH-003", "$.target"); return sorted(issues) }
+        for key in ["manifest_id","publisher_id","issued_at","expires_at","content_hash","signature"] {
+            requireString(manifest[key], "$.manifest."+key, issue)
+        }
+        if !isPositiveInteger(manifest["package_revision"]) { issue("WQADP-SCH-004", "$.manifest.package_revision") }
+        guard let target = root["target"]?.objectValue else { issue("WQADP-SCH-004", "$.target"); return sorted(issues) }
         check(target, allowed: ["target_id","platform","bundle_id","display_name","distribution_channel","app_version_range","app_build_range","os_version_range","os_build_allowlist","install_mode"],
               required: ["target_id","platform","bundle_id","distribution_channel","app_version_range","app_build_range","os_version_range","os_build_allowlist","install_mode"],
               path: "$.target", issue: issue)
+        for key in ["target_id","platform","bundle_id","distribution_channel","app_version_range","install_mode"] {
+            requireString(target[key], "$.target."+key, issue)
+        }
+        requireString(target["os_version_range"], "$.target.os_version_range", issue)
+        requireStringArray(target["app_build_range"], "$.target.app_build_range", issue)
+        requireStringArray(target["os_build_allowlist"], "$.target.os_build_allowlist", issue)
         guard let features = root["features"]?.arrayValue else { issue("WQADP-SCH-004", "$.features"); return sorted(issues) }
+        var featureIDs = Set<String>(), keyIDs = Set<String>(), formatIDs = Set<String>()
+        var referencedFormats = Set<String>()
         for (i, featureValue) in features.enumerated() {
-            guard let feature = featureValue.objectValue else { issue("WQADP-SCH-004", "$.features[\(i)]"); continue }
+            let path = "$.features[\(i)]"
+            guard let feature = featureValue.objectValue else { issue("WQADP-SCH-004", path); continue }
             check(feature, allowed: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","dependencies","conflicts","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
                   required: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
-                  path: "$.features[\(i)]", issue: issue)
+                  path: path, issue: issue)
+            for key in ["feature_id","title","category","risk_level","lifecycle_status"] { requireString(feature[key], path+"."+key, issue) }
+            if let id = feature["feature_id"]?.stringValue, !featureIDs.insert(id).inserted { issue("WQADP-SCH-008", path+".feature_id") }
+            if !isPositiveInteger(feature["revision"]) { issue("WQADP-SCH-004", path+".revision") }
+            for objectField in ["applicability","key_group","data_format","read_timing","change_policy","restore_policy"] {
+                if feature[objectField]?.objectValue == nil { issue("WQADP-SCH-004", path+"."+objectField) }
+            }
             if let group = feature["key_group"]?.objectValue {
                 check(group, allowed: ["completeness","partial_write_allowed","keys"], required: ["completeness","partial_write_allowed","keys"],
-                      path: "$.features[\(i)].key_group", issue: issue)
-                if let keys = group["keys"]?.arrayValue {
-                    for (j, keyValue) in keys.enumerated() {
-                        guard let key = keyValue.objectValue else { issue("WQADP-SCH-004", "$.features[\(i)].key_group.keys[\(j)]"); continue }
-                        check(key, allowed: ["key_id","key_path","role","value_type","allowed_values","constraints","default_state","presence_semantics","format_profile_ref","write_policy","restore_semantics","evidence_refs"],
-                              required: ["key_id","role","value_type","presence_semantics","write_policy","evidence_refs"],
-                              path: "$.features[\(i)].key_group.keys[\(j)]", issue: issue)
-                        if let role = key["role"]?.stringValue, !["REQUIRED","OPTIONAL","DEPENDENCY","CONFLICT","DERIVED","OBSERVATION_ONLY"].contains(role) {
-                            issue("WQADP-SCH-009", "$.features[\(i)].key_group.keys[\(j)].role")
-                        }
-                        if ["DERIVED","OBSERVATION_ONLY"].contains(key["role"]?.stringValue ?? ""),
-                           key["write_policy"]?.stringValue != "FORBIDDEN" {
-                            issue("WQADP-GRP-007", "$.features[\(i)].key_group.keys[\(j)].write_policy")
-                        }
+                      path: path+".key_group", issue: issue)
+                requireString(group["completeness"], path+".key_group.completeness", issue)
+                if group["partial_write_allowed"]?.boolValue == nil { issue("WQADP-SCH-004", path+".key_group.partial_write_allowed") }
+                guard let keys = group["keys"]?.arrayValue else { issue("WQADP-SCH-004", path+".key_group.keys"); continue }
+                var localKeyIDs = Set<String>()
+                for (j, keyValue) in keys.enumerated() {
+                    let kp = path+".key_group.keys[\(j)]"
+                    guard let key = keyValue.objectValue else { issue("WQADP-SCH-004", kp); continue }
+                    check(key, allowed: ["key_id","key_path","role","value_type","allowed_values","constraints","default_state","presence_semantics","format_profile_ref","write_policy","restore_semantics","evidence_refs"],
+                          required: ["key_id","role","value_type","presence_semantics","write_policy","evidence_refs"],
+                          path: kp, issue: issue)
+                    for name in ["key_id","role","value_type","presence_semantics","write_policy"] { requireString(key[name], kp+"."+name, issue) }
+                    if let id = key["key_id"]?.stringValue, !localKeyIDs.insert(id).inserted { issue("WQADP-SCH-008", kp+".key_id") }
+                    if let role = key["role"]?.stringValue,
+                       !["REQUIRED","OPTIONAL","DEPENDENCY","CONFLICT","DERIVED","OBSERVATION_ONLY"].contains(role) {
+                        issue("WQADP-SCH-009", kp+".role")
+                    }
+                    if let id = key["key_id"]?.stringValue { keyIDs.insert(id) }
+                    if let profileRef = key["format_profile_ref"]?.stringValue { referencedFormats.insert(profileRef) }
+                    if let values = key["allowed_values"], values.arrayValue == nil { issue("WQADP-SCH-004", kp+".allowed_values") }
+                    if let constraints = key["constraints"], constraints.arrayValue == nil { issue("WQADP-SCH-004", kp+".constraints") }
+                    if let refs = key["evidence_refs"], refs.arrayValue == nil { issue("WQADP-SCH-004", kp+".evidence_refs") }
+                    if ["DERIVED","OBSERVATION_ONLY"].contains(key["role"]?.stringValue ?? ""),
+                       key["write_policy"]?.stringValue != "FORBIDDEN" {
+                        issue("WQADP-GRP-007", kp+".write_policy")
                     }
                 }
             }
             if let format = feature["data_format"]?.objectValue {
                 check(format, allowed: ["format_id","container_format","encoding","schema_version","compression","encryption","parser_profile_id","parser_profile_version","structural_constraints","unknown_field_policy","duplicate_key_policy","truncation_policy","round_trip_guarantee","semantic_validation_rules","evidence_refs"],
-                      required: ["format_id","container_format","encoding","schema_version","parser_profile_id","round_trip_guarantee"], path: "$.features[\(i)].data_format", issue: issue)
+                      required: ["format_id","container_format","encoding","schema_version","parser_profile_id","round_trip_guarantee"],
+                      path: path+".data_format", issue: issue)
+                for name in ["format_id","container_format","encoding","schema_version","parser_profile_id","round_trip_guarantee"] {
+                    requireString(format[name], path+".data_format."+name, issue)
+                }
+                if let formatID = format["format_id"]?.stringValue, !formatIDs.insert(formatID).inserted {
+                    issue("WQADP-SCH-008", path+".data_format.format_id")
+                }
+                if let constraints = format["structural_constraints"], constraints.objectValue == nil {
+                    issue("WQADP-SCH-004", path+".data_format.structural_constraints")
+                }
             }
         }
-        if let evidence = root["evidence"]?.arrayValue {
-            for (i, item) in evidence.enumerated() {
-                guard let object = item.objectValue else { issue("WQADP-SCH-004", "$.evidence[\(i)]"); continue }
-                check(object, allowed: ["evidence_id","evidence_type","grade","source_uri","source_commit","file_path","blob_sha","target_id","result","limitations","observed_at","expires_at","scope"],
-                      required: ["evidence_id","evidence_type","grade","result"], path: "$.evidence[\(i)]", issue: issue)
+        if !referencedFormats.isSubset(of: formatIDs) {
+            for missing in referencedFormats.subtracting(formatIDs).sorted() { issue("WQADP-SCH-010", "$.features.format_profile_ref."+missing) }
+        }
+        guard let evidence = root["evidence"]?.arrayValue else { issue("WQADP-SCH-004", "$.evidence"); return sorted(issues) }
+        var evidenceIDs = Set<String>()
+        for (i, item) in evidence.enumerated() {
+            let path = "$.evidence[\(i)]"
+            guard let object = item.objectValue else { issue("WQADP-SCH-004", path); continue }
+            check(object, allowed: ["evidence_id","evidence_type","grade","source_uri","source_commit","file_path","blob_sha","target_id","result","limitations","observed_at","expires_at","scope"],
+                  required: ["evidence_id","evidence_type","grade","result"], path: path, issue: issue)
+            for name in ["evidence_id","evidence_type","grade","result"] { requireString(object[name], path+"."+name, issue) }
+            if let id = object["evidence_id"]?.stringValue, !evidenceIDs.insert(id).inserted { issue("WQADP-SCH-008", path+".evidence_id") }
+        }
+        for (i, featureValue) in features.enumerated() {
+            guard let feature = featureValue.objectValue else { continue }
+            for ref in stringValues(feature["evidence_refs"]) where !evidenceIDs.contains(ref) {
+                issue("WQADP-EVD-009", "$.features[\(i)].evidence_refs."+ref)
             }
-        } else { issue("WQADP-SCH-003", "$.evidence") }
+        }
         return sorted(issues)
     }
     private func check(_ object: [String: AdaptationJSONValue], allowed: Set<String>, required: Set<String>,
                        path: String, issue: (String, String, AdaptationValidationStatus) -> Void) {
-        for key in required where object[key] == nil { issue("WQADP-SCH-003", path+"."+key, .fail) }
+        for key in required where object[key] == nil || isNull(object[key]) { issue("WQADP-SCH-003", path+"."+key, .fail) }
         for key in object.keys where !allowed.contains(key) { issue("WQADP-SCH-005", path+"."+key, .fail) }
     }
+    private func requireString(_ value: AdaptationJSONValue?, _ path: String,
+                               _ issue: (String, String, AdaptationValidationStatus) -> Void) {
+        guard case .string(let s) = value, !s.isEmpty,
+              s == s.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            issue("WQADP-SCH-004", path, .fail); return
+        }
+        if s.utf8.count > 4096 { issue("WQADP-SCH-007", path, .fail) }
+    }
+    private func requireStringArray(_ value: AdaptationJSONValue?, _ path: String,
+                                    _ issue: (String, String, AdaptationValidationStatus) -> Void) {
+        guard let array = value?.arrayValue else { issue("WQADP-SCH-004", path, .fail); return }
+        if array.contains(where: { $0.stringValue == nil }) { issue("WQADP-SCH-004", path, .fail) }
+    }
+    private func isPositiveInteger(_ value: AdaptationJSONValue?) -> Bool {
+        guard case .number(let n) = value else { return false }
+        return n.isFinite && n > 0 && n.rounded(.towardZero) == n && n < 9_007_199_254_740_992
+    }
+    private func stringValues(_ value: AdaptationJSONValue?) -> [String] {
+        value?.arrayValue?.compactMap(\.stringValue) ?? []
+    }
+    private func isNull(_ value: AdaptationJSONValue?) -> Bool { if case .null = value { return true }; return false }
     private func sorted(_ issues: [AdaptationValidationIssue]) -> [AdaptationValidationIssue] {
-        issues.sorted { ($0.code, $0.path) < ($1.code, $1.path) }
+        issues.sorted { ($0.code,$0.path) < ($1.code,$1.path) }
     }
 }

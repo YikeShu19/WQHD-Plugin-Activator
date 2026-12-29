@@ -44,6 +44,16 @@ final class AdaptationIdentityAndEvidenceTests: XCTestCase {
         XCTAssertEqual(AdaptationEvidenceLedgerValidator().validate([a,b], expectedScope: s,
             evaluatedAt: Date(timeIntervalSince1970: 10)).status, .fail)
     }
+    func testInvalidGradeTypePairingIsNeverAccepted() {
+        let s = scope()
+        let record = EvidenceRecord(evidenceID: "e-invalid", evidenceType: .sourceDoc, grade: .e4,
+            result: .pass, scope: s, sourceLocator: EvidenceSourceLocator(kind: .sourceDocument,
+                uri: "synthetic://source"), observedAt: Date(timeIntervalSince1970: 1), reviewer: "fixture")
+        let result = AdaptationEvidenceLedgerValidator().validate([record], expectedScope: s,
+            evaluatedAt: Date(timeIntervalSince1970: 10))
+        XCTAssertEqual(result.status, .fail)
+        XCTAssertTrue(result.evidenceIDs.isEmpty)
+    }
     func testInvalidatingEventMakesEvidenceUnknown() {
         let s = scope()
         let record = EvidenceRecord(evidenceID: "e1", evidenceType: .syntheticTest, grade: .e3,

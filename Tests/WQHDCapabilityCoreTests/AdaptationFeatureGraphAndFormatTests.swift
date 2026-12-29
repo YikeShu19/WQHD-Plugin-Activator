@@ -34,10 +34,25 @@ final class AdaptationFeatureGraphAndFormatTests: XCTestCase {
         let a = AdaptationFeatureGraphDefinition(featureID: "a", keys: [], requires: ["missing"])
         XCTAssertTrue(AdaptationFeatureGraphValidator().validate([a]).issues.contains { $0.code == "WQADP-GRP-006" })
     }
+    func testRequiresAndConflictsOnSameFeatureReferenceFail() {
+        let a = AdaptationFeatureGraphDefinition(featureID: "a", keys: [],
+            requires: ["b"], conflictsWith: ["b"])
+        let b = AdaptationFeatureGraphDefinition(featureID: "b", keys: [])
+        let result = AdaptationFeatureGraphValidator().validate([a,b])
+        XCTAssertEqual(result.status, .fail)
+        XCTAssertTrue(result.issues.contains { $0.code == "WQADP-GRP-008" })
+    }
     func testDataFormatProfileUnknownsRemainUnknown() {
         let p = AdaptationDataFormatProfile(formatID: "fmt", revision: 1, containerFormat: "PLIST",
             encoding: "BINARY", schemaVersion: "UNKNOWN", parserProfileID: "plist-v1", roundTripGuarantee: "NOT_TESTED")
         XCTAssertEqual(AdaptationDataFormatProfileValidator().validate(p).status, .unknown)
+    }
+    func testFailedRoundTripIsFailNotUnknown() {
+        let p = AdaptationDataFormatProfile(formatID: "fmt", revision: 1, containerFormat: "PLIST",
+            encoding: "BINARY", schemaVersion: "1", compressionState: "NONE", encryptionState: "NONE",
+            parserProfileID: "plist-v1", parserProfileVersion: "1", duplicateKeyPolicy: "REJECT",
+            unknownFieldPolicy: "REJECT", truncationPolicy: "REJECT", roundTripGuarantee: "FAILED")
+        XCTAssertEqual(AdaptationDataFormatProfileValidator().validate(p).status, .fail)
     }
     func testVerifiedFormatProfilePassesOnlyWhenRequiredFactsArePresent() {
         let p = AdaptationDataFormatProfile(formatID: "fmt", revision: 1, containerFormat: "PLIST",

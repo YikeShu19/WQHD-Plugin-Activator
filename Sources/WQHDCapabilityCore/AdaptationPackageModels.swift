@@ -36,6 +36,7 @@ public enum AdaptationJSONValue: Codable, Equatable, Sendable {
     public var objectValue: [String: AdaptationJSONValue]? { if case .object(let v) = self { return v }; return nil }
     public var arrayValue: [AdaptationJSONValue]? { if case .array(let v) = self { return v }; return nil }
     public var stringValue: String? { if case .string(let v) = self { return v }; return nil }
+    public var boolValue: Bool? { if case .bool(let v) = self { return v }; return nil }
 }
 public struct AdaptationResourceBudget: Sendable, Equatable {
     public let maximumBytes: Int

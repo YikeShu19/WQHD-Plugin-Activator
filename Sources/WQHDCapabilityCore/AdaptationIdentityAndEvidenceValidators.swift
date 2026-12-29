@@ -51,9 +51,14 @@ public struct AdaptationEvidenceLedgerValidator: Sendable {
                 issues.append(.init(code: "WQADP-EVD-006", status: .unknown, path: id))
             }
         }
-        let accepted = records.filter { grouped[$0.evidenceID]?.count == 1 &&
-            $0.scope == expectedScope && $0.isUsable(at: evaluatedAt,
-                observedInvalidatingEvents: observedInvalidatingEvents) }.map(\.evidenceID).sorted()
+        let accepted = records.filter { record in
+            grouped[record.evidenceID]?.count == 1 &&
+            record.scope == expectedScope &&
+            record.sourceLocator.isValid &&
+            record.hasValidGradeTypePairing() &&
+            record.hasCompatibleSourceKind() &&
+            record.isUsable(at: evaluatedAt, observedInvalidatingEvents: observedInvalidatingEvents)
+        }.map(\.evidenceID).sorted()
         issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }
         let status: AdaptationValidationStatus = issues.contains(where: { $0.status == .fail }) ? .fail :
             (issues.contains(where: { $0.status == .blocked }) ? .blocked :

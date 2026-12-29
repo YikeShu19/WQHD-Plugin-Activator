@@ -97,10 +97,23 @@ final class AdaptationPackageValidatorTests: XCTestCase {
     }
     func testValidationRequiresSchemaTrustAndFreshness() throws {
         let report = AdaptationPackageValidator().validate(try parsed(), trustSnapshot: trusted(), scopeID: "scope-a")
-        XCTAssertEqual(report.status, .pass)
+        XCTAssertEqual(report.status, .unknown)
         let unknown = AdaptationPackageValidator().validate(try parsed(),
             trustSnapshot: AdaptationTrustSnapshot(snapshotID: "unknown"), scopeID: "scope-a")
         XCTAssertEqual(unknown.status, .unknown)
+    }
+    func testRequiredIdentityAndEvidenceContextsAreFailClosed() throws {
+        let report = AdaptationPackageValidator().validate(try parsed(), trustSnapshot: trusted(), scopeID: "scope-a")
+        XCTAssertEqual(report.status, .unknown)
+        XCTAssertTrue(report.issues.contains { $0.code == "WQADP-ID-008" })
+        XCTAssertTrue(report.issues.contains { $0.code == "WQADP-EVD-001" })
+    }
+    func testSemanticDecoderRunsFeatureAndFormatValidators() throws {
+        let result = AdaptationPackageSemanticDecoder().validate(try parsed())
+        XCTAssertEqual(result.featureGraphs.count, 1)
+        XCTAssertEqual(result.featureGraphs.first?.status, .unknown)
+        XCTAssertEqual(result.formatProfiles.count, 1)
+        XCTAssertEqual(result.formatProfiles.first?.status, .unknown)
     }
     func testStaleReportRetainsHistoryButBlocksCurrentUse() throws {
         let change = AdaptationChangeSnapshot(eventID: "change", changedDimensions: ["app_build"], scopeID: "scope-a")
