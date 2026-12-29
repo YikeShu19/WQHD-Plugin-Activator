@@ -142,10 +142,25 @@ public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
             guard let value else { return true }
             return value.count == count && value.allSatisfy { $0.isHexDigit }
         }
-        let hasLocator = uri != nil || (sourceCommit != nil && filePath != nil) || artifactSHA256 != nil || archivePath != nil
         let uriHasScheme = uri.map { URLComponents(string: $0)?.scheme != nil } ?? true
+        let pathPresent = filePath.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        let archivePresent = archivePath.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        let summaryPresent = methodSummary.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        let requiredFieldsValid: Bool
+        switch kind {
+        case .sourceDocument:
+            requiredFieldsValid = uri != nil
+        case .sourceCode:
+            requiredFieldsValid = sourceCommit != nil && pathPresent && blobSHA != nil
+        case .archiveEntry:
+            requiredFieldsValid = archivePresent && archiveSourceIndex != nil
+        case .machoSlice:
+            requiredFieldsValid = sliceIndex != nil && (pathPresent || (archivePresent && archiveSourceIndex != nil))
+        case .syntheticArtifact, .testArtifact, .targetObservation, .restoreArtifact:
+            requiredFieldsValid = artifactSHA256 != nil && summaryPresent
+        }
         let numbers = [archiveSourceIndex, sliceIndex, recordIndex, byteOffset, byteLength].compactMap { $0 }
-        return hasLocator && uriHasScheme &&
+        return requiredFieldsValid && uriHasScheme &&
             bounded(uri, 2048) && bounded(filePath, 1024) && bounded(methodSummary, 2048) &&
             bounded(archivePath, 1024) &&
             hex(sourceCommit, count: 40) && hex(blobSHA, count: 40) && hex(artifactSHA256, count: 64) &&

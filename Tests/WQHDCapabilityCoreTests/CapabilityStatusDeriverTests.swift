@@ -37,9 +37,18 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         case .e4: sourceKind = .targetObservation
         case .e5: sourceKind = .restoreArtifact
         }
+        let isArtifact = sourceKind == .syntheticArtifact || sourceKind == .targetObservation || sourceKind == .restoreArtifact
+        let locator = EvidenceSourceLocator(
+            kind: sourceKind,
+            uri: source ?? "synthetic://\(id)",
+            sourceCommit: sourceKind == .sourceCode ? String(repeating: "a", count: 40) : nil,
+            filePath: sourceKind == .sourceCode ? "Sources/\(id).swift" : nil,
+            blobSHA: sourceKind == .sourceCode ? String(repeating: "b", count: 40) : nil,
+            artifactSHA256: isArtifact ? String(repeating: "c", count: 64) : nil,
+            methodSummary: isArtifact ? "Synthetic fixture generated for unit testing" : nil
+        )
         return EvidenceRecord(evidenceID: id, evidenceType: type ?? pair(grade), grade: grade, result: result,
-                       scope: scope ?? self.scope(),
-                       sourceLocator: EvidenceSourceLocator(kind: sourceKind, uri: source ?? "synthetic://\(id)"),
+                       scope: scope ?? self.scope(), sourceLocator: locator,
                        observedAt: observedAt ?? now.addingTimeInterval(-60), expiresAt: expiresAt,
                        invalidatingEvents: invalidatingEvents, reviewer: "synthetic-reviewer")
     }
@@ -120,6 +129,42 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         let locator = EvidenceSourceLocator(kind: .syntheticArtifact, uri: "synthetic://ok", methodSummary: long)
         XCTAssertFalse(locator.isValid)
     }
+    func testSourceLocatorRequiresKindSpecificFields() {
+        XCTAssertFalse(EvidenceSourceLocator(kind: .sourceCode, uri: "https://example.test/file.swift").isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .sourceCode, sourceCommit: String(repeating: "a", count: 40), filePath: "Sources/A.swift").isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .archiveEntry, archivePath: "plugin.deb").isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .machoSlice, filePath: "Payload/App").isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .syntheticArtifact, uri: "synthetic://fixture").isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .testArtifact, artifactSHA256: String(repeating: "a", count: 64)).isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .targetObservation, artifactSHA256: String(repeating: "a", count: 64)).isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .restoreArtifact, methodSummary: "restore run").isValid)
+    }
+
+    func testSourceLocatorAcceptsCompleteKindSpecificFields() {
+        XCTAssertTrue(EvidenceSourceLocator(kind: .sourceDocument, uri: "https://example.test/spec").isValid)
+        XCTAssertTrue(EvidenceSourceLocator(kind: .sourceCode, sourceCommit: String(repeating: "a", count: 40),
+                                            filePath: "Sources/A.swift", blobSHA: String(repeating: "b", count: 40)).isValid)
+        XCTAssertTrue(EvidenceSourceLocator(kind: .archiveEntry, archivePath: "plugin.deb", archiveSourceIndex: 0).isValid)
+        XCTAssertTrue(EvidenceSourceLocator(kind: .machoSlice, filePath: "Payload/App", sliceIndex: 0).isValid)
+        for kind in [EvidenceSourceKind.syntheticArtifact, .testArtifact, .targetObservation, .restoreArtifact] {
+            XCTAssertTrue(EvidenceSourceLocator(kind: kind, artifactSHA256: String(repeating: "c", count: 64),
+                                                 methodSummary: "Synthetic evidence method").isValid)
+        }
+    }
+
+    func testObservedInvalidatingEventsMustBeValidIdentifiers() {
+        let record = evidence("e4", grade: .e4)
+        XCTAssertEqual(assess([record], observedEvents: [" "]).reasonCodes,
+                       ["ASSESSMENT_RESOURCE_BUDGET_EXCEEDED"])
+    }
+
+    func testHardConstraintRequiresE2SourceEvidence() {
+        let record = evidence("constraint-e1", grade: .e1)
+        let constraint = HardConstraintRecord(constraintID: "hc-e1", evidenceID: record.evidenceID,
+                    kind: .signingRestriction, rationale: "Synthetic signing restriction", scope: record.scope)
+        XCTAssertEqual(assess([record], hardConstraint: constraint).capabilityStatus, .pending)
+    }
+
     func testAssessmentEvidenceCountBudgetIsEnforced() {
         let records = (0..<129).map { evidence("e\($0)", grade: .e2) }
         XCTAssertEqual(assess(records).reasonCodes, ["ASSESSMENT_RESOURCE_BUDGET_EXCEEDED"])
