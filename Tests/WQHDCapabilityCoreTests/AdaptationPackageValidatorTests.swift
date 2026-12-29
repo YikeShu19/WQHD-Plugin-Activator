@@ -90,10 +90,24 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         XCTAssertEqual(result.invalidatedDimensions, ["os_build"])
         XCTAssertTrue(result.retainedHistoryReadOnly)
     }
-    func testDuplicateInvalidationEventIsConflict() {
+    func testRepeatedIdenticalInvalidationEventIsIdempotent() {
         let change = AdaptationChangeSnapshot(eventID: "event1", changedDimensions: ["schema"], scopeID: "scope-a")
+        let engine = AdaptationFreshnessInvalidationEngine()
+        let once = engine.evaluate(scopeID: "scope-a", knownDimensions: ["schema"], changes: [change])
+        let repeated = engine.evaluate(scopeID: "scope-a", knownDimensions: ["schema"], changes: [change,change])
+        XCTAssertEqual(once, repeated)
+        XCTAssertEqual(repeated.state, .stale)
+    }
+    func testConflictingPayloadForSameInvalidationIDIsConflict() {
+        let first = AdaptationChangeSnapshot(eventID: "event1", changedDimensions: ["schema"], scopeID: "scope-a")
+        let second = AdaptationChangeSnapshot(eventID: "event1", changedDimensions: ["os_build"], scopeID: "scope-a")
         XCTAssertEqual(AdaptationFreshnessInvalidationEngine().evaluate(scopeID: "scope-a",
-            knownDimensions: ["schema"], changes: [change,change]).state, .conflict)
+            knownDimensions: ["schema","os_build"], changes: [first,second]).state, .conflict)
+    }
+    func testUnknownInvalidationDimensionDoesNotDisappearAsCurrent() {
+        let change = AdaptationChangeSnapshot(eventID: "event1", changedDimensions: ["new_security_dimension"], scopeID: "scope-a")
+        XCTAssertEqual(AdaptationFreshnessInvalidationEngine().evaluate(scopeID: "scope-a",
+            knownDimensions: ["schema"], changes: [change]).state, .unknown)
     }
     func testValidationRequiresSchemaTrustAndFreshness() throws {
         let report = AdaptationPackageValidator().validate(try parsed(), trustSnapshot: trusted(), scopeID: "scope-a")

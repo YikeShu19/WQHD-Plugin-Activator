@@ -97,6 +97,10 @@ public struct AdaptationDataFormatProfileValidator: Sendable {
         if profile.compressionState == "UNKNOWN" || profile.encryptionState == "UNKNOWN" {
             issues.append(.init(code: "WQADP-FMT-009", status: .unknown, path: profile.formatID))
         }
+        if profile.maximumLength == nil || profile.maximumDepth == nil || profile.maximumEntries == nil ||
+            profile.evidenceRefs.isEmpty {
+            issues.append(.init(code: "WQADP-FMT-006", status: .unknown, path: profile.formatID))
+        }
         if profile.roundTripGuarantee == "FAILED" {
             issues.append(.init(code: "WQADP-FMT-010", status: .fail, path: profile.formatID))
         } else if profile.roundTripGuarantee != "VERIFIED" {

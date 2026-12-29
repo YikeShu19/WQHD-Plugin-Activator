@@ -55,6 +55,7 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
             }
             graphDefinitions.append(AdaptationFeatureGraphDefinition(featureID: id, keys: keys,
                 requires: requires, conflictsWith: conflicts,
+                supersedes: Self.references(feature["supersedes"]) ?? [],
                 partialWriteAllowed: group["partial_write_allowed"]?.boolValue ?? false))
             guard let format = feature["data_format"]?.objectValue,
                   let formatID = format["format_id"]?.stringValue,

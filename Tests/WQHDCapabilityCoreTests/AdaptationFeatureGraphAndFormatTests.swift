@@ -59,7 +59,8 @@ final class AdaptationFeatureGraphAndFormatTests: XCTestCase {
             encoding: "BINARY", schemaVersion: "1", compressionState: "NONE", encryptionState: "NONE",
             parserProfileID: "plist-v1", parserProfileVersion: "1", maximumLength: 4096,
             maximumDepth: 8, maximumEntries: 128, duplicateKeyPolicy: "REJECT",
-            unknownFieldPolicy: "REJECT", truncationPolicy: "REJECT", roundTripGuarantee: "VERIFIED")
+            unknownFieldPolicy: "REJECT", truncationPolicy: "REJECT", roundTripGuarantee: "VERIFIED",
+            evidenceRefs: ["synthetic-format-evidence"])
         XCTAssertEqual(AdaptationDataFormatProfileValidator().validate(p).status, .pass)
     }
 }

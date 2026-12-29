@@ -38,7 +38,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         for (i, featureValue) in features.enumerated() {
             let path = "$.features[\(i)]"
             guard let feature = featureValue.objectValue else { issue("WQADP-SCH-004", path); continue }
-            check(feature, allowed: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","dependencies","conflicts","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
+            check(feature, allowed: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","dependencies","conflicts","supersedes","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
                   required: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
                   path: path, issue: issue)
             for key in ["feature_id","title","category","risk_level","lifecycle_status"] { requireString(feature[key], path+"."+key, issue) }
@@ -47,6 +47,34 @@ public struct AdaptationPackageSchemaValidator: Sendable {
             for objectField in ["applicability","key_group","data_format","read_timing","change_policy","restore_policy"] {
                 if feature[objectField]?.objectValue == nil { issue("WQADP-SCH-004", path+"."+objectField) }
             }
+            if let applicability = feature["applicability"]?.objectValue {
+                check(applicability, allowed: ["target_ref","scope_ref","notes"],
+                    required: ["target_ref"], path: path+".applicability", issue: issue)
+                requireString(applicability["target_ref"], path+".applicability.target_ref", issue)
+            }
+            if let timing = feature["read_timing"]?.objectValue {
+                check(timing, allowed: ["type","details"], required: ["type"], path: path+".read_timing", issue: issue)
+                requireString(timing["type"], path+".read_timing.type", issue)
+            }
+            if let policy = feature["change_policy"]?.objectValue {
+                check(policy, allowed: ["mode","user_authorization_required"], required: ["mode","user_authorization_required"],
+                    path: path+".change_policy", issue: issue)
+                requireString(policy["mode"], path+".change_policy.mode", issue)
+                if policy["user_authorization_required"]?.boolValue == nil { issue("WQADP-SCH-004", path+".change_policy.user_authorization_required") }
+            }
+            if let policy = feature["restore_policy"]?.objectValue {
+                check(policy, allowed: ["backup_required","restore_original_absence","group_atomicity","verification"],
+                    required: ["backup_required","restore_original_absence","group_atomicity","verification"],
+                    path: path+".restore_policy", issue: issue)
+                for key in ["backup_required","restore_original_absence"] where policy[key]?.boolValue == nil {
+                    issue("WQADP-SCH-004", path+".restore_policy."+key)
+                }
+                for key in ["group_atomicity","verification"] { requireString(policy[key], path+".restore_policy."+key, issue) }
+            }
+            for listField in ["dependencies","conflicts","supersedes"] {
+                if let value = feature[listField], value.arrayValue == nil { issue("WQADP-SCH-004", path+"."+listField) }
+            }
+            if let refs = feature["evidence_refs"], refs.arrayValue == nil { issue("WQADP-SCH-004", path+".evidence_refs") }
             if let group = feature["key_group"]?.objectValue {
                 check(group, allowed: ["completeness","partial_write_allowed","keys"], required: ["completeness","partial_write_allowed","keys"],
                       path: path+".key_group", issue: issue)
