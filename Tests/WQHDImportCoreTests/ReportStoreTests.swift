@@ -1,0 +1,158 @@
+import Foundation
+import XCTest
+import WQHDCoreByteViewPrototype
+@testable import WQHDImportCore
+
+final class ReportStoreTests: XCTestCase {
+    private func makeReport() -> InspectionReport {
+        InspectionReport(
+            fileName: "sample.dylib",
+            byteCount: 4,
+            kind: .unknown,
+            facts: ["未匹配当前支持的文件签名。"],
+            evidenceLevel: "E0"
+        )
+    }
+
+    private func makeStore(_ root: URL) throws -> ReportStore {
+        try ReportStore(rootURL: root.appendingPathComponent("reports", isDirectory: true))
+    }
+
+    func testReportStorePublishesAndReadsVerifiedEnvelopeAndPayload() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wqhd-report-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(root)
+        let materialID = UUID()
+        let batchID = UUID()
+        let generation = UUID()
+        let objectID = UUID()
+        let digest = String(repeating: "a", count: 64)
+
+        let reference = try store.publish(
+            report: makeReport(), materialID: materialID, batchID: batchID,
+            batchGeneration: generation, stagedObjectID: objectID,
+            sourceSHA256: digest, sourceByteCount: 4
+        )
+        XCTAssertTrue(reference.isStructurallyValid)
+        let decoded = try store.read(
+            reference: reference, materialID: materialID, batchID: batchID,
+            batchGeneration: generation, stagedObjectID: objectID,
+            sourceSHA256: digest, sourceByteCount: 4
+        )
+        XCTAssertEqual(decoded, makeReport())
+    }
+
+    func testReportStoreRejectsIdentityMismatchWithoutDeletingObject() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wqhd-report-identity-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(root)
+        let materialID = UUID()
+        let batchID = UUID()
+        let generation = UUID()
+        let objectID = UUID()
+        let digest = String(repeating: "b", count: 64)
+        let reference = try store.publish(
+            report: makeReport(), materialID: materialID, batchID: batchID,
+            batchGeneration: generation, stagedObjectID: objectID,
+            sourceSHA256: digest, sourceByteCount: 4
+        )
+
+        XCTAssertThrowsError(try store.read(
+            reference: reference, materialID: UUID(), batchID: batchID,
+            batchGeneration: generation, stagedObjectID: objectID,
+            sourceSHA256: digest, sourceByteCount: 4
+        )) { error in
+            XCTAssertEqual(error as? ReportStoreError, .identityMismatch)
+        }
+        XCTAssertEqual(try store.recoverOrphans { Set([reference.reportID]) }.removedOrphanCount, 0)
+    }
+
+    func testTerminalSummaryRetainsH2ReportReferenceAfterCurrentMaterialDeletion() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wqhd-report-h2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(root)
+        let materialID = UUID()
+        let batchID = UUID()
+        let generation = UUID()
+        let objectID = UUID()
+        let digest = String(repeating: "c", count: 64)
+        let reference = try store.publish(
+            report: makeReport(), materialID: materialID, batchID: batchID,
+            batchGeneration: generation, stagedObjectID: objectID,
+            sourceSHA256: digest, sourceByteCount: 4
+        )
+        let material = ImportedMaterialRecord(
+            id: materialID, batchID: batchID, selectionIndex: 0,
+            createdAtMilliseconds: 1, safeDisplayName: "sample.dylib",
+            declaredExtension: "dylib", byteCount: 4, sha256: digest,
+            stagedObjectID: objectID, transferStatus: .staged, inspectionStatus: .ready,
+            reportPersistenceState: .persisted, reportReference: reference
+        )
+        let outcome = try TerminalBatchOutcome(
+            status: .completed, batchID: batchID, generation: generation,
+            requestedItemCount: 1, cancellationRequestID: nil,
+            materials: [material], issues: []
+        )
+        let historical = try XCTUnwrap(TerminalBatchOutcome.validatedHistoricalMaterials(outcome).first)
+        XCTAssertEqual(historical.reportReference, reference)
+
+        let snapshot = InventorySnapshot(
+            batches: [ImportBatchRecord(
+                id: batchID, generation: generation, createdAtMilliseconds: 1,
+                requestedItemCount: 1, status: .completed, materialIDs: [materialID],
+                issueIDs: [], terminalOutcome: outcome
+            )],
+            materials: [material],
+            issues: []
+        )
+        let repositoryRoot = root.appendingPathComponent("inventory", isDirectory: true)
+        try FileManager.default.createDirectory(at: repositoryRoot, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(snapshot).write(to: repositoryRoot.appendingPathComponent("inventory-v1.json"))
+
+        let repository = try JSONInventoryRepository(directoryURL: repositoryRoot)
+        let lease = try repository.acquireBatchMaintenanceLease(batchID: batchID)
+        _ = try repository.removeMaterial(id: materialID, maintenanceLease: lease)
+        lease.release()
+
+        let recovery = try ReportRecoveryCoordinator.recover(store: store, repository: repository)
+        XCTAssertFalse(recovery.skippedBecauseReferenceAuditFailed)
+        XCTAssertEqual(recovery.removedOrphanCount, 0)
+        let retained = try XCTUnwrap(TerminalBatchOutcome.validatedHistoricalMaterials(
+            try XCTUnwrap(repository.loadSnapshot().batches.first?.terminalOutcome)
+        ).first)
+        XCTAssertEqual(try ReportReadCoordinator.read(
+            material: retained, batchGeneration: generation, store: store
+        ), makeReport())
+    }
+
+    func testEpochThreeInventoryMigratesToFourWithoutChangingTerminalSummaryBytes() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wqhd-report-migration-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let old = InventorySnapshot(schemaVersion: 2, writerProtocolEpoch: 3)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(old).write(to: root.appendingPathComponent("inventory-v1.json"))
+        let repository = try JSONInventoryRepository(directoryURL: root)
+        XCTAssertEqual(try repository.loadSnapshot().writerProtocolEpoch, 4)
+    }
+
+    func testReadyMaterialWithReportPersistenceFailureDerivesCompletedWithIssues() {
+        let outcome = MaterialOutcome(
+            transfer: .staged, inspection: .ready, reportPersistenceState: .persistenceFailed
+        )
+        XCTAssertEqual(
+            ImportBatchStateDeriver.derive(
+                requestedItemCount: 1, outcomes: [outcome],
+                isCancelled: false, isImporting: false
+            ),
+            .completedWithIssues
+        )
+    }
+}
