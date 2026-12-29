@@ -42,17 +42,17 @@ ADP-GRP-001|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-002|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-003|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-004|V05|单元、契约/集成|NOT_ASSERTED|
-ADP-GRP-005|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-005|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testOptionalUnknownPresenceIsUnknownNotPass
 ADP-GRP-006|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-007|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-008|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-009|V05|单元、契约/集成|NOT_ASSERTED|
-ADP-GRP-010|V05|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testDerivedAndObservationOnlyCannotBeWritable
-ADP-GRP-011|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-010|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDerivedAndObservationOnlyMustRemainForbidden
+ADP-GRP-011|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDerivedAndObservationOnlyMustRemainForbidden
 ADP-GRP-012|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-013|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-014|V05|单元、契约/集成|NOT_ASSERTED|
-ADP-GRP-015|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-015|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testPartialWriteIsRejected
 ADP-GRP-016|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-017|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-018|V05|单元、契约/集成|NOT_ASSERTED|
@@ -77,8 +77,8 @@ ADP-FMT-006|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTes
 ADP-FMT-007|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsDepthAndNodeBudget
 ADP-FMT-008|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-009|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsDuplicateObjectKeys
-ADP-FMT-010|V06|单元、契约/集成|NOT_ASSERTED|
-ADP-FMT-011|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-010|V06|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDataFormatProfileUnknownsRemainUnknown
+ADP-FMT-011|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsMalformedJSONAndNonObjectRoot
 ADP-FMT-012|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-013|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-014|V06|单元、契约/集成|NOT_ASSERTED|
@@ -90,7 +90,7 @@ ADP-FMT-019|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-020|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-021|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-022|V06|单元、契约/集成|NOT_ASSERTED|
-ADP-FMT-023|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-023|V06|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDataFormatProfileUnknownsRemainUnknown
 ADP-FMT-024|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-025|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-026|V06|单元、契约/集成|NOT_ASSERTED|
@@ -101,12 +101,12 @@ ADP-FMT-030|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-EVD-001|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-002|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-003|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-EVD-004|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-004|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationIdentityAndEvidenceTests.testEvidenceLedgerRejectsScopeMismatch
 ADP-EVD-005|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-EVD-006|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-006|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationIdentityAndEvidenceTests.testEvidenceLedgerKeepsSyntheticEvidenceAtItsDeclaredGrade
 ADP-EVD-007|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-008|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-EVD-009|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-009|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageHardeningTests.testKeyEvidenceReferencesMustResolve
 ADP-EVD-010|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-011|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-012|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
@@ -172,14 +172,14 @@ ADP-RST-017|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RST-018|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-001|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-002|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-RMT-003|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-003|V03|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testRevocationAndInvalidSignatureQuarantine
 ADP-RMT-004|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-005|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-006|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-007|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-008|V01|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-009|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-RMT-010|V02/V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-010|V02/V03|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownSchemaAndUnknownFieldsFailClosed
 ADP-RMT-011|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-012|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-013|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
@@ -239,7 +239,7 @@ ADP-UNK-005|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-006|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-007|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-008|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationIdentityAndEvidenceTests.testDuplicateEvidenceIDsAreRejected
-ADP-UNK-009|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-009|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageHardeningTests.testKeyEvidenceReferencesMustResolve
 ADP-UNK-010|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-011|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-012|V02|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownSchemaAndUnknownFieldsFailClosed
@@ -250,7 +250,7 @@ ADP-UNK-016|V00/V12|契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-017|V00/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-018|V00/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-019|V02/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-UNK-020|V02/V12|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownSchemaAndUnknownFieldsFailClosed
+ADP-UNK-020|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
 """
     public static let entries: [AdaptationStableTestCoverageEntry] = rows.split(separator: "\n").compactMap { row in
         let fields = row.split(separator: "|", omittingEmptySubsequences: false).map(String.init)

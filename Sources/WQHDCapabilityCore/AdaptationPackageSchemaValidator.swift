@@ -39,6 +39,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         requireStringArray(target["app_build_range"], "$.target.app_build_range", issue)
         requireStringArray(target["os_build_allowlist"], "$.target.os_build_allowlist", issue)
         guard let features = root["features"]?.arrayValue else { issue("WQADP-SCH-004", "$.features"); return sorted(issues) }
+        let declaredTargetID = target["target_id"]?.stringValue
         var featureIDs = Set<String>(), keyIDs = Set<String>(), keyPaths = Set<String>(), formatIDs = Set<String>()
         var referencedFormats = Set<String>()
         for (i, featureValue) in features.enumerated() {
@@ -57,6 +58,10 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 check(applicability, allowed: ["target_ref","scope_ref","notes"],
                     required: ["target_ref"], path: path+".applicability", issue: issue)
                 requireString(applicability["target_ref"], path+".applicability.target_ref", issue)
+                if let targetRef = applicability["target_ref"]?.stringValue,
+                   let declaredTargetID, targetRef != declaredTargetID {
+                    issue("WQADP-ID-010", path+".applicability.target_ref")
+                }
             }
             if let timing = feature["read_timing"]?.objectValue {
                 check(timing, allowed: ["type","details"], required: ["type"], path: path+".read_timing", issue: issue)
@@ -83,7 +88,9 @@ public struct AdaptationPackageSchemaValidator: Sendable {
             for listField in ["dependencies","conflicts","supersedes"] {
                 if let value = feature[listField], value.arrayValue == nil { issue("WQADP-SCH-004", path+"."+listField) }
             }
-            if let refs = feature["evidence_refs"], refs.arrayValue == nil { issue("WQADP-SCH-004", path+".evidence_refs") }
+            if feature["evidence_refs"] != nil {
+                requireStringArray(feature["evidence_refs"], path+".evidence_refs", issue)
+            }
             if let group = feature["key_group"]?.objectValue {
                 check(group, allowed: ["completeness","partial_write_allowed","keys"], required: ["completeness","partial_write_allowed","keys"],
                       path: path+".key_group", issue: issue)
