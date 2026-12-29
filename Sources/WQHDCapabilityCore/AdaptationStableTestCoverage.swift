@@ -1,0 +1,264 @@
+import Foundation
+
+public struct AdaptationStableTestCoverageEntry: Hashable, Sendable {
+    public let testID: String
+    public let ownerModules: String
+    public let requiredLevels: String
+    public let unitCoverage: String
+    public let testMethodReference: String?
+    public var p3_5Owned: Bool {
+        (1...8).contains { ownerModules.split(separator: "/").contains("V0"+String($0)) }
+    }
+}
+public enum AdaptationStableTestCoverage {
+    private static let rows = """
+ADP-ID-001|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID001CompleteExactIdentityMatches
+ADP-ID-002|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID002DifferentBundleIDMismatches
+ADP-ID-003|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID003BundleIDCaseDifferenceMismatches
+ADP-ID-004|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID004BundleIDPrefixOrSuffixVariantMismatches
+ADP-ID-005|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID005AppVersionBelowLowerBoundMismatches
+ADP-ID-006|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID006InclusiveLowerBoundMatches
+ADP-ID-007|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID007ExclusiveUpperBoundMismatches
+ADP-ID-008|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID008InvalidAppVersionIsUnknown
+ADP-ID-009|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID009AppBuildIsComparedSeparately
+ADP-ID-010|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID010UnknownAppBuildDoesNotMatch
+ADP-ID-011|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID011AppBuildAllowListDoesNotUseVersionAsFallback
+ADP-ID-012|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID012OSBuildOutsideAllowListMismatches
+ADP-ID-013|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID013UnknownRequiredOSBuildIsUnknown
+ADP-ID-014|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID014ExactOSBuildMatchesAndNotRequiredIsExplicit
+ADP-ID-015|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID015DistributionChannelIsIndependent
+ADP-ID-016|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID016UnknownDistributionChannelIsUnknown
+ADP-ID-017|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID017StandaloneApplicabilityRejectsGuestRoute
+ADP-ID-018|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID018GuestApplicabilityRejectsStandaloneRoute
+ADP-ID-019|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID019RequiredArchitectureUnknownIsUnknown
+ADP-ID-020|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID020DisplayNameDoesNotAffectIdentity
+ADP-ID-021|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID021InstallationInstanceChangeMismatches
+ADP-ID-022|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID022MissingIdentityEvidenceIsUnknown
+ADP-ID-023|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID023ConflictingEvidenceScopeFailsClosed
+ADP-ID-024|V04|单元、契约/集成、系统模拟|DIRECT_UNIT|TargetIdentityMatcherTests.testADPID024AmbiguousVersionRangeIsRejected
+ADP-GRP-001|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-002|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-003|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-004|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-005|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-006|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-007|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-008|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-009|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-010|V05|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testDerivedAndObservationOnlyCannotBeWritable
+ADP-GRP-011|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-012|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-013|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-014|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-015|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-016|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-017|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-018|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-019|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-020|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDependencyCycleIsRejected
+ADP-GRP-021|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-022|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-023|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testMissingFeatureReferenceIsRejected
+ADP-GRP-024|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testRequiresAndConflictsOnSameFeatureReferenceFail
+ADP-GRP-025|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-026|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-027|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-028|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-029|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-030|V03/V05/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-FMT-001|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testSchemaAcceptsSyntheticV1Fixture
+ADP-FMT-002|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-003|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-004|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-005|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsEmptyAndOversizedInput
+ADP-FMT-006|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsDepthAndNodeBudget
+ADP-FMT-007|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsDepthAndNodeBudget
+ADP-FMT-008|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-009|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsDuplicateObjectKeys
+ADP-FMT-010|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-011|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-012|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-013|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-014|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-015|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-016|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-017|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-018|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-019|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-020|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-021|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-022|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-023|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-024|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-025|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-026|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-027|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-028|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-029|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-030|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-EVD-001|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-002|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-003|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-004|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-005|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-006|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-007|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-008|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-009|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-010|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-011|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-012|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-013|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-014|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-015|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-016|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-017|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-018|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-019|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-020|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-021|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-022|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-023|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationIdentityAndEvidenceTests.testInvalidGradeTypePairingIsNeverAccepted
+ADP-EVD-024|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-001|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-002|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-003|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-004|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-005|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-006|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-007|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-008|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-009|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-010|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-011|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-012|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-013|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-014|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-015|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-016|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-017|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-018|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-019|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-020|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-021|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-022|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-023|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-024|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-025|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-026|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-027|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-028|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-029|V08/V09|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testFreshnessOnlyInvalidatesMatchingScope
+ADP-LC-030|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-001|V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-002|V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-003|V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-004|V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-005|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-006|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-007|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-008|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-009|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-010|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-011|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-012|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-013|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-014|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-015|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-016|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-017|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RST-018|V10/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-001|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-002|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-003|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-004|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-005|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-006|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-007|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-008|V01|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-009|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-010|V02/V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-011|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-012|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-013|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-014|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-015|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-016|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-017|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-018|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-019|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-020|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-021|V03|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testRevocationAndInvalidSignatureQuarantine
+ADP-RMT-022|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-023|V03|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testTrustDimensionsAreIndependent
+ADP-RMT-024|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-025|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-026|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-027|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-028|V03/V09/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-029|V03/V09/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-030|V03/V09/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-031|V03/V09/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-032|V04/V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-033|V07/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-034|V03/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-035|V03/V09/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-036|V03/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-001|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-002|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-003|V07/V11/V12 + 独立TargetAcceptanceVerifier|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-004|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-005|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-006|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-007|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-008|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-009|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-010|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-011|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-012|V07/V11/V12 + 独立TargetAcceptanceVerifier|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-013|V07/V11/V12 + 独立TargetAcceptanceVerifier|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-014|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-015|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-016|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-017|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-018|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-019|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-020|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-021|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-022|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-023|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-024|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-ISO-025|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-001|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-002|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-003|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-004|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-005|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-006|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-007|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-008|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationIdentityAndEvidenceTests.testDuplicateEvidenceIDsAreRejected
+ADP-UNK-009|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-010|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-011|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-012|V02|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownSchemaAndUnknownFieldsFailClosed
+ADP-UNK-013|V01/V00|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-014|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-015|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-016|V00/V12|契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-017|V00/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-018|V00/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-019|V02/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-UNK-020|V02/V12|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownSchemaAndUnknownFieldsFailClosed
+"""
+    public static let entries: [AdaptationStableTestCoverageEntry] = rows.split(separator: "\n").compactMap { row in
+        let fields = row.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 5 else { return nil }
+        return AdaptationStableTestCoverageEntry(testID: fields[0], ownerModules: fields[1],
+            requiredLevels: fields[2], unitCoverage: fields[3],
+            testMethodReference: fields[4].isEmpty ? nil : fields[4])
+    }
+    public static var p3_5OwnedEntries: [AdaptationStableTestCoverageEntry] { entries.filter(\.p3_5Owned) }
+    public static var directlyUnitCoveredIDs: Set<String> {
+        Set(entries.filter { $0.unitCoverage == "DIRECT_UNIT" }.map(\.testID))
+    }
+}
