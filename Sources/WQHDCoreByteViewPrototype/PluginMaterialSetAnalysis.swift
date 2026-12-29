@@ -1,14 +1,25 @@
 import Foundation
 
+public enum PluginMaterialPathEvidence: String, Codable, Equatable {
+    case verifiedArchivePath
+    case declaredRelativePath
+    case displayNameOnly
+    case unknown
+}
+
 public struct PluginMaterialFile: Codable, Equatable {
     public let id: String
-    /// Logical path within the imported material set; this is metadata supplied by the caller.
+    /// Path-like metadata within the supplied material set; never a runtime filesystem path.
     public let logicalPath: String
+    /// Optional for compatibility with existing schema-v1 material-set documents.
+    public let pathEvidence: PluginMaterialPathEvidence?
     public let report: InspectionReport
 
-    public init(id: String, logicalPath: String, report: InspectionReport) {
+    public init(id: String, logicalPath: String, report: InspectionReport,
+                pathEvidence: PluginMaterialPathEvidence? = .declaredRelativePath) {
         self.id = id
         self.logicalPath = logicalPath
+        self.pathEvidence = pathEvidence
         self.report = report
     }
 }
@@ -117,6 +128,17 @@ public struct PluginMaterialSetAnalysis: Codable, Equatable {
             }
             try add(file.id)
             try add(file.logicalPath)
+            if let pathEvidence = file.pathEvidence {
+                try add(pathEvidence.rawValue)
+                if pathEvidence == .verifiedArchivePath || pathEvidence == .declaredRelativePath {
+                    let components = file.logicalPath.split(separator: "/", omittingEmptySubsequences: false)
+                    guard !file.logicalPath.hasPrefix("/"),
+                          !file.logicalPath.contains("\\"),
+                          components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+                        throw StaticInspectionError.malformed("材料集相对路径未规范化或越界")
+                    }
+                }
+            }
             let encodedReport = try encoder.encode(file.report)
             let reportBytes = aggregateReportBytes.addingReportingOverflow(encodedReport.count)
             guard !reportBytes.overflow, reportBytes.partialValue <= Self.maximumAggregateReportBytes else {
@@ -208,7 +230,12 @@ public struct PluginMaterialSetAnalysis: Codable, Equatable {
 
     private static func candidates(for installName: String, excluding sourceID: String,
                                    files: [PluginMaterialFile]) -> (kind: PluginDependencyMatchKind, fileIDs: [String]) {
-        let exact = files.filter { $0.id != sourceID && $0.logicalPath == installName }.map(\.id).sorted()
+        let exact = files.filter {
+            $0.id != sourceID &&
+            $0.logicalPath == installName &&
+            $0.pathEvidence != .displayNameOnly &&
+            $0.pathEvidence != .unknown
+        }.map { $0.id }.sorted()
         if !exact.isEmpty {
             return (exact.count == 1 ? .exactPathCandidate : .ambiguousPathCandidates, exact)
         }

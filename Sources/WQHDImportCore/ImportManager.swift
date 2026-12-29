@@ -303,13 +303,31 @@ public actor ImportManager {
                         inspectionStatus: .failed, reportProductionState: .notProduced, report: nil
                     )
                 }
-                let inspection = execution.inspectionStatus
+                let normalizedExecution: InspectionExecutionResult
+                if execution.isConsistent {
+                    normalizedExecution = execution
+                } else {
+                    pendingIssue = ImportIssueRecord(
+                        batchID: batch.id,
+                        materialID: materialID,
+                        code: "inspection_report_contract_invalid",
+                        stage: "INSPECTION_CONTRACT",
+                        message: "静态检查组件返回的报告状态与报告内容不一致；材料仍保留已暂存状态。",
+                        retryable: false
+                    )
+                    normalizedExecution = InspectionExecutionResult(
+                        inspectionStatus: .failed,
+                        reportProductionState: .notProduced,
+                        report: nil
+                    )
+                }
+                let inspection = normalizedExecution.inspectionStatus
                 var reportPersistenceState: ReportPersistenceState = .notRequested
                 var reportReference: ReportReference?
                 var reportTransaction: ReportImportTransaction?
-                if execution.reportProductionState == .notProduced {
+                if normalizedExecution.reportProductionState == .notProduced {
                     reportPersistenceState = .notProduced
-                } else if execution.reportProductionState == .produced, let report = execution.report {
+                } else if normalizedExecution.reportProductionState == .produced, let report = normalizedExecution.report {
                     reportPersistenceState = .pending
                     do {
                         guard let reportStore else { throw ReportStoreError.unavailable }
@@ -327,7 +345,7 @@ public actor ImportManager {
                         reportTransaction?.release()
                         reportTransaction = nil
                     }
-                } else if execution.report != nil {
+                } else if normalizedExecution.report != nil {
                     reportPersistenceState = .notProduced
                 }
 

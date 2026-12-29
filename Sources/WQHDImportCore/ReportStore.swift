@@ -129,6 +129,13 @@ public struct InspectionExecutionResult: Equatable {
         self.reportProductionState = reportProductionState
         self.report = report
     }
+
+    public var isConsistent: Bool {
+        switch reportProductionState {
+        case .produced: return report != nil
+        case .notRequested, .notProduced: return report == nil
+        }
+    }
 }
 
 public enum ReportStoreError: Error, Equatable {
