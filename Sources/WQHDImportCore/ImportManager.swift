@@ -71,7 +71,7 @@ public actor ImportManager {
         self.stagingStore = stagingStore
         self.repository = repository
         self.inspector = inspector
-        self.reportStore = reportStore ?? (try? ReportStore(rootURL: stagingStore.reportsRootURL))
+        self.reportStore = reportStore ?? (try? ReportStore(rootURL: stagingStore.reportsRootURL, digestFactory: stagingStore.reportDigestFactory))
     }
 
     public func cancel(batchID: UUID) {
@@ -566,11 +566,19 @@ public actor ImportManager {
             do {
                 let snapshot = try repository.loadSnapshot()
                 if let existing = snapshot.materials.first(where: { $0.id == material.id }) {
-                    guard existing == material else { throw firstError }
-                    if let issue {
-                        guard snapshot.issues.contains(issue) else { throw firstError }
+                    if existing == material {
+                        if let issue {
+                            guard snapshot.issues.contains(issue) else { throw firstError }
+                        }
+                        return
                     }
-                    return
+                    // A queued/reading row is the expected pre-commit state after a
+                    // failed atomic replacement. Retry the outcome transition once.
+                    if existing.transferStatus == .staged ||
+                       existing.transferStatus == .failed ||
+                       existing.transferStatus == .cancelled {
+                        throw firstError
+                    }
                 }
             } catch {
                 throw firstError

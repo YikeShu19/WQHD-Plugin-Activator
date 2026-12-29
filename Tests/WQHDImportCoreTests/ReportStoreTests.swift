@@ -3,6 +3,27 @@ import XCTest
 import WQHDCoreByteViewPrototype
 @testable import WQHDImportCore
 
+private struct TestReportDigestFactory: DigestFactory {
+    func makeSession() -> any DigestSession { TestReportDigestSession() }
+}
+
+private final class TestReportDigestSession: DigestSession {
+    private var data = Data()
+    func update(_ value: Data) throws { data.append(value) }
+    func finalizeHexDigest() throws -> String {
+        var output = ""
+        for seed in [UInt64(14_695_981_039_346_656_037), 1_099_511_628_211, 7_807_847_782_466_372_322, 3_509_668_684_363_475_028] {
+            var hash = seed
+            for byte in data {
+                hash ^= UInt64(byte)
+                hash = hash &* 1_099_511_628_211
+            }
+            output += String(format: "%016llx", hash)
+        }
+        return output
+    }
+}
+
 final class ReportStoreTests: XCTestCase {
     private func makeReport() -> InspectionReport {
         InspectionReport(
@@ -15,7 +36,10 @@ final class ReportStoreTests: XCTestCase {
     }
 
     private func makeStore(_ root: URL) throws -> ReportStore {
-        try ReportStore(rootURL: root.appendingPathComponent("reports", isDirectory: true))
+        try ReportStore(
+            rootURL: root.appendingPathComponent("reports", isDirectory: true),
+            digestFactory: TestReportDigestFactory()
+        )
     }
 
     func testReportStorePublishesAndReadsVerifiedEnvelopeAndPayload() throws {

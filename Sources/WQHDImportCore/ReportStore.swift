@@ -5,9 +5,6 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
-#if canImport(CryptoKit)
-import CryptoKit
-#endif
 
 public struct ReportReference: Sendable, Equatable, Codable {
     public let reportID: UUID
@@ -171,17 +168,23 @@ public final class ReportStore: @unchecked Sendable {
     private let temporaryURL: URL
     private let objectsURL: URL
     private let fileManager: FileManager
+    private let digestFactory: any DigestFactory
     private let directoryHandle: POSIXDirectoryHandle
     private let temporaryDirectoryHandle: POSIXDirectoryHandle
     private let objectsDirectoryHandle: POSIXDirectoryHandle
     private let rootLock: POSIXDirectoryFileLock
     private let recoveryBarrier: POSIXDirectoryFileLock
 
-    public init(rootURL: URL, fileManager: FileManager = .default) throws {
+    public init(
+        rootURL: URL,
+        digestFactory: any DigestFactory,
+        fileManager: FileManager = .default
+    ) throws {
         self.rootURL = rootURL
         self.temporaryURL = rootURL.appendingPathComponent("tmp", isDirectory: true)
         self.objectsURL = rootURL.appendingPathComponent("objects", isDirectory: true)
         self.fileManager = fileManager
+        self.digestFactory = digestFactory
         do {
             try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
             try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
@@ -240,7 +243,7 @@ public final class ReportStore: @unchecked Sendable {
             throw ReportStoreError.payloadTooLarge
         }
         let reportID = UUID()
-        let payloadDigest = Self.sha256(payload)
+        let payloadDigest = try sha256(payload)
         let envelope = ReportEnvelope(
             reportID: reportID, materialID: materialID, batchID: batchID,
             batchGeneration: batchGeneration, stagedObjectID: stagedObjectID,
@@ -257,7 +260,7 @@ public final class ReportStore: @unchecked Sendable {
         let reference = ReportReference(
             reportID: reportID, envelopeSchemaVersion: envelope.envelopeSchemaVersion,
             reportSchemaVersion: report.schemaVersion, envelopeByteCount: Int64(envelopeData.count),
-            envelopeSHA256: Self.sha256(envelopeData), payloadByteCount: Int64(payload.count),
+            envelopeSHA256: try sha256(envelopeData), payloadByteCount: Int64(payload.count),
             payloadSHA256: payloadDigest
         )
         guard reference.isStructurallyValid else { throw ReportStoreError.invalidReference }
@@ -300,9 +303,9 @@ public final class ReportStore: @unchecked Sendable {
                 "envelope.json", in: partialHandle, maximumBytes: Self.maximumEnvelopeBytes
             )
             guard verifiedPayload.count == payload.count,
-                  Self.sha256(verifiedPayload) == payloadDigest,
+                  try sha256(verifiedPayload) == payloadDigest,
                   verifiedEnvelope == envelopeData,
-                  Self.sha256(verifiedEnvelope) == reference.envelopeSHA256 else {
+                  try sha256(verifiedEnvelope) == reference.envelopeSHA256 else {
                 throw ReportStoreError.digestMismatch
             }
             let moved = partialName.withCString { source in
@@ -357,9 +360,9 @@ public final class ReportStore: @unchecked Sendable {
                 "payload.json", in: objectHandle, maximumBytes: Self.maximumPayloadBytes
             )
             guard Int64(envelopeData.count) == reference.envelopeByteCount,
-                  Self.sha256(envelopeData) == reference.envelopeSHA256,
+                  try sha256(envelopeData) == reference.envelopeSHA256,
                   Int64(payload.count) == reference.payloadByteCount,
-                  Self.sha256(payload) == reference.payloadSHA256 else {
+                  try sha256(payload) == reference.payloadSHA256 else {
                 throw ReportStoreError.digestMismatch
             }
             let envelope = try JSONDecoder().decode(ReportEnvelope.self, from: envelopeData)
@@ -547,12 +550,12 @@ public final class ReportStore: @unchecked Sendable {
         }
     }
 
-    private static func sha256(_ data: Data) -> String {
-        #if canImport(CryptoKit)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        #else
-        return ""
-        #endif
+    private func sha256(_ data: Data) throws -> String {
+        let session = digestFactory.makeSession()
+        try session.update(data)
+        let digest = try session.finalizeHexDigest().lowercased()
+        guard ReportReference.isDigest(digest) else { throw ReportStoreError.digestMismatch }
+        return digest
     }
 }
 
