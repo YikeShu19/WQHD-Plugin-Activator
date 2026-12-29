@@ -4,7 +4,7 @@ import WQHDCoreByteViewPrototype
 @testable import WQHDImportCore
 
 final class MaterialSetAnalysisPresentationTests: XCTestCase {
-    private func item(
+    private func makeItem(
         _ state: MaterialSetAnalysisCoverageState,
         transfer: TransferStatus = .staged,
         inspection: InspectionStatus = .ready,
@@ -76,23 +76,23 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
             .analysisResourceLimitExceeded
         ]
         for state in states {
-            let mapped = MaterialSetAnalysisPresentationMapper.map(try result(items: [item(state)]))
+            let mapped = MaterialSetAnalysisPresentationMapper.map(try result(items: [makeItem(state)]))
             XCTAssertEqual(mapped.materials.first?.rawCoverageState, state.rawValue)
         }
     }
 
     func testPA02AndPA14TransferInspectionPersistenceAreIndependent() throws {
-        let value = try result(items: [item(.reportPersistenceFailed, persistence: .persistenceFailed)])
+        let value = try result(items: [makeItem(.reportPersistenceFailed, persistence: .persistenceFailed)])
         let mapped = MaterialSetAnalysisPresentationMapper.map(value).materials[0]
         XCTAssertEqual(mapped.transferStatus, TransferStatus.staged.rawValue)
         XCTAssertEqual(mapped.inspectionStatus, InspectionStatus.ready.rawValue)
         XCTAssertEqual(mapped.reportPersistenceState, ReportPersistenceState.persistenceFailed.rawValue)
         let cancelled = MaterialSetAnalysisPresentationMapper.map(
-            try result(items: [item(.importFailed, transfer: .cancelled)])
+            try result(items: [makeItem(.importFailed, transfer: .cancelled)])
         ).materials[0]
         XCTAssertEqual(cancelled.coverageStatus, .cancelled)
         let failed = MaterialSetAnalysisPresentationMapper.map(
-            try result(items: [item(.importFailed, transfer: .failed)])
+            try result(items: [makeItem(.importFailed, transfer: .failed)])
         ).materials[0]
         XCTAssertEqual(failed.coverageStatus, .importFailed)
     }
@@ -102,7 +102,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
             MaterialSetAnalysisPresentationMapper.map(try result(items: [], requested: 0, observed: 0)).pageStatus,
             .empty
         )
-        let item = item(.reportPersistenceFailed)
+        let item = makeItem(.reportPersistenceFailed)
         XCTAssertEqual(
             MaterialSetAnalysisPresentationMapper.map(try result(items: [item], requested: 1, observed: 1)).pageStatus,
             .partial
@@ -110,7 +110,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
         let id = UUID()
         let file = PluginMaterialFile(id: id.uuidString.lowercased(), logicalPath: "complete.dylib",
                                       report: try report(name: "complete.dylib"), pathEvidence: .displayNameOnly)
-        let included = item(.included, id: id, name: "complete.dylib")
+        let included = makeItem(.included, id: id, name: "complete.dylib")
         XCTAssertEqual(
             MaterialSetAnalysisPresentationMapper.map(
                 try result(items: [included], reports: [file], requested: 1, observed: 1, complete: true)
@@ -181,7 +181,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
         XCTAssertEqual(analysis.dependencyEdges[0].matchingArchitectureCandidateFileIDs,
                        [exactID.uuidString.lowercased()])
         let allItems = files.enumerated().map { index, file in
-            item(.included, id: UUID(uuidString: file.id)!, index: index, name: file.logicalPath)
+            makeItem(.included, id: UUID(uuidString: file.id)!, index: index, name: file.logicalPath)
         }
         let mapped = MaterialSetAnalysisPresentationMapper.map(
             try result(items: allItems, reports: files, requested: files.count, observed: files.count)
@@ -210,7 +210,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
             report: try report(name: "network.dylib", evidence: [reference], slices: [slice])
         )
         let mapped = MaterialSetAnalysisPresentationMapper.map(
-            try result(items: [item(.included, id: id)], reports: [file], requested: 1, observed: 1)
+            try result(items: [makeItem(.included, id: id)], reports: [file], requested: 1, observed: 1)
         )
         XCTAssertEqual(mapped.featureHints.count, 1)
         XCTAssertEqual(mapped.featureHints[0].domain, .networking)
@@ -264,7 +264,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
         let f1 = PluginMaterialFile(id: id1.uuidString.lowercased(), logicalPath: "legacy.dylib", report: legacy)
         let f2 = PluginMaterialFile(id: id2.uuidString.lowercased(), logicalPath: "empty.dylib", report: empty)
         let mapped = MaterialSetAnalysisPresentationMapper.map(
-            try result(items: [item(.included, id: id1), item(.included, id: id2, index: 1)],
+            try result(items: [makeItem(.included, id: id1), makeItem(.included, id: id2, index: 1)],
                        reports: [f1, f2], requested: 2, observed: 2)
         )
         XCTAssertEqual(mapped.reportIndexes.first(where: { $0.materialID == f1.id })?.evidenceIndexAvailability, .absentInLegacyReport)
@@ -284,7 +284,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
         let file = PluginMaterialFile(id: id.uuidString.lowercased(), logicalPath: "omitted.dylib",
                                       report: reportValue)
         let mapped = MaterialSetAnalysisPresentationMapper.map(
-            try result(items: [item(.included, id: id)], reports: [file], requested: 1, observed: 1)
+            try result(items: [makeItem(.included, id: id)], reports: [file], requested: 1, observed: 1)
         )
         XCTAssertEqual(mapped.omittedEvidenceCount, 4)
         XCTAssertEqual(mapped.omittedHintCount, 5)
@@ -297,7 +297,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
         let file = PluginMaterialFile(id: id.uuidString.lowercased(), logicalPath: "good.dylib",
                                       report: try report(name: "good.dylib"), pathEvidence: .displayNameOnly)
         let value = try result(
-            items: [item(.included, id: id), item(.reportReadFailed, index: 1, name: "bad.dylib")],
+            items: [makeItem(.included, id: id), makeItem(.reportReadFailed, index: 1, name: "bad.dylib")],
             reports: [file], requested: 2, observed: 2
         )
         let mapped = MaterialSetAnalysisPresentationMapper.map(value)
@@ -307,7 +307,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
 
     func testPA15ResourceLimitIsNotPresentedAsEmptyAnalysis() throws {
         let mapped = MaterialSetAnalysisPresentationMapper.map(
-            try result(items: [item(.analysisResourceLimitExceeded)])
+            try result(items: [makeItem(.analysisResourceLimitExceeded)])
         )
         XCTAssertEqual(mapped.materials.first?.coverageStatus, .analysisResourceLimitExceeded)
         XCTAssertEqual(mapped.pageStatus, .partial)
@@ -321,8 +321,8 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
     }
 
     func testPA17MappingOrderIsDeterministic() throws {
-        let a = item(.reportReadFailed, index: 2, name: "b")
-        let b = item(.reportNotProduced, index: 0, name: "a")
+        let a = makeItem(.reportReadFailed, index: 2, name: "b")
+        let b = makeItem(.reportNotProduced, index: 0, name: "a")
         let value = try result(items: [a, b])
         XCTAssertEqual(MaterialSetAnalysisPresentationMapper.map(value), MaterialSetAnalysisPresentationMapper.map(value))
         XCTAssertEqual(MaterialSetAnalysisPresentationMapper.map(value).materials.map(\.selectionIndex), [0, 2])
@@ -344,7 +344,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
             report: try report(name: "long.dylib", evidence: [evidence], slices: [slice])
         )
         let mapped = MaterialSetAnalysisPresentationMapper.map(
-            try result(items: [item(.included, id: id)], reports: [file], requested: 1, observed: 1)
+            try result(items: [makeItem(.included, id: id)], reports: [file], requested: 1, observed: 1)
         )
         XCTAssertEqual(mapped.evidence.first?.observedValue, longValue)
     }
@@ -387,7 +387,7 @@ final class MaterialSetAnalysisPresentationTests: XCTestCase {
     }
 
     func testPA24PresentationAndExistingExportKeepCoverageAndE0Boundaries() throws {
-        let source = try result(items: [item(.reportNotProduced)])
+        let source = try result(items: [makeItem(.reportNotProduced)])
         let mapped = MaterialSetAnalysisPresentationMapper.map(source)
         let markdown = try InspectionReportExporter.renderMarkdown(source)
         XCTAssertEqual(mapped.materials[0].rawCoverageState, "reportNotProduced")
