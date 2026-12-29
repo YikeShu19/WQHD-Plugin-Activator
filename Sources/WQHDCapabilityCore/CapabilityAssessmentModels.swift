@@ -153,9 +153,9 @@ public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
         case .sourceCode:
             requiredFieldsValid = sourceCommit != nil && pathPresent && blobSHA != nil
         case .archiveEntry:
-            requiredFieldsValid = archivePresent && archiveSourceIndex != nil
+            requiredFieldsValid = archivePresent && archiveSourceIndex != nil && artifactSHA256 != nil
         case .machoSlice:
-            requiredFieldsValid = sliceIndex != nil && (pathPresent || (archivePresent && archiveSourceIndex != nil))
+            requiredFieldsValid = sliceIndex != nil && artifactSHA256 != nil && (pathPresent || (archivePresent && archiveSourceIndex != nil))
         case .syntheticArtifact, .testArtifact, .targetObservation, .restoreArtifact:
             requiredFieldsValid = artifactSHA256 != nil && summaryPresent
         }
@@ -252,7 +252,8 @@ public struct EvidenceRecord: Codable, Hashable, Sendable {
     }
 
     public func isUsable(at date: Date, observedInvalidatingEvents: Set<String> = []) -> Bool {
-        let identifierValid = !evidenceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && evidenceID.utf8.count <= 128
+        let trimmedEvidenceID = evidenceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let identifierValid = !trimmedEvidenceID.isEmpty && evidenceID == trimmedEvidenceID && evidenceID.utf8.count <= 128
         let reviewerValid = !reviewer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && reviewer.utf8.count <= 128
         let eventsValid = invalidatingEvents.count <= 32 &&
             Set(invalidatingEvents).count == invalidatingEvents.count &&
@@ -295,8 +296,10 @@ public struct HardConstraintRecord: Codable, Hashable, Sendable {
 
     public var isStructurallyValid: Bool {
         !constraintID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        constraintID == constraintID.trimmingCharacters(in: .whitespacesAndNewlines) &&
         constraintID.utf8.count <= 128 &&
         !evidenceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        evidenceID == evidenceID.trimmingCharacters(in: .whitespacesAndNewlines) &&
         evidenceID.utf8.count <= 128 &&
         !rationale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         rationale.utf8.count <= 1024

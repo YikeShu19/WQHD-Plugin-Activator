@@ -144,8 +144,10 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         XCTAssertTrue(EvidenceSourceLocator(kind: .sourceDocument, uri: "https://example.test/spec").isValid)
         XCTAssertTrue(EvidenceSourceLocator(kind: .sourceCode, sourceCommit: String(repeating: "a", count: 40),
                                             filePath: "Sources/A.swift", blobSHA: String(repeating: "b", count: 40)).isValid)
-        XCTAssertTrue(EvidenceSourceLocator(kind: .archiveEntry, archivePath: "plugin.deb", archiveSourceIndex: 0).isValid)
-        XCTAssertTrue(EvidenceSourceLocator(kind: .machoSlice, filePath: "Payload/App", sliceIndex: 0).isValid)
+        XCTAssertTrue(EvidenceSourceLocator(kind: .archiveEntry, archivePath: "plugin.deb", archiveSourceIndex: 0,
+                                            artifactSHA256: String(repeating: "d", count: 64)).isValid)
+        XCTAssertTrue(EvidenceSourceLocator(kind: .machoSlice, filePath: "Payload/App", sliceIndex: 0,
+                                            artifactSHA256: String(repeating: "e", count: 64)).isValid)
         for kind in [EvidenceSourceKind.syntheticArtifact, .testArtifact, .targetObservation, .restoreArtifact] {
             XCTAssertTrue(EvidenceSourceLocator(kind: kind, artifactSHA256: String(repeating: "c", count: 64),
                                                  methodSummary: "Synthetic evidence method").isValid)
@@ -178,6 +180,24 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         let constraint = HardConstraintRecord(
             constraintID: String(repeating: "x", count: 129), evidenceID: record.evidenceID,
             kind: .platformRestriction, rationale: "Synthetic restriction", scope: record.scope
+        )
+        XCTAssertEqual(assess([record], hardConstraint: constraint).capabilityStatus, .pending)
+    }
+
+    func testArchiveAndMachOSliceLocatorsRequireArtifactDigest() {
+        XCTAssertFalse(EvidenceSourceLocator(kind: .archiveEntry, archivePath: "plugin.deb",
+                                              archiveSourceIndex: 0).isValid)
+        XCTAssertFalse(EvidenceSourceLocator(kind: .machoSlice, filePath: "Payload/App",
+                                              sliceIndex: 0).isValid)
+    }
+
+    func testEvidenceAndConstraintIdentifiersRejectSurroundingWhitespace() {
+        let paddedEvidence = evidence(" padded ", grade: .e2)
+        XCTAssertEqual(assess([paddedEvidence], basis: "basis").capabilityStatus, .pending)
+        let record = evidence("constraint", grade: .e2)
+        let constraint = HardConstraintRecord(
+            constraintID: " hc ", evidenceID: record.evidenceID, kind: .platformRestriction,
+            rationale: "Synthetic restriction", scope: record.scope
         )
         XCTAssertEqual(assess([record], hardConstraint: constraint).capabilityStatus, .pending)
     }
