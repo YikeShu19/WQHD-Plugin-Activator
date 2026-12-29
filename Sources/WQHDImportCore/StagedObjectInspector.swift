@@ -42,9 +42,11 @@ public struct StagedObjectInspector: StagedMaterialInspector, Sendable {
                 expectedByteCount: expectedByteCount, expectedSHA256: expectedSHA256,
                 cancellationCheck: cancellationCheck
             )
+            let observedAt = Int64(Date().timeIntervalSince1970 * 1000)
             return InspectionExecutionResult(
                 inspectionStatus: report.kind == .unknown ? .unsupported : .ready,
-                reportProductionState: .produced, report: report
+                reportProductionState: .produced, report: report,
+                evidenceObservedAtMilliseconds: observedAt
             )
         } catch let error as StaticInspectionError {
             switch error {

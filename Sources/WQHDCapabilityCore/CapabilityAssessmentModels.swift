@@ -109,6 +109,7 @@ public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
     public let filePath: String?
     public let blobSHA: String?
     public let artifactSHA256: String?
+    public let artifactID: String?
     public let methodSummary: String?
     public let archivePath: String?
     public let archiveSourceIndex: Int?
@@ -117,13 +118,14 @@ public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
     public let byteOffset: Int?
     public let byteLength: Int?
 
-    public init(kind: EvidenceSourceKind, uri: String? = nil, sourceCommit: String? = nil, filePath: String? = nil, blobSHA: String? = nil, artifactSHA256: String? = nil, methodSummary: String? = nil, archivePath: String? = nil, archiveSourceIndex: Int? = nil, sliceIndex: Int? = nil, recordIndex: Int? = nil, byteOffset: Int? = nil, byteLength: Int? = nil) {
+    public init(kind: EvidenceSourceKind, uri: String? = nil, sourceCommit: String? = nil, filePath: String? = nil, blobSHA: String? = nil, artifactSHA256: String? = nil, artifactID: String? = nil, methodSummary: String? = nil, archivePath: String? = nil, archiveSourceIndex: Int? = nil, sliceIndex: Int? = nil, recordIndex: Int? = nil, byteOffset: Int? = nil, byteLength: Int? = nil) {
         self.kind = kind
         self.uri = uri
         self.sourceCommit = sourceCommit
         self.filePath = filePath
         self.blobSHA = blobSHA
         self.artifactSHA256 = artifactSHA256
+        self.artifactID = artifactID
         self.methodSummary = methodSummary
         self.archivePath = archivePath
         self.archiveSourceIndex = archiveSourceIndex
@@ -155,12 +157,16 @@ public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
         case .archiveEntry:
             requiredFieldsValid = archivePresent && archiveSourceIndex != nil && artifactSHA256 != nil
         case .machoSlice:
-            requiredFieldsValid = sliceIndex != nil && artifactSHA256 != nil && (pathPresent || (archivePresent && archiveSourceIndex != nil))
+            requiredFieldsValid = sliceIndex != nil && artifactSHA256 != nil && (pathPresent || (archivePresent && archiveSourceIndex != nil) || artifactID != nil)
         case .syntheticArtifact, .testArtifact, .targetObservation, .restoreArtifact:
             requiredFieldsValid = artifactSHA256 != nil && summaryPresent
         }
+        let artifactIDValid = artifactID.map { value in
+            guard let uuid = UUID(uuidString: value) else { return false }
+            return uuid.uuidString.lowercased() == value
+        } ?? true
         let numbers = [archiveSourceIndex, sliceIndex, recordIndex, byteOffset, byteLength].compactMap { $0 }
-        return requiredFieldsValid && uriHasScheme &&
+        return requiredFieldsValid && artifactIDValid && uriHasScheme &&
             bounded(uri, 2048) && bounded(filePath, 1024) && bounded(methodSummary, 2048) &&
             bounded(archivePath, 1024) &&
             hex(sourceCommit, count: 40) && hex(blobSHA, count: 40) && hex(artifactSHA256, count: 64) &&
@@ -171,7 +177,7 @@ public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
     }
 
     public var totalUTF8Bytes: Int {
-        [uri, sourceCommit, filePath, blobSHA, artifactSHA256, methodSummary, archivePath]
+        [uri, sourceCommit, filePath, blobSHA, artifactSHA256, artifactID, methodSummary, archivePath]
             .compactMap { $0 }.reduce(0) { $0 + $1.utf8.count }
     }
 
@@ -225,7 +231,7 @@ public struct EvidenceRecord: Codable, Hashable, Sendable {
 
     public func hasValidGradeTypePairing() -> Bool {
         switch (grade, evidenceType) {
-        case (.e0, .sourceDoc), (.e1, .sourceCode),
+        case (.e0, .sourceDoc), (.e0, .staticAnalysis), (.e1, .sourceCode),
              (.e2, .sourceCode), (.e2, .staticAnalysis),
              (.e3, .syntheticTest), (.e4, .targetObservation), (.e5, .restoreTest):
             return true

@@ -34,7 +34,7 @@ public struct ReportReference: Sendable, Equatable, Codable {
     }
 
     public var isStructurallyValid: Bool {
-        envelopeSchemaVersion == ReportEnvelope.currentSchemaVersion &&
+        (1...ReportEnvelope.currentSchemaVersion).contains(envelopeSchemaVersion) &&
         reportSchemaVersion == 1 &&
         envelopeByteCount > 0 && envelopeByteCount <= 64 * 1024 &&
         payloadByteCount > 0 && payloadByteCount <= 8 * 1024 * 1024 &&
@@ -48,7 +48,7 @@ public struct ReportReference: Sendable, Equatable, Codable {
 }
 
 public struct ReportEnvelope: Sendable, Equatable, Codable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public let envelopeSchemaVersion: Int
     public let reportID: UUID
@@ -64,6 +64,7 @@ public struct ReportEnvelope: Sendable, Equatable, Codable {
     public let inspectorVersion: String
     public let rulesetVersion: String
     public let createdAtMilliseconds: Int64
+    public let evidenceObservedAtMilliseconds: Int64?
     public let contentType: String
 
     public init(
@@ -79,9 +80,10 @@ public struct ReportEnvelope: Sendable, Equatable, Codable {
         payloadSHA256: String,
         inspectorVersion: String,
         rulesetVersion: String,
+        evidenceObservedAtMilliseconds: Int64? = nil,
         createdAtMilliseconds: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
-        self.envelopeSchemaVersion = Self.currentSchemaVersion
+        self.envelopeSchemaVersion = evidenceObservedAtMilliseconds == nil ? 1 : Self.currentSchemaVersion
         self.reportID = reportID
         self.materialID = materialID
         self.batchID = batchID
@@ -95,11 +97,13 @@ public struct ReportEnvelope: Sendable, Equatable, Codable {
         self.inspectorVersion = inspectorVersion
         self.rulesetVersion = rulesetVersion
         self.createdAtMilliseconds = createdAtMilliseconds
+        self.evidenceObservedAtMilliseconds = evidenceObservedAtMilliseconds
         self.contentType = "application/vnd.wqhd.inspection-report+json"
     }
 
     public var isStructurallyValid: Bool {
-        envelopeSchemaVersion == Self.currentSchemaVersion &&
+        (envelopeSchemaVersion == 1 || envelopeSchemaVersion == 2) &&
+        (envelopeSchemaVersion == 1 ? evidenceObservedAtMilliseconds == nil : (evidenceObservedAtMilliseconds.map { $0 >= 0 && $0 <= createdAtMilliseconds } ?? false)) &&
         sourceByteCount > 0 && payloadByteCount > 0 &&
         ReportReference.isDigest(sourceSHA256) &&
         ReportReference.isDigest(payloadSHA256) &&
@@ -119,22 +123,35 @@ public struct InspectionExecutionResult: Equatable {
     public let inspectionStatus: InspectionStatus
     public let reportProductionState: InspectionReportProductionState
     public let report: InspectionReport?
+    public let evidenceObservedAtMilliseconds: Int64?
 
     public init(
         inspectionStatus: InspectionStatus,
         reportProductionState: InspectionReportProductionState,
-        report: InspectionReport?
+        report: InspectionReport?,
+        evidenceObservedAtMilliseconds: Int64? = nil
     ) {
         self.inspectionStatus = inspectionStatus
         self.reportProductionState = reportProductionState
         self.report = report
+        self.evidenceObservedAtMilliseconds = evidenceObservedAtMilliseconds
     }
 
     public var isConsistent: Bool {
+        let timestampValid = evidenceObservedAtMilliseconds.map { $0 >= 0 } ?? true
         switch reportProductionState {
-        case .produced: return report != nil
-        case .notRequested, .notProduced: return report == nil
+        case .produced: return report != nil && timestampValid
+        case .notRequested, .notProduced: return report == nil && evidenceObservedAtMilliseconds == nil
         }
+    }
+}
+
+public struct VerifiedInspectionReport {
+    public let report: InspectionReport
+    public let envelope: ReportEnvelope
+    public let reference: ReportReference
+    public init(report: InspectionReport, envelope: ReportEnvelope, reference: ReportReference) {
+        self.report = report; self.envelope = envelope; self.reference = reference
     }
 }
 
@@ -237,7 +254,8 @@ public final class ReportStore: @unchecked Sendable {
         sourceSHA256: String,
         sourceByteCount: Int64,
         inspectorVersion: String = "static-inspector-v1",
-        rulesetVersion: String = "default-v1"
+        rulesetVersion: String = "default-v1",
+        evidenceObservedAtMilliseconds: Int64? = nil
     ) throws -> ReportReference {
         guard sourceByteCount > 0, report.byteCount == sourceByteCount,
               ReportReference.isDigest(sourceSHA256) else {
@@ -257,7 +275,8 @@ public final class ReportStore: @unchecked Sendable {
             sourceSHA256: sourceSHA256, sourceByteCount: sourceByteCount,
             reportSchemaVersion: report.schemaVersion, payloadByteCount: Int64(payload.count),
             payloadSHA256: payloadDigest, inspectorVersion: inspectorVersion,
-            rulesetVersion: rulesetVersion
+            rulesetVersion: rulesetVersion,
+            evidenceObservedAtMilliseconds: evidenceObservedAtMilliseconds
         )
         guard envelope.isStructurallyValid else { throw ReportStoreError.invalidEnvelope }
         let encoder = JSONEncoder()
@@ -337,6 +356,15 @@ public final class ReportStore: @unchecked Sendable {
     }
 
     public func read(
+        reference: ReportReference, materialID: UUID, batchID: UUID, batchGeneration: UUID,
+        stagedObjectID: UUID, sourceSHA256: String, sourceByteCount: Int64
+    ) throws -> InspectionReport {
+        try readVerified(reference: reference, materialID: materialID, batchID: batchID,
+                         batchGeneration: batchGeneration, stagedObjectID: stagedObjectID,
+                         sourceSHA256: sourceSHA256, sourceByteCount: sourceByteCount).report
+    }
+
+    public func readVerified(
         reference: ReportReference,
         materialID: UUID,
         batchID: UUID,
@@ -344,7 +372,7 @@ public final class ReportStore: @unchecked Sendable {
         stagedObjectID: UUID,
         sourceSHA256: String,
         sourceByteCount: Int64
-    ) throws -> InspectionReport {
+    ) throws -> VerifiedInspectionReport {
         guard reference.isStructurallyValid else { throw ReportStoreError.invalidReference }
         let barrier: POSIXFileLockLease
         do { barrier = try recoveryBarrier.acquire(exclusive: false) }
@@ -374,7 +402,8 @@ public final class ReportStore: @unchecked Sendable {
             }
             let envelope = try JSONDecoder().decode(ReportEnvelope.self, from: envelopeData)
             guard envelope.isStructurallyValid else { throw ReportStoreError.invalidEnvelope }
-            guard envelope.reportID == reference.reportID,
+            guard envelope.envelopeSchemaVersion == reference.envelopeSchemaVersion,
+                  envelope.reportID == reference.reportID,
                   envelope.materialID == materialID,
                   envelope.batchID == batchID,
                   envelope.batchGeneration == batchGeneration,
@@ -386,7 +415,8 @@ public final class ReportStore: @unchecked Sendable {
                   envelope.payloadSHA256 == reference.payloadSHA256 else {
                 throw ReportStoreError.identityMismatch
             }
-            return try InspectionReport.decodeValidatedJSON(payload)
+            let report = try InspectionReport.decodeValidatedJSON(payload)
+            return VerifiedInspectionReport(report: report, envelope: envelope, reference: reference)
         } catch let error as ReportStoreError {
             throw error
         } catch {
@@ -579,6 +609,19 @@ public enum ReportReadCoordinator {
             throw ReportStoreError.invalidReference
         }
         return try store.read(
+            reference: reference, materialID: material.id, batchID: material.batchID,
+            batchGeneration: batchGeneration, stagedObjectID: stagedObjectID,
+            sourceSHA256: sourceSHA256, sourceByteCount: material.byteCount
+        )
+    }
+
+    public static func readVerified(material: ImportedMaterialRecord, batchGeneration: UUID,
+                                    store: ReportStore) throws -> VerifiedInspectionReport {
+        guard material.reportPersistenceState == .persisted,
+              let reference = material.reportReference,
+              let stagedObjectID = material.stagedObjectID,
+              let sourceSHA256 = material.sha256 else { throw ReportStoreError.invalidReference }
+        return try store.readVerified(
             reference: reference, materialID: material.id, batchID: material.batchID,
             batchGeneration: batchGeneration, stagedObjectID: stagedObjectID,
             sourceSHA256: sourceSHA256, sourceByteCount: material.byteCount

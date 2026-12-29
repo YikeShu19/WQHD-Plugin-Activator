@@ -335,7 +335,8 @@ public actor ImportManager {
                         reportReference = try reportStore.publish(
                             report: report, materialID: materialID, batchID: batch.id,
                             batchGeneration: batch.generation, stagedObjectID: receipt.stagedObjectID,
-                            sourceSHA256: receipt.sha256, sourceByteCount: receipt.byteCount
+                            sourceSHA256: receipt.sha256, sourceByteCount: receipt.byteCount,
+                            evidenceObservedAtMilliseconds: normalizedExecution.evidenceObservedAtMilliseconds
                         )
                         reportPersistenceState = .persisted
                     } catch {

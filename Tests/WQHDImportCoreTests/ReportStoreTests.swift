@@ -67,6 +67,58 @@ final class ReportStoreTests: XCTestCase {
         XCTAssertEqual(decoded, makeReport())
     }
 
+    func testEnvelopeV1CompatibilityAndV2ObservationTimeValidation() throws {
+        let ids = (UUID(), UUID(), UUID(), UUID(), UUID())
+        let digest = String(repeating: "a", count: 64)
+        let legacy = ReportEnvelope(reportID: ids.0, materialID: ids.1, batchID: ids.2,
+            batchGeneration: ids.3, stagedObjectID: ids.4, sourceSHA256: digest,
+            sourceByteCount: 4, reportSchemaVersion: 1, payloadByteCount: 10,
+            payloadSHA256: digest, inspectorVersion: "legacy", rulesetVersion: "v1",
+            createdAtMilliseconds: 100)
+        XCTAssertEqual(legacy.envelopeSchemaVersion, 1)
+        XCTAssertTrue(legacy.isStructurallyValid)
+        let encoded = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(ReportEnvelope.self, from: encoded)
+        XCTAssertNil(decoded.evidenceObservedAtMilliseconds)
+        XCTAssertTrue(decoded.isStructurallyValid)
+        let validV2 = ReportEnvelope(reportID: ids.0, materialID: ids.1, batchID: ids.2,
+            batchGeneration: ids.3, stagedObjectID: ids.4, sourceSHA256: digest,
+            sourceByteCount: 4, reportSchemaVersion: 1, payloadByteCount: 10,
+            payloadSHA256: digest, inspectorVersion: "current", rulesetVersion: "v2",
+            evidenceObservedAtMilliseconds: 90, createdAtMilliseconds: 100)
+        XCTAssertEqual(validV2.envelopeSchemaVersion, 2)
+        XCTAssertTrue(validV2.isStructurallyValid)
+        let futureObservation = ReportEnvelope(reportID: ids.0, materialID: ids.1, batchID: ids.2,
+            batchGeneration: ids.3, stagedObjectID: ids.4, sourceSHA256: digest,
+            sourceByteCount: 4, reportSchemaVersion: 1, payloadByteCount: 10,
+            payloadSHA256: digest, inspectorVersion: "current", rulesetVersion: "v2",
+            evidenceObservedAtMilliseconds: 101, createdAtMilliseconds: 100)
+        XCTAssertFalse(futureObservation.isStructurallyValid)
+    }
+
+    func testVerifiedReadKeepsSourceAndPayloadDigestsDistinct() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wqhd-report-verified-read-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(root)
+        let materialID = UUID(), batchID = UUID(), generation = UUID(), stagedID = UUID()
+        let sourceDigest = String(repeating: "a", count: 64)
+        let reference = try store.publish(report: makeReport(), materialID: materialID,
+            batchID: batchID, batchGeneration: generation, stagedObjectID: stagedID,
+            sourceSHA256: sourceDigest, sourceByteCount: 4, evidenceObservedAtMilliseconds: 10)
+        let material = ImportedMaterialRecord(id: materialID, batchID: batchID, selectionIndex: 0,
+            createdAtMilliseconds: 1, safeDisplayName: "sample.dylib", declaredExtension: "dylib",
+            byteCount: 4, sha256: sourceDigest, stagedObjectID: stagedID,
+            transferStatus: .staged, inspectionStatus: .ready,
+            reportPersistenceState: .persisted, reportReference: reference)
+        let verified = try ReportReadCoordinator.readVerified(
+            material: material, batchGeneration: generation, store: store)
+        XCTAssertEqual(verified.envelope.sourceSHA256, sourceDigest)
+        XCTAssertEqual(verified.reference.payloadSHA256, verified.envelope.payloadSHA256)
+        XCTAssertEqual(verified.reference.envelopeSHA256, reference.envelopeSHA256)
+        XCTAssertNotEqual(verified.envelope.sourceSHA256, verified.envelope.payloadSHA256)
+    }
+
     func testReportStoreRejectsIdentityMismatchWithoutDeletingObject() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("wqhd-report-identity-\(UUID().uuidString)", isDirectory: true)

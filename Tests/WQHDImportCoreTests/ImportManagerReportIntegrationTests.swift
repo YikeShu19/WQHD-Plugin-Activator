@@ -142,11 +142,15 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
             rootURL: stagingStore.reportsRootURL,
             digestFactory: stagingStore.reportDigestFactory
         )
-        let report = try ReportReadCoordinator.read(
+        let verifiedReport = try ReportReadCoordinator.readVerified(
             material: persisted,
             batchGeneration: imported.batch.generation,
             store: reopenedReportStore
         )
+        let report = verifiedReport.report
+        XCTAssertNotNil(verifiedReport.envelope.evidenceObservedAtMilliseconds)
+        XCTAssertEqual(verifiedReport.envelope.sourceSHA256, persisted.sha256)
+        XCTAssertEqual(verifiedReport.reference.payloadSHA256, verifiedReport.envelope.payloadSHA256)
         XCTAssertEqual(report.fileName, "integration.dylib")
         XCTAssertEqual(report.byteCount, bytes.count)
         XCTAssertEqual(report.kind, .machO)

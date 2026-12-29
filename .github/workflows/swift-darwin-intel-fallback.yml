@@ -9,8 +9,10 @@ on:
       - "Sources/WQHDCapabilityCore/**"
       - "Tests/WQHDCapabilityCoreTests/**"
       - "Sources/WQHDImportCore/**"
+      - "Sources/WQHDImportCapabilityBridge/**"
       - "Sources/WQHDCoreByteViewPrototype/**"
       - "Tests/WQHDImportCoreTests/**"
+      - "Tests/WQHDImportCapabilityBridgeTests/**"
       - "Tests/WQHDCoreByteViewPrototypeTests/**"
       - "Package.swift"
 
