@@ -103,14 +103,48 @@ public struct AdaptationFreshnessResult: Codable, Hashable, Sendable {
     public let invalidatedDimensions: [String]
     public let retainedHistoryReadOnly: Bool
 }
+public struct AdaptationIdentityValidationInput: Sendable {
+    public let snapshot: TargetAppIdentitySnapshot
+    public let applicability: TargetAppApplicability
+    public let evidence: [EvidenceRecord]
+    public let evaluatedAt: Date
+    public init(snapshot: TargetAppIdentitySnapshot, applicability: TargetAppApplicability,
+                evidence: [EvidenceRecord], evaluatedAt: Date) {
+        self.snapshot = snapshot; self.applicability = applicability
+        self.evidence = evidence; self.evaluatedAt = evaluatedAt
+    }
+}
+public struct AdaptationPackageValidationContext: Sendable {
+    public let identity: AdaptationIdentityValidationInput?
+    public let evidenceRecords: [EvidenceRecord]?
+    public let evidenceScope: TargetScope?
+    public let evaluatedAt: Date
+    public let observedInvalidatingEvents: Set<String>
+    public init(identity: AdaptationIdentityValidationInput? = nil, evidenceRecords: [EvidenceRecord]? = nil,
+                evidenceScope: TargetScope? = nil, evaluatedAt: Date,
+                observedInvalidatingEvents: Set<String> = []) {
+        self.identity = identity; self.evidenceRecords = evidenceRecords; self.evidenceScope = evidenceScope
+        self.evaluatedAt = evaluatedAt; self.observedInvalidatingEvents = observedInvalidatingEvents
+    }
+}
 public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
     public let status: AdaptationValidationStatus
     public let issues: [AdaptationValidationIssue]
     public let trust: AdaptationTrustResult
     public let freshness: AdaptationFreshnessResult
+    public let identity: AdaptationIdentityMatchResult?
+    public let featureGraphs: [AdaptationFeatureGraphResult]
+    public let formatProfiles: [AdaptationValidationResult]
+    public let evidenceLedger: AdaptationEvidenceLedgerResult?
     public init(status: AdaptationValidationStatus, issues: [AdaptationValidationIssue],
-                trust: AdaptationTrustResult, freshness: AdaptationFreshnessResult) {
+                trust: AdaptationTrustResult, freshness: AdaptationFreshnessResult,
+                identity: AdaptationIdentityMatchResult? = nil,
+                featureGraphs: [AdaptationFeatureGraphResult] = [],
+                formatProfiles: [AdaptationValidationResult] = [],
+                evidenceLedger: AdaptationEvidenceLedgerResult? = nil) {
         self.status = status; self.issues = issues; self.trust = trust; self.freshness = freshness
+        self.identity = identity; self.featureGraphs = featureGraphs
+        self.formatProfiles = formatProfiles; self.evidenceLedger = evidenceLedger
     }
 }
 public enum AdaptationKeyRole: String, Codable, Hashable, CaseIterable, Sendable {
