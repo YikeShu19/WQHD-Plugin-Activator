@@ -1,0 +1,68 @@
+import Foundation
+import XCTest
+@testable import WQHDCapabilityCore
+
+final class AdaptationPackageHardeningTests: XCTestCase {
+    private let budget = AdaptationResourceBudget(maximumBytes: 262_144, maximumDepth: 32,
+        maximumNodes: 10_000, maximumStringBytes: 16_384, maximumArrayItems: 2_048)
+
+    private func fixture() -> Data {
+        Data("""
+        {
+          "schema_version":"1.0",
+          "manifest":{"manifest_id":"synthetic.pack","package_revision":1,"publisher_id":"synthetic.publisher","issued_at":"2026-01-01T00:00:00Z","expires_at":"2027-01-01T00:00:00Z","content_hash":"sha256:synthetic","signature":"synthetic"},
+          "target":{"target_id":"synthetic.target","platform":"iOS","bundle_id":"com.example.synthetic","distribution_channel":"APP_STORE","app_version_range":">=1.0,<2.0","app_build_range":["1"],"os_version_range":">=1.0,<2.0","os_build_allowlist":["SYNTHETIC"],"install_mode":"INDEPENDENT_APP"},
+          "features":[{"feature_id":"f.synthetic","revision":1,"title":"Synthetic","category":"UI","risk_level":"LOW","lifecycle_status":"ANALYZED","applicability":{"target_ref":"synthetic.target"},"key_group":{"completeness":"ALL_REQUIRED","partial_write_allowed":false,"keys":[{"key_id":"k1","key_path":"synthetic.key","role":"REQUIRED","value_type":"boolean","allowed_values":[true,false],"presence_semantics":"UNKNOWN","write_policy":"FORBIDDEN","evidence_refs":[]}]},"dependencies":[],"conflicts":[],"data_format":{"format_id":"fmt1","container_format":"PLIST","encoding":"BINARY","schema_version":"UNKNOWN","parser_profile_id":"synthetic-v1","round_trip_guarantee":"NOT_TESTED"},"read_timing":{"type":"COLD_LAUNCH"},"change_policy":{"mode":"READ_ONLY","user_authorization_required":true},"restore_policy":{"backup_required":true,"restore_original_absence":true,"group_atomicity":"REQUIRED","verification":"NOT_TESTED"},"evidence_refs":[]}],
+          "evidence":[]
+        }
+        """.utf8)
+    }
+
+    private func issues(_ data: Data) throws -> [AdaptationValidationIssue] {
+        let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(data)
+        return AdaptationPackageSchemaValidator().validate(envelope)
+    }
+
+    func testPackageChangePolicyMustRemainReadOnlyAndRequireUserAuthorization() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"mode\":\"READ_ONLY\"", with: "\"mode\":\"WRITE\"")
+        XCTAssertTrue(try issues(Data(text.utf8)).contains { $0.code == "WQADP-SCH-010" })
+    }
+
+    func testManifestIssuedAfterExpiryIsRejected() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"issued_at\":\"2026-01-01T00:00:00Z\"", with: "\"issued_at\":\"2028-01-01T00:00:00Z\"")
+        XCTAssertTrue(try issues(Data(text.utf8)).contains { $0.code == "WQADP-TRU-009" })
+    }
+
+    func testMalformedKeyConstraintArrayIsRejectedInsteadOfDiscarded() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"value_type\":\"boolean\"", with: "\"value_type\":\"boolean\",\"constraints\":[1]")
+        XCTAssertTrue(try issues(Data(text.utf8)).contains { $0.code == "WQADP-SCH-004" })
+    }
+
+    func testKeyEvidenceReferencesMustResolve() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"write_policy\":\"FORBIDDEN\",\"evidence_refs":[]",
+                                  with: "\"write_policy\":\"FORBIDDEN\",\"evidence_refs\":[\"missing-evidence\"]")
+        XCTAssertTrue(try issues(Data(text.utf8)).contains { $0.code == "WQADP-EVD-009" })
+    }
+
+    func testMalformedSupersedesReferenceIsRejectedInsteadOfIgnored() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"dependencies\":[],\"conflicts\":[]",
+                                  with: "\"dependencies\":[],\"conflicts\":[],\"supersedes\":[true]")
+        let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(text.utf8))
+        let semantic = AdaptationPackageSemanticDecoder().validate(envelope)
+        XCTAssertTrue(semantic.issues.contains { $0.code == "WQADP-SCH-004" })
+    }
+
+    func testOversizedFormatIntegerDoesNotTrapOrBecomeVerified() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"round_trip_guarantee\":\"NOT_TESTED\"",
+                                  with: "\"structural_constraints\":{\"maximum_length\":9223372036854775808},\"round_trip_guarantee\":\"NOT_TESTED\"")
+        let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(text.utf8))
+        let result = AdaptationPackageSemanticDecoder().validate(envelope)
+        XCTAssertEqual(result.formatProfiles.first?.status, .unknown)
+    }
+}

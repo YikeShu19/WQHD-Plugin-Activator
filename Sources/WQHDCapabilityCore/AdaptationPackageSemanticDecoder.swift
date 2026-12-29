@@ -39,23 +39,29 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                       let write = AdaptationWritePolicy(rawValue: writeRaw) else {
                     issues.append(.init(code: "WQADP-SCH-004", status: .fail, path: keyPath)); continue
                 }
+                guard let constraints = Self.optionalStringArray(object["constraints"]),
+                      let evidenceRefs = Self.optionalStringArray(object["evidence_refs"]) else {
+                    issues.append(.init(code: "WQADP-SCH-004", status: .fail, path: keyPath))
+                    continue
+                }
                 keys.append(AdaptationFeatureKeyDefinition(keyID: keyID,
                     keyPath: object["key_path"]?.stringValue, role: role, valueType: valueType,
                     allowedValues: object["allowed_values"]?.arrayValue ?? [],
-                    constraints: Self.stringArray(object["constraints"]) ?? [],
+                    constraints: constraints,
                     defaultState: object["default_state"], presenceSemantics: presence,
                     formatProfileRef: object["format_profile_ref"]?.stringValue,
-                    evidenceRefs: Self.stringArray(object["evidence_refs"]) ?? [],
+                    evidenceRefs: evidenceRefs,
                     writePolicy: write, restoreSemantics: object["restore_semantics"]?.stringValue))
             }
             guard let requires = Self.references(feature["dependencies"]),
-                  let conflicts = Self.references(feature["conflicts"]) else {
+                  let conflicts = Self.references(feature["conflicts"]),
+                  let supersedes = Self.references(feature["supersedes"]) else {
                 issues.append(.init(code: "WQADP-SCH-004", status: .fail, path: path+".dependencies/conflicts"))
                 continue
             }
             graphDefinitions.append(AdaptationFeatureGraphDefinition(featureID: id, keys: keys,
                 requires: requires, conflictsWith: conflicts,
-                supersedes: Self.references(feature["supersedes"]) ?? [],
+                supersedes: supersedes,
                 partialWriteAllowed: group["partial_write_allowed"]?.boolValue ?? false))
             guard let format = feature["data_format"]?.objectValue,
                   let formatID = format["format_id"]?.stringValue,
@@ -67,6 +73,11 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 issues.append(.init(code: "WQADP-SCH-003", status: .fail, path: path+".data_format")); continue
             }
             let constraints = format["structural_constraints"]?.objectValue ?? [:]
+            guard let semanticRules = Self.optionalStringArray(format["semantic_validation_rules"]),
+                  let formatEvidenceRefs = Self.optionalStringArray(format["evidence_refs"]) else {
+                issues.append(.init(code: "WQADP-SCH-004", status: .fail, path: path+".data_format"))
+                continue
+            }
             let profile = AdaptationDataFormatProfile(formatID: formatID, revision: 1,
                 containerFormat: container, encoding: encoding, schemaVersion: schema,
                 compressionState: format["compression"]?.stringValue ?? "UNKNOWN",
@@ -79,8 +90,8 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 unknownFieldPolicy: format["unknown_field_policy"]?.stringValue ?? "UNKNOWN",
                 truncationPolicy: format["truncation_policy"]?.stringValue ?? "UNKNOWN",
                 roundTripGuarantee: roundTrip,
-                semanticValidationRules: Self.stringArray(format["semantic_validation_rules"]) ?? [],
-                evidenceRefs: Self.stringArray(format["evidence_refs"]) ?? [])
+                semanticValidationRules: semanticRules,
+                evidenceRefs: formatEvidenceRefs)
             formats.append(AdaptationDataFormatProfileValidator().validate(profile))
         }
         let graphResult = AdaptationFeatureGraphValidator().validate(graphDefinitions)
@@ -93,10 +104,14 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
         let strings = values.compactMap(\.stringValue)
         return strings.count == values.count ? strings : nil
     }
+    private static func optionalStringArray(_ value: AdaptationJSONValue?) -> [String]? {
+        guard let value else { return [] }
+        return stringArray(value)
+    }
     private static func integer(_ value: AdaptationJSONValue?) -> Int? {
         guard case .number(let number) = value, number.isFinite,
               number.rounded(.towardZero) == number,
-              number >= Double(Int.min), number <= Double(Int.max) else { return nil }
+              number >= Double(Int.min), number < 9_223_372_036_854_775_808.0 else { return nil }
         return Int(number)
     }
     private static func references(_ value: AdaptationJSONValue?) -> [String]? {

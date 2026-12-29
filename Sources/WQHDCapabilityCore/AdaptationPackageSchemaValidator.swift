@@ -22,6 +22,12 @@ public struct AdaptationPackageSchemaValidator: Sendable {
             requireString(manifest[key], "$.manifest."+key, issue)
         }
         if !isPositiveInteger(manifest["package_revision"]) { issue("WQADP-SCH-004", "$.manifest.package_revision") }
+        if let issued = parseISO8601(manifest["issued_at"]?.stringValue),
+           let expires = parseISO8601(manifest["expires_at"]?.stringValue) {
+            if issued >= expires { issue("WQADP-TRU-009", "$.manifest.expires_at") }
+        } else {
+            issue("WQADP-SCH-004", "$.manifest.issued_at/expires_at")
+        }
         guard let target = root["target"]?.objectValue else { issue("WQADP-SCH-004", "$.target"); return sorted(issues) }
         check(target, allowed: ["target_id","platform","bundle_id","display_name","distribution_channel","app_version_range","app_build_range","os_version_range","os_build_allowlist","install_mode"],
               required: ["target_id","platform","bundle_id","distribution_channel","app_version_range","app_build_range","os_version_range","os_build_allowlist","install_mode"],
@@ -33,7 +39,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         requireStringArray(target["app_build_range"], "$.target.app_build_range", issue)
         requireStringArray(target["os_build_allowlist"], "$.target.os_build_allowlist", issue)
         guard let features = root["features"]?.arrayValue else { issue("WQADP-SCH-004", "$.features"); return sorted(issues) }
-        var featureIDs = Set<String>(), keyIDs = Set<String>(), formatIDs = Set<String>()
+        var featureIDs = Set<String>(), keyIDs = Set<String>(), keyPaths = Set<String>(), formatIDs = Set<String>()
         var referencedFormats = Set<String>()
         for (i, featureValue) in features.enumerated() {
             let path = "$.features[\(i)]"
@@ -60,7 +66,10 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 check(policy, allowed: ["mode","user_authorization_required"], required: ["mode","user_authorization_required"],
                     path: path+".change_policy", issue: issue)
                 requireString(policy["mode"], path+".change_policy.mode", issue)
-                if policy["user_authorization_required"]?.boolValue == nil { issue("WQADP-SCH-004", path+".change_policy.user_authorization_required") }
+                if policy["mode"]?.stringValue != "READ_ONLY" ||
+                    policy["user_authorization_required"]?.boolValue != true {
+                    issue("WQADP-SCH-010", path+".change_policy")
+                }
             }
             if let policy = feature["restore_policy"]?.objectValue {
                 check(policy, allowed: ["backup_required","restore_original_absence","group_atomicity","verification"],
@@ -79,6 +88,10 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 check(group, allowed: ["completeness","partial_write_allowed","keys"], required: ["completeness","partial_write_allowed","keys"],
                       path: path+".key_group", issue: issue)
                 requireString(group["completeness"], path+".key_group.completeness", issue)
+                if let completeness = group["completeness"]?.stringValue,
+                   !["ALL_REQUIRED", "ANY_REQUIRED"].contains(completeness) {
+                    issue("WQADP-SCH-009", path+".key_group.completeness")
+                }
                 if group["partial_write_allowed"]?.boolValue == nil { issue("WQADP-SCH-004", path+".key_group.partial_write_allowed") }
                 guard let keys = group["keys"]?.arrayValue else { issue("WQADP-SCH-004", path+".key_group.keys"); continue }
                 var localKeyIDs = Set<String>()
@@ -94,11 +107,19 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                        !["REQUIRED","OPTIONAL","DEPENDENCY","CONFLICT","DERIVED","OBSERVATION_ONLY"].contains(role) {
                         issue("WQADP-SCH-009", kp+".role")
                     }
-                    if let id = key["key_id"]?.stringValue { keyIDs.insert(id) }
+                    if let id = key["key_id"]?.stringValue, !keyIDs.insert(id).inserted {
+                        issue("WQADP-GRP-009", kp+".key_id")
+                    }
+                    if let keyPath = key["key_path"] {
+                        requireString(keyPath, kp+".key_path", issue)
+                        if let value = keyPath.stringValue, !value.isEmpty, !keyPaths.insert(value).inserted {
+                            issue("WQADP-GRP-009", kp+".key_path")
+                        }
+                    }
                     if let profileRef = key["format_profile_ref"]?.stringValue { referencedFormats.insert(profileRef) }
                     if let values = key["allowed_values"], values.arrayValue == nil { issue("WQADP-SCH-004", kp+".allowed_values") }
-                    if let constraints = key["constraints"], constraints.arrayValue == nil { issue("WQADP-SCH-004", kp+".constraints") }
-                    if let refs = key["evidence_refs"], refs.arrayValue == nil { issue("WQADP-SCH-004", kp+".evidence_refs") }
+                    if key["constraints"] != nil { requireStringArray(key["constraints"], kp+".constraints", issue) }
+                    if key["evidence_refs"] != nil { requireStringArray(key["evidence_refs"], kp+".evidence_refs", issue) }
                     if ["DERIVED","OBSERVATION_ONLY"].contains(key["role"]?.stringValue ?? ""),
                        key["write_policy"]?.stringValue != "FORBIDDEN" {
                         issue("WQADP-GRP-007", kp+".write_policy")
@@ -117,6 +138,12 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 }
                 if let constraints = format["structural_constraints"], constraints.objectValue == nil {
                     issue("WQADP-SCH-004", path+".data_format.structural_constraints")
+                }
+                if format["semantic_validation_rules"] != nil {
+                    requireStringArray(format["semantic_validation_rules"], path+".data_format.semantic_validation_rules", issue)
+                }
+                if format["evidence_refs"] != nil {
+                    requireStringArray(format["evidence_refs"], path+".data_format.evidence_refs", issue)
                 }
             }
         }
@@ -138,6 +165,20 @@ public struct AdaptationPackageSchemaValidator: Sendable {
             for ref in stringValues(feature["evidence_refs"]) where !evidenceIDs.contains(ref) {
                 issue("WQADP-EVD-009", "$.features[\(i)].evidence_refs."+ref)
             }
+            if let group = feature["key_group"]?.objectValue,
+               let keys = group["keys"]?.arrayValue {
+                for (j, keyValue) in keys.enumerated() {
+                    guard let key = keyValue.objectValue else { continue }
+                    for ref in stringValues(key["evidence_refs"]) where !evidenceIDs.contains(ref) {
+                        issue("WQADP-EVD-009", "$.features[\(i)].key_group.keys[\(j)].evidence_refs."+ref)
+                    }
+                }
+            }
+            if let format = feature["data_format"]?.objectValue {
+                for ref in stringValues(format["evidence_refs"]) where !evidenceIDs.contains(ref) {
+                    issue("WQADP-EVD-009", "$.features[\(i)].data_format.evidence_refs."+ref)
+                }
+            }
         }
         return sorted(issues)
     }
@@ -157,7 +198,19 @@ public struct AdaptationPackageSchemaValidator: Sendable {
     private func requireStringArray(_ value: AdaptationJSONValue?, _ path: String,
                                     _ issue: (String, String, AdaptationValidationStatus) -> Void) {
         guard let array = value?.arrayValue else { issue("WQADP-SCH-004", path, .fail); return }
-        if array.contains(where: { $0.stringValue == nil }) { issue("WQADP-SCH-004", path, .fail) }
+        if array.contains(where: {
+            guard let string = $0.stringValue else { return true }
+            return string.isEmpty || string != string.trimmingCharacters(in: .whitespacesAndNewlines) ||
+                string.utf8.count > 4096
+        }) { issue("WQADP-SCH-004", path, .fail) }
+    }
+    private func parseISO8601(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: value) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: value)
     }
     private func isPositiveInteger(_ value: AdaptationJSONValue?) -> Bool {
         guard case .number(let n) = value else { return false }
