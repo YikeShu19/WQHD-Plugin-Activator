@@ -67,6 +67,10 @@ public struct AdaptationPackageValidator: Sendable {
             status = .fail
         } else if trust.status == .quarantined {
             status = .quarantined
+        } else if issues.contains(where: { $0.code == "WQADP-EVD-004" }) {
+            status = .blocked
+        } else if issues.contains(where: { $0.code == "WQADP-EVD-002" }) {
+            status = .unknown
         } else if freshness.state == .stale {
             status = .blocked
         } else if trust.status != .pass || freshness.state != .current ||

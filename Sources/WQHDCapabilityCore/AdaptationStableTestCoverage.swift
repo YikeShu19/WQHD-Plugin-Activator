@@ -78,7 +78,7 @@ ADP-FMT-007|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTes
 ADP-FMT-008|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-009|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsDuplicateObjectKeys
 ADP-FMT-010|V06|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDataFormatProfileUnknownsRemainUnknown
-ADP-FMT-011|V06|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testFailedRoundTripIsFailNotUnknown
+ADP-FMT-011|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsMalformedJSONAndNonObjectRoot
 ADP-FMT-012|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-013|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-014|V06|单元、契约/集成|NOT_ASSERTED|
@@ -90,7 +90,7 @@ ADP-FMT-019|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-020|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-021|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-022|V06|单元、契约/集成|NOT_ASSERTED|
-ADP-FMT-023|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-023|V06|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDataFormatProfileUnknownsRemainUnknown
 ADP-FMT-024|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-025|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-026|V06|单元、契约/集成|NOT_ASSERTED|
@@ -150,7 +150,7 @@ ADP-LC-025|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-LC-026|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-LC-027|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-LC-028|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-LC-017|V08/V09|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testFreshnessOnlyInvalidatesMatchingScope
+ADP-LC-029|V08/V09|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testFreshnessOnlyInvalidatesMatchingScope
 ADP-LC-030|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RST-001|V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RST-002|V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
@@ -243,7 +243,7 @@ ADP-UNK-009|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPack
 ADP-UNK-010|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-011|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-012|V02|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownSchemaAndUnknownFieldsFailClosed
-ADP-UNK-013|V01/V00|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsMalformedJSONAndNonObjectRoot
+ADP-UNK-013|V01/V00|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-014|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-015|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
 ADP-UNK-016|V00/V12|契约/集成、系统模拟|NOT_ASSERTED|

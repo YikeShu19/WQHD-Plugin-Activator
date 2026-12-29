@@ -148,6 +148,7 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         let report = AdaptationPackageValidator().validate(try parsed(Data(text.utf8)),
             trustSnapshot: trusted(), scopeID: "scope-a", context: context)
         XCTAssertTrue(report.issues.contains { $0.code == "WQADP-EVD-002" })
+        XCTAssertEqual(report.status, .unknown)
     }
     func testSemanticDecoderRunsFeatureAndFormatValidators() throws {
         let result = AdaptationPackageSemanticDecoder().validate(try parsed())
