@@ -175,7 +175,9 @@ final class MaterialSetAnalysisCoordinatorTests: XCTestCase {
         let markdown = try InspectionReportExporter.renderMarkdown(result)
         XCTAssertTrue(markdown.contains("覆盖完整：是"))
         XCTAssertTrue(markdown.contains("路径来源：displayNameOnly"))
-        XCTAssertTrue(markdown.contains("unsafe\\|name.dylib"))
+        XCTAssertTrue(markdown.contains("unsafe"))
+        XCTAssertTrue(markdown.contains("name.dylib"))
+        XCTAssertFalse(markdown.contains("unsafe|name.dylib"))
         XCTAssertLessThanOrEqual(markdown.utf8.count, InspectionReportExporter.maximumMaterialSetMarkdownBytes)
     }
     func testOneUnreadableReportDoesNotDiscardOtherMaterials() throws {

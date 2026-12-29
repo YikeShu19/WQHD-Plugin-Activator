@@ -17,6 +17,7 @@ public enum MaterialSetAnalysisCoverageState: String, Codable, Sendable {
     case reportReferenceMissing
     case reportReadFailed
     case reportIdentityOrDigestFailed
+    case analysisResourceLimitExceeded
 }
 
 public struct MaterialSetAnalysisItem: Codable, Equatable {
@@ -210,6 +211,8 @@ public enum MaterialSetAnalysisCoordinator {
         }
         var items: [MaterialSetAnalysisItem] = []
         var files: [PluginMaterialFile] = []
+        var aggregateReportBytes = 0
+        var reportBudgetExhausted = false
         for material in ordered {
             if material.transferStatus != .staged {
                 let state: MaterialSetAnalysisCoverageState =
@@ -234,10 +237,29 @@ public enum MaterialSetAnalysisCoordinator {
                 items.append(MaterialSetAnalysisItem(material: material, state: .reportReferenceMissing))
                 continue
             }
+            if reportBudgetExhausted {
+                items.append(MaterialSetAnalysisItem(
+                    material: material, state: .analysisResourceLimitExceeded,
+                    reportErrorCode: "material_set_report_budget_exceeded"
+                ))
+                continue
+            }
             do {
                 let report = try ReportReadCoordinator.read(
                     material: material, batchGeneration: generation, store: reportStore
                 )
+                let encodedReport = try InspectionReportExporter.encodeJSON(report)
+                let total = aggregateReportBytes.addingReportingOverflow(encodedReport.count)
+                guard !total.overflow,
+                      total.partialValue <= PluginMaterialSetAnalysis.maximumAggregateReportBytes else {
+                    reportBudgetExhausted = true
+                    items.append(MaterialSetAnalysisItem(
+                        material: material, state: .analysisResourceLimitExceeded,
+                        reportErrorCode: "material_set_report_budget_exceeded"
+                    ))
+                    continue
+                }
+                aggregateReportBytes = total.partialValue
                 files.append(PluginMaterialFile(
                     id: material.id.uuidString.lowercased(),
                     logicalPath: material.safeDisplayName,
