@@ -143,7 +143,7 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
             store: reportStore
         )
         XCTAssertEqual(report.fileName, "integration.dylib")
-        XCTAssertEqual(report.byteCount, Int64(bytes.count))
+        XCTAssertEqual(report.byteCount, bytes.count)
         XCTAssertEqual(report.kind, .machO)
 
         let analysis = try MaterialSetAnalysisCoordinator.analyzeCurrentBatch(
@@ -229,7 +229,7 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
         XCTAssertEqual(persisted.transferStatus, .staged)
         XCTAssertEqual(persisted.inspectionStatus, .ready)
         XCTAssertEqual(persisted.reportPersistenceState, .persistenceFailed)
-        XCTAssertEqual(reopened.loadSnapshot().batches.first?.status, .completedWithIssues)
+        XCTAssertEqual(try reopened.loadSnapshot().batches.first?.status, .completedWithIssues)
         XCTAssertEqual(
             try stagingStore.withReadOnlyData(objectID: try XCTUnwrap(persisted.stagedObjectID)) { $0 },
             bytes
