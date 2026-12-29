@@ -137,10 +137,15 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
         XCTAssertEqual(persisted.reportPersistenceState, .persisted)
         XCTAssertEqual(persisted.reportReference, material.reportReference)
 
+        // Reopen the report store to verify the persisted envelope survives a process-style restart.
+        let reopenedReportStore = try ReportStore(
+            rootURL: stagingStore.reportsRootURL,
+            digestFactory: stagingStore.reportDigestFactory
+        )
         let report = try ReportReadCoordinator.read(
             material: persisted,
             batchGeneration: imported.batch.generation,
-            store: reportStore
+            store: reopenedReportStore
         )
         XCTAssertEqual(report.fileName, "integration.dylib")
         XCTAssertEqual(report.byteCount, bytes.count)
@@ -149,7 +154,7 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
         let analysis = try MaterialSetAnalysisCoordinator.analyzeCurrentBatch(
             batchID: imported.batch.id,
             repository: reopenedRepository,
-            reportStore: reportStore
+            reportStore: reopenedReportStore
         )
         XCTAssertEqual(analysis.coverage.includedReportCount, 1)
         XCTAssertTrue(analysis.coverage.isComplete)
@@ -158,7 +163,7 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
         let encoded = try InspectionReportExporter.encodeJSON(analysis)
         XCTAssertEqual(try MaterialSetAnalysisResult.decodeValidatedJSON(encoded), analysis)
         let markdown = try InspectionReportExporter.renderMarkdown(analysis)
-        XCTAssertTrue(markdown.contains("integration.dylib"))
+        XCTAssertTrue(markdown.contains("integration\\\\.dylib"))
 
         let removal = try await manager.removeMaterial(id: material.id)
         XCTAssertEqual(removal.objectDisposition, .deleted)
