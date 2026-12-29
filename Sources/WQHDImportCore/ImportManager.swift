@@ -10,9 +10,27 @@ struct ImportFailureClassification: Equatable {
 public protocol StagedMaterialInspector: Sendable {
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String) throws -> InspectionStatus
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String, cancellationCheck: @escaping @Sendable () -> Bool) throws -> InspectionStatus
+    func inspectExecution(
+        objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String,
+        cancellationCheck: @escaping @Sendable () -> Bool
+    ) throws -> InspectionExecutionResult
 }
 
 public extension StagedMaterialInspector {
+    /// Compatibility path for inspectors that do not emit a structured report.
+    func inspectExecution(
+        objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String,
+        cancellationCheck: @escaping @Sendable () -> Bool
+    ) throws -> InspectionExecutionResult {
+        let status = try inspect(
+            objectID: objectID, fileName: fileName, expectedByteCount: expectedByteCount,
+            expectedSHA256: expectedSHA256, cancellationCheck: cancellationCheck
+        )
+        return InspectionExecutionResult(
+            inspectionStatus: status, reportProductionState: .notRequested, report: nil
+        )
+    }
+
     /// Compatibility path for inspectors without mid-operation cancellation support.
     func inspect(objectID: UUID, fileName: String, expectedByteCount: Int64, expectedSHA256: String, cancellationCheck: @escaping @Sendable () -> Bool) throws -> InspectionStatus {
         if cancellationCheck() { throw StagingStoreError.cancelled }
@@ -38,6 +56,7 @@ public actor ImportManager {
     private let stagingStore: LocalStagingStore
     private let repository: any InventoryRepository
     private let inspector: any StagedMaterialInspector
+    private let reportStore: ReportStore?
     private var cancellations: [UUID: ImportCancellation] = [:]
     private var hasCompletedStagingRecovery = false
 
@@ -45,12 +64,14 @@ public actor ImportManager {
         sourceAdapter: any DocumentSourceAdapter,
         stagingStore: LocalStagingStore,
         repository: any InventoryRepository,
-        inspector: any StagedMaterialInspector
+        inspector: any StagedMaterialInspector,
+        reportStore: ReportStore? = nil
     ) {
         self.sourceAdapter = sourceAdapter
         self.stagingStore = stagingStore
         self.repository = repository
         self.inspector = inspector
+        self.reportStore = reportStore ?? (try? ReportStore(rootURL: stagingStore.reportsRootURL))
     }
 
     public func cancel(batchID: UUID) {
@@ -255,9 +276,9 @@ public actor ImportManager {
                     throw StagingStoreError.cancelled
                 }
 
-                let inspection: InspectionStatus
+                let execution: InspectionExecutionResult
                 do {
-                    inspection = try inspector.inspect(
+                    execution = try inspector.inspectExecution(
                         objectID: receipt.stagedObjectID,
                         fileName: SafeDisplayName.normalize(selection.displayName),
                         expectedByteCount: receipt.byteCount,
@@ -275,12 +296,39 @@ public actor ImportManager {
                         unreferencedStagedObjectID = nil
                         throw StagingStoreError.cancelled
                     }
-                    inspection = .failed
                     pendingIssue = Self.inspectionIssue(
-                        for: error,
-                        batchID: batch.id,
-                        materialID: materialID
+                        for: error, batchID: batch.id, materialID: materialID
                     )
+                    execution = InspectionExecutionResult(
+                        inspectionStatus: .failed, reportProductionState: .notProduced, report: nil
+                    )
+                }
+                let inspection = execution.inspectionStatus
+                var reportPersistenceState: ReportPersistenceState = .notRequested
+                var reportReference: ReportReference?
+                var reportTransaction: ReportImportTransaction?
+                if execution.reportProductionState == .notProduced {
+                    reportPersistenceState = .notProduced
+                } else if execution.reportProductionState == .produced, let report = execution.report {
+                    reportPersistenceState = .pending
+                    do {
+                        guard let reportStore else { throw ReportStoreError.unavailable }
+                        reportTransaction = try reportStore.beginImportTransaction()
+                        reportReference = try reportStore.publish(
+                            report: report, materialID: materialID, batchID: batch.id,
+                            batchGeneration: batch.generation, stagedObjectID: receipt.stagedObjectID,
+                            sourceSHA256: receipt.sha256, sourceByteCount: receipt.byteCount
+                        )
+                        reportPersistenceState = .persisted
+                    } catch {
+                        reportReference = nil
+                        reportPersistenceState = .persistenceFailed
+                        pendingIssue = Self.reportPersistenceIssue(batchID: batch.id, materialID: materialID)
+                        reportTransaction?.release()
+                        reportTransaction = nil
+                    }
+                } else if execution.report != nil {
+                    reportPersistenceState = .notProduced
                 }
 
                 let material = ImportedMaterialRecord(
@@ -295,7 +343,9 @@ public actor ImportManager {
                     sha256: receipt.sha256,
                     stagedObjectID: receipt.stagedObjectID,
                     transferStatus: .staged,
-                    inspectionStatus: inspection
+                    inspectionStatus: inspection,
+                    reportPersistenceState: reportPersistenceState,
+                    reportReference: reportReference
                 )
 
                 // Cancellation and manifest reference publication are serialized by
@@ -315,6 +365,8 @@ public actor ImportManager {
                     throw StagingStoreError.cancelled
                 }
 
+                reportTransaction?.release()
+                reportTransaction = nil
                 unreferencedStagedObjectID = nil
                 progress?(ImportProgressEvent(batchID: batch.id, materialID: materialID, selectionIndex: index, status: .staged, completedBytes: receipt.byteCount, expectedBytes: selection.reportedSize))
             } catch InventoryRepositoryError.cancellationRequested {
@@ -437,7 +489,7 @@ public actor ImportManager {
                 let persistedMaterials = try repository.loadSnapshot().materials.filter { $0.batchID == batch.id }
                 batch.status = ImportBatchStateDeriver.derive(
                     requestedItemCount: selections.count,
-                    outcomes: persistedMaterials.sorted { $0.selectionIndex < $1.selectionIndex }.map { MaterialOutcome(transfer: $0.transferStatus, inspection: $0.inspectionStatus) },
+                    outcomes: persistedMaterials.sorted { $0.selectionIndex < $1.selectionIndex }.map { MaterialOutcome(transfer: $0.transferStatus, inspection: $0.inspectionStatus, reportPersistenceState: $0.reportPersistenceState) },
                     isCancelled: false,
                     isImporting: false
                 )
@@ -510,8 +562,7 @@ public actor ImportManager {
         } catch {
             let firstError = error
             // A manifest replacement can succeed even when the caller observes an error
-            // at the return boundary. Read back before retrying so a committed Material
-            // and its REPORT Issue are never submitted a second time.
+            // at the return boundary. Read back before retrying to avoid duplicate writes.
             do {
                 let snapshot = try repository.loadSnapshot()
                 if let existing = snapshot.materials.first(where: { $0.id == material.id }) {
@@ -591,7 +642,19 @@ public actor ImportManager {
         )
         // Set the gate only after the complete recovery pass returns successfully.
         // If a removal or repository read fails, the next import retries the idempotent pass.
+        if let reportStore {
+            _ = try ReportRecoveryCoordinator.recover(store: reportStore, repository: repository)
+        }
         hasCompletedStagingRecovery = true
+    }
+
+    private static func reportPersistenceIssue(batchID: UUID, materialID: UUID) -> ImportIssueRecord {
+        ImportIssueRecord(
+            batchID: batchID, materialID: materialID,
+            code: "report_persistence_failed", stage: "REPORT",
+            message: "静态检查已完成，但报告附件保存失败；材料导入结果已保留。",
+            retryable: false
+        )
     }
 
     private static func inspectionIssue(

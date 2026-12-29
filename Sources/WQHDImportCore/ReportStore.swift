@@ -315,7 +315,9 @@ public final class ReportStore: @unchecked Sendable {
                 if errno == EEXIST { throw ReportStoreError.objectAlreadyExists }
                 throw ReportStoreError.unavailable
             }
-            try validateDirectory(final)
+            _ = try POSIXDirectoryHandle(
+                parentDirectoryHandle: objectsDirectoryHandle, childName: name
+            )
             return reference
         } catch let error as ReportStoreError {
             throw error
@@ -401,6 +403,7 @@ public final class ReportStore: @unchecked Sendable {
         do { rootLease = try rootLock.acquire(exclusive: true) }
         catch { throw ReportStoreError.unavailable }
         defer { rootLease.release() }
+        try validateRootPathIdentity()
         try validateDirectory(temporaryURL)
         try validateDirectory(objectsURL)
         var partialCount = 0
@@ -414,6 +417,7 @@ public final class ReportStore: @unchecked Sendable {
             try fileManager.removeItem(at: url)
             partialCount += 1
         }
+        try validateRootPathIdentity()
         for url in try fileManager.contentsOfDirectory(at: objectsURL, includingPropertiesForKeys: nil) {
             let name = url.lastPathComponent
             guard let id = UUID(uuidString: name), id.uuidString.lowercased() == name,
@@ -501,6 +505,21 @@ public final class ReportStore: @unchecked Sendable {
         }
         guard result.count == Int(metadata.st_size) else { throw ReportStoreError.corruptObject }
         return result
+    }
+
+    private func validateRootPathIdentity() throws {
+        var held = stat()
+        guard fstat(directoryHandle.descriptor, &held) == 0 else {
+            throw ReportStoreError.unavailable
+        }
+        var named = stat()
+        let result = rootURL.path.withCString { lstat($0, &named) }
+        guard result == 0,
+              (named.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              named.st_dev == held.st_dev,
+              named.st_ino == held.st_ino else {
+            throw ReportStoreError.unsafeFilesystemObject
+        }
     }
 
     private func validateDirectory(_ url: URL) throws {
