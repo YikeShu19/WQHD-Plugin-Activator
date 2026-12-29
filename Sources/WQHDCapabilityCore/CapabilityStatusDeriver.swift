@@ -19,6 +19,11 @@ public struct CapabilityStatusDeriver: Sendable {
         guard request.evidence.count <= 128,
               request.evidence.reduce(0, { $0 + $1.sourceLocator.totalUTF8Bytes }) <= 65_536,
               request.observedInvalidatingEvents.count <= 64,
+              request.observedInvalidatingEvents.allSatisfy({
+                  !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                  $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) &&
+                  $0.utf8.count <= 128
+              }),
               request.conditions.count <= 32,
               request.conditions.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 512 }) else {
             return decision(.pending, ["ASSESSMENT_RESOURCE_BUDGET_EXCEEDED"])

@@ -254,7 +254,13 @@ public struct EvidenceRecord: Codable, Hashable, Sendable {
     public func isUsable(at date: Date, observedInvalidatingEvents: Set<String> = []) -> Bool {
         let identifierValid = !evidenceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && evidenceID.utf8.count <= 128
         let reviewerValid = !reviewer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && reviewer.utf8.count <= 128
-        let eventsValid = invalidatingEvents.count <= 32 && invalidatingEvents.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 128 }
+        let eventsValid = invalidatingEvents.count <= 32 &&
+            Set(invalidatingEvents).count == invalidatingEvents.count &&
+            invalidatingEvents.allSatisfy {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) &&
+                $0.utf8.count <= 128
+            }
         let limitationsValid = limitations.count <= 32 && limitations.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 512 }
         return identifierValid && reviewerValid && eventsValid && limitationsValid &&
             sourceLocator.isValid && hasValidGradeTypePairing() && hasCompatibleSourceKind() &&
@@ -289,7 +295,9 @@ public struct HardConstraintRecord: Codable, Hashable, Sendable {
 
     public var isStructurallyValid: Bool {
         !constraintID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        constraintID.utf8.count <= 128 &&
         !evidenceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        evidenceID.utf8.count <= 128 &&
         !rationale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         rationale.utf8.count <= 1024
     }

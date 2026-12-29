@@ -165,6 +165,23 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         XCTAssertEqual(assess([record], hardConstraint: constraint).capabilityStatus, .pending)
     }
 
+    func testInvalidatingEventIdentifiersMustBeCanonicalAndUnique() {
+        let padded = evidence("padded-event", grade: .e4, invalidatingEvents: [" app-build-changed "])
+        let duplicate = evidence("duplicate-event", grade: .e4,
+                                 invalidatingEvents: ["app-build-changed", "app-build-changed"])
+        XCTAssertEqual(assess([padded]).capabilityStatus, .pending)
+        XCTAssertEqual(assess([duplicate]).capabilityStatus, .pending)
+    }
+
+    func testHardConstraintIdentifiersAreBounded() {
+        let record = evidence("constraint", grade: .e2)
+        let constraint = HardConstraintRecord(
+            constraintID: String(repeating: "x", count: 129), evidenceID: record.evidenceID,
+            kind: .platformRestriction, rationale: "Synthetic restriction", scope: record.scope
+        )
+        XCTAssertEqual(assess([record], hardConstraint: constraint).capabilityStatus, .pending)
+    }
+
     func testAssessmentEvidenceCountBudgetIsEnforced() {
         let records = (0..<129).map { evidence("e\($0)", grade: .e2) }
         XCTAssertEqual(assess(records).reasonCodes, ["ASSESSMENT_RESOURCE_BUDGET_EXCEEDED"])
