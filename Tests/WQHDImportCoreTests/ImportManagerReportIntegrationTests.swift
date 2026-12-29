@@ -163,7 +163,8 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
         let encoded = try InspectionReportExporter.encodeJSON(analysis)
         XCTAssertEqual(try MaterialSetAnalysisResult.decodeValidatedJSON(encoded), analysis)
         let markdown = try InspectionReportExporter.renderMarkdown(analysis)
-        XCTAssertTrue(markdown.contains("integration\\\\.dylib"))
+        XCTAssertTrue(markdown.contains("# WQHD材料集分析与覆盖报告"))
+        XCTAssertTrue(markdown.contains("# WQHD离线静态分析报告"))
 
         let removal = try await manager.removeMaterial(id: material.id)
         XCTAssertEqual(removal.objectDisposition, .deleted)
@@ -171,7 +172,7 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
         let current = try MaterialSetAnalysisCoordinator.analyzeCurrentBatch(
             batchID: imported.batch.id,
             repository: reopenedRepository,
-            reportStore: reportStore
+            reportStore: reopenedReportStore
         )
         XCTAssertTrue(current.analysis.files.isEmpty)
         XCTAssertEqual(current.coverage.missingMaterialCount, 1)
@@ -179,7 +180,7 @@ final class ImportManagerReportIntegrationTests: XCTestCase {
         let historical = try MaterialSetAnalysisCoordinator.analyzeHistoricalBatch(
             batchID: imported.batch.id,
             repository: reopenedRepository,
-            reportStore: reportStore
+            reportStore: reopenedReportStore
         )
         XCTAssertEqual(historical.scope, .historicalTerminalSnapshot)
         XCTAssertEqual(historical.analysis.files.count, 1)
