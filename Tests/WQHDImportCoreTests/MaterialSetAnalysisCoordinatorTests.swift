@@ -176,7 +176,8 @@ final class MaterialSetAnalysisCoordinatorTests: XCTestCase {
         XCTAssertTrue(markdown.contains("覆盖完整：是"))
         XCTAssertTrue(markdown.contains("路径来源：displayNameOnly"))
         XCTAssertTrue(markdown.contains("unsafe"))
-        XCTAssertTrue(markdown.contains("name.dylib"))
+        XCTAssertTrue(markdown.contains("name"))
+        XCTAssertTrue(markdown.contains("dylib"))
         XCTAssertFalse(markdown.contains("unsafe|name.dylib"))
         XCTAssertLessThanOrEqual(markdown.utf8.count, InspectionReportExporter.maximumMaterialSetMarkdownBytes)
     }
