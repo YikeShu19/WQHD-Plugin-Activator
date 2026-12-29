@@ -102,7 +102,7 @@ public struct AdaptationDataFormatProfileValidator: Sendable {
             issues.append(.init(code: "WQADP-FMT-006", status: .unknown, path: profile.formatID))
         }
         if profile.roundTripGuarantee == "FAILED" {
-            issues.append(.init(code: "WQADP-FMT-011", status: .fail, path: profile.formatID))
+            issues.append(.init(code: "WQADP-FMT-010", status: .fail, path: profile.formatID))
         } else if profile.roundTripGuarantee != "VERIFIED" {
             issues.append(.init(code: "WQADP-FMT-010", status: .unknown, path: profile.formatID))
         }

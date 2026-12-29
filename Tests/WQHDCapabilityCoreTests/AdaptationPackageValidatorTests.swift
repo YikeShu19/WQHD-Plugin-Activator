@@ -150,6 +150,26 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         XCTAssertTrue(report.issues.contains { $0.code == "WQADP-EVD-002" })
         XCTAssertEqual(report.status, .unknown)
     }
+    func testPackageEvidenceTargetMustMatchItsBackingRecordScope() throws {
+        let text = String(decoding: json(), as: UTF8.self)
+            .replacingOccurrences(of: "\"evidence\":[]",
+                                  with: "\"evidence\":[{\"evidence_id\":\"e1\",\"evidence_type\":\"SYNTHETIC_TEST\",\"grade\":\"E3\",\"result\":\"PASS\",\"target_id\":\"synthetic.target\"}]")
+        let scope = TargetScope(targetID: "other.target", platform: .known("iOS"),
+            bundleID: .known("com.example.other"), appVersion: .known("1.2.0"),
+            appBuild: .known("120"), osVersion: .known("26.1"), osBuild: .known("SYNTHETIC"),
+            distributionChannel: .appStore, installationMode: .standaloneOfficialApp, architecture: .arm64)
+        let record = EvidenceRecord(evidenceID: "e1", evidenceType: .syntheticTest, grade: .e3,
+            result: .pass, scope: scope,
+            sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact,
+                artifactSHA256: String(repeating: "a", count: 64), methodSummary: "synthetic fixture"),
+            observedAt: Date(timeIntervalSince1970: 1), reviewer: "fixture")
+        let context = AdaptationPackageValidationContext(evidenceRecords: [record], evidenceScope: scope,
+            evaluatedAt: Date(timeIntervalSince1970: 10))
+        let report = AdaptationPackageValidator().validate(try parsed(Data(text.utf8)),
+            trustSnapshot: trusted(), scopeID: "scope-a", context: context)
+        XCTAssertTrue(report.issues.contains { $0.code == "WQADP-EVD-004" })
+        XCTAssertEqual(report.status, .blocked)
+    }
     func testSemanticDecoderRunsFeatureAndFormatValidators() throws {
         let result = AdaptationPackageSemanticDecoder().validate(try parsed())
         XCTAssertEqual(result.featureGraphs.count, 1)

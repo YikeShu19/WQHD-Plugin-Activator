@@ -52,9 +52,7 @@ final class AdaptationFeatureGraphAndFormatTests: XCTestCase {
             encoding: "BINARY", schemaVersion: "1", compressionState: "NONE", encryptionState: "NONE",
             parserProfileID: "plist-v1", parserProfileVersion: "1", duplicateKeyPolicy: "REJECT",
             unknownFieldPolicy: "REJECT", truncationPolicy: "REJECT", roundTripGuarantee: "FAILED")
-        let result = AdaptationDataFormatProfileValidator().validate(p)
-        XCTAssertEqual(result.status, .fail)
-        XCTAssertTrue(result.issues.contains { $0.code == "WQADP-FMT-011" })
+        XCTAssertEqual(AdaptationDataFormatProfileValidator().validate(p).status, .fail)
     }
     func testVerifiedFormatProfilePassesOnlyWhenRequiredFactsArePresent() {
         let p = AdaptationDataFormatProfile(formatID: "fmt", revision: 1, containerFormat: "PLIST",

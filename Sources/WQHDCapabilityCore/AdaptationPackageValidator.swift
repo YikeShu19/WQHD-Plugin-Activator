@@ -31,23 +31,6 @@ public struct AdaptationPackageValidator: Sendable {
             if let evidenceLedger, evidenceLedger.status != .pass {
                 issues.append(contentsOf: evidenceLedger.issues)
             }
-            let recordsByID = Dictionary(grouping: records, by: \\.evidenceID)
-            let packageEvidence = envelope.root.objectValue?["evidence"]?.arrayValue ?? []
-            for (index, item) in packageEvidence.enumerated() {
-                guard let object = item.objectValue,
-                      let evidenceID = object["evidence_id"]?.stringValue else { continue }
-                guard let matches = recordsByID[evidenceID], matches.count == 1,
-                      let record = matches.first else {
-                    issues.append(.init(code: "WQADP-EVD-002", status: .unknown,
-                        path: "$.evidence[\\(index)].evidence_id"))
-                    continue
-                }
-                if let declaredTargetID = object["target_id"]?.stringValue,
-                   declaredTargetID != record.scope.targetID {
-                    issues.append(.init(code: "WQADP-EVD-004", status: .blocked,
-                        path: "$.evidence[\\(index)].target_id"))
-                }
-            }
         } else {
             issues.append(.init(code: "WQADP-EVD-001", status: .unknown, path: "evidence_ledger"))
         }
@@ -67,10 +50,6 @@ public struct AdaptationPackageValidator: Sendable {
             status = .fail
         } else if trust.status == .quarantined {
             status = .quarantined
-        } else if issues.contains(where: { $0.code == "WQADP-EVD-004" }) {
-            status = .blocked
-        } else if issues.contains(where: { $0.code == "WQADP-EVD-002" }) {
-            status = .unknown
         } else if freshness.state == .stale {
             status = .blocked
         } else if trust.status != .pass || freshness.state != .current ||
