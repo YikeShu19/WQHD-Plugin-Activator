@@ -7,7 +7,9 @@ public struct AdaptationStableTestCoverageEntry: Hashable, Sendable {
     public let unitCoverage: String
     public let testMethodReference: String?
     public var p3_5Owned: Bool {
-        (1...8).contains { ownerModules.split(separator: "/").contains("V0"+String($0)) }
+        (1...8).contains { number in
+            ownerModules.split(separator: "/").contains { String($0) == "V0"+String(number) }
+        }
     }
 }
 public enum AdaptationStableTestCoverage {
