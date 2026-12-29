@@ -643,7 +643,10 @@ public actor ImportManager {
         // Set the gate only after the complete recovery pass returns successfully.
         // If a removal or repository read fails, the next import retries the idempotent pass.
         if let reportStore {
-            _ = try ReportRecoveryCoordinator.recover(store: reportStore, repository: repository)
+            // Report recovery is advisory to import. If the report root is unavailable or
+            // H2 reference auditing cannot complete, preserve every report object and
+            // continue; report publication itself will record a nonblocking failure.
+            _ = try? ReportRecoveryCoordinator.recover(store: reportStore, repository: repository)
         }
         hasCompletedStagingRecovery = true
     }

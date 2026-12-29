@@ -456,7 +456,13 @@ public final class ReportStore: @unchecked Sendable {
         while offset < data.count {
             let written = data.withUnsafeBytes { buffer -> Int in
                 guard let base = buffer.baseAddress else { return -1 }
-                return write(descriptor, base.advanced(by: offset), data.count - offset)
+                #if canImport(Darwin)
+                return Darwin.write(descriptor, base.advanced(by: offset), data.count - offset)
+                #elseif canImport(Glibc)
+                return Glibc.write(descriptor, base.advanced(by: offset), data.count - offset)
+                #else
+                return -1
+                #endif
             }
             if written < 0 && errno == EINTR { continue }
             guard written > 0 else { throw ReportStoreError.unavailable }

@@ -69,6 +69,39 @@ final class ReportStoreTests: XCTestCase {
         XCTAssertEqual(try store.recoverOrphans { Set([reference.reportID]) }.removedOrphanCount, 0)
     }
 
+    func testReportStoreRejectsSymlinkPayloadWithoutFollowingTarget() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wqhd-report-symlink-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try makeStore(root)
+        let materialID = UUID()
+        let batchID = UUID()
+        let generation = UUID()
+        let objectID = UUID()
+        let digest = String(repeating: "e", count: 64)
+        let reference = try store.publish(
+            report: makeReport(), materialID: materialID, batchID: batchID,
+            batchGeneration: generation, stagedObjectID: objectID,
+            sourceSHA256: digest, sourceByteCount: 4
+        )
+        let outside = root.appendingPathComponent("outside.json")
+        try Data("must not be followed".utf8).write(to: outside)
+        let payload = root.appendingPathComponent("reports/objects")
+            .appendingPathComponent(reference.reportID.uuidString.lowercased())
+            .appendingPathComponent("payload.json")
+        try FileManager.default.removeItem(at: payload)
+        try FileManager.default.createSymbolicLink(at: payload, withDestinationURL: outside)
+
+        XCTAssertThrowsError(try store.read(
+            reference: reference, materialID: materialID, batchID: batchID,
+            batchGeneration: generation, stagedObjectID: objectID,
+            sourceSHA256: digest, sourceByteCount: 4
+        )) { error in
+            XCTAssertEqual(error as? ReportStoreError, .unsafeFilesystemObject)
+        }
+        XCTAssertEqual(try Data(contentsOf: outside), Data("must not be followed".utf8))
+    }
+
     func testTerminalSummaryRetainsH2ReportReferenceAfterCurrentMaterialDeletion() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("wqhd-report-h2-\(UUID().uuidString)", isDirectory: true)

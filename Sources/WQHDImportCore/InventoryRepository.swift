@@ -1372,6 +1372,10 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             guard material.reportReference == nil else {
                 throw InventoryRepositoryError.invalidMaterialRecord
             }
+            if material.reportPersistenceState == .notProduced,
+               material.inspectionStatus == .ready {
+                throw InventoryRepositoryError.invalidMaterialRecord
+            }
             if material.reportPersistenceState == .persistenceFailed {
                 guard material.transferStatus == .staged,
                       material.inspectionStatus == .ready || material.inspectionStatus == .unsupported else {
