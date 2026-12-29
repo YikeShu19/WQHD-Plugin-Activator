@@ -493,7 +493,13 @@ public final class ReportStore: @unchecked Sendable {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
             let count = buffer.withUnsafeMutableBytes { bytes in
-                read(descriptor, bytes.baseAddress, bytes.count)
+                #if canImport(Darwin)
+                return Darwin.read(descriptor, bytes.baseAddress, bytes.count)
+                #elseif canImport(Glibc)
+                return Glibc.read(descriptor, bytes.baseAddress, bytes.count)
+                #else
+                return -1
+                #endif
             }
             if count == 0 { break }
             if count < 0 {
