@@ -19,10 +19,11 @@ public enum ScopeValue: Codable, Hashable, Sendable {
     }
 }
 
-public enum DistributionChannel: String, Codable, Sendable {
+public enum DistributionChannel: String, Codable, Hashable, CaseIterable, Sendable {
     case appStore = "APP_STORE"
     case enterprise = "ENTERPRISE"
     case testFlight = "TEST_FLIGHT"
+    case sideloaded = "SIDELOADED"
     case unknown = "UNKNOWN"
 }
 
@@ -32,7 +33,7 @@ public enum InstallationMode: String, Codable, Sendable {
     case unknown = "UNKNOWN"
 }
 
-public enum TargetArchitecture: String, Codable, Sendable {
+public enum TargetArchitecture: String, Codable, Hashable, CaseIterable, Sendable {
     case arm64
     case arm64e
     case x86_64
@@ -50,8 +51,10 @@ public struct TargetScope: Codable, Hashable, Sendable {
     public let distributionChannel: DistributionChannel
     public let installationMode: InstallationMode
     public let architecture: TargetArchitecture
+    public let identitySnapshotID: String?
+    public let identityRevision: Int?
 
-    public init(targetID: String, platform: ScopeValue, bundleID: ScopeValue, appVersion: ScopeValue, appBuild: ScopeValue, osVersion: ScopeValue, osBuild: ScopeValue, distributionChannel: DistributionChannel, installationMode: InstallationMode, architecture: TargetArchitecture) {
+    public init(targetID: String, platform: ScopeValue, bundleID: ScopeValue, appVersion: ScopeValue, appBuild: ScopeValue, osVersion: ScopeValue, osBuild: ScopeValue, distributionChannel: DistributionChannel, installationMode: InstallationMode, architecture: TargetArchitecture, identitySnapshotID: String? = nil, identityRevision: Int? = nil) {
         self.targetID = targetID
         self.platform = platform
         self.bundleID = bundleID
@@ -62,6 +65,8 @@ public struct TargetScope: Codable, Hashable, Sendable {
         self.distributionChannel = distributionChannel
         self.installationMode = installationMode
         self.architecture = architecture
+        self.identitySnapshotID = identitySnapshotID
+        self.identityRevision = identityRevision
     }
 
     public var isComplete: Bool {
