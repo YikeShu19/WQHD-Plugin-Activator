@@ -135,6 +135,20 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         XCTAssertTrue(report.issues.contains { $0.code == "WQADP-ID-008" })
         XCTAssertTrue(report.issues.contains { $0.code == "WQADP-EVD-001" })
     }
+    func testPackageEvidenceMustBindToSuppliedEvidenceLedger() throws {
+        let text = String(decoding: json(), as: UTF8.self)
+            .replacingOccurrences(of: "\"evidence\":[]",
+                                  with: "\"evidence\":[{\"evidence_id\":\"missing-evidence\",\"evidence_type\":\"SYNTHETIC_TEST\",\"grade\":\"E3\",\"result\":\"PASS\",\"target_id\":\"synthetic.target\"}]")
+        let scope = TargetScope(targetID: "synthetic.target", platform: .known("iOS"),
+            bundleID: .known("com.example.synthetic"), appVersion: .known("1.2.0"),
+            appBuild: .known("120"), osVersion: .known("26.1"), osBuild: .known("SYNTHETIC"),
+            distributionChannel: .appStore, installationMode: .standaloneOfficialApp, architecture: .arm64)
+        let context = AdaptationPackageValidationContext(evidenceRecords: [], evidenceScope: scope,
+            evaluatedAt: Date(timeIntervalSince1970: 10))
+        let report = AdaptationPackageValidator().validate(try parsed(Data(text.utf8)),
+            trustSnapshot: trusted(), scopeID: "scope-a", context: context)
+        XCTAssertTrue(report.issues.contains { $0.code == "WQADP-EVD-002" })
+    }
     func testSemanticDecoderRunsFeatureAndFormatValidators() throws {
         let result = AdaptationPackageSemanticDecoder().validate(try parsed())
         XCTAssertEqual(result.featureGraphs.count, 1)
