@@ -15,7 +15,7 @@ final class AdaptationIdentityAndEvidenceTests: XCTestCase {
             osBuild: .known("SYNTHETIC"), distributionChannel: .appStore,
             installationMode: .standaloneOfficialApp, architecture: .arm64)
         let record = EvidenceRecord(evidenceID: "e1", evidenceType: .syntheticTest, grade: .e3,
-            result: .pass, scope: other, sourceReference: "synthetic://fixture",
+            result: .pass, scope: other, sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, artifactSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", methodSummary: "synthetic fixture"),
             observedAt: Date(timeIntervalSince1970: 1), reviewer: "fixture")
         let result = AdaptationEvidenceLedgerValidator().validate([record], expectedScope: expected,
             evaluatedAt: Date(timeIntervalSince1970: 10))
@@ -25,7 +25,7 @@ final class AdaptationIdentityAndEvidenceTests: XCTestCase {
     func testEvidenceLedgerKeepsSyntheticEvidenceAtItsDeclaredGrade() {
         let s = scope()
         let record = EvidenceRecord(evidenceID: "e1", evidenceType: .syntheticTest, grade: .e3,
-            result: .pass, scope: s, sourceReference: "synthetic://fixture",
+            result: .pass, scope: s, sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, artifactSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", methodSummary: "synthetic fixture"),
             observedAt: Date(timeIntervalSince1970: 1), reviewer: "fixture")
         let result = AdaptationEvidenceLedgerValidator().validate([record], expectedScope: s,
             evaluatedAt: Date(timeIntervalSince1970: 10))
@@ -36,10 +36,10 @@ final class AdaptationIdentityAndEvidenceTests: XCTestCase {
     func testDuplicateEvidenceIDsAreRejected() {
         let s = scope()
         let a = EvidenceRecord(evidenceID: "e1", evidenceType: .syntheticTest, grade: .e3,
-            result: .pass, scope: s, sourceReference: "synthetic://a",
+            result: .pass, scope: s, sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, artifactSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", methodSummary: "synthetic fixture a"),
             observedAt: Date(timeIntervalSince1970: 1), reviewer: "fixture")
         let b = EvidenceRecord(evidenceID: "e1", evidenceType: .syntheticTest, grade: .e3,
-            result: .pass, scope: s, sourceReference: "synthetic://b",
+            result: .pass, scope: s, sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, artifactSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", methodSummary: "synthetic fixture b"),
             observedAt: Date(timeIntervalSince1970: 1), reviewer: "fixture")
         XCTAssertEqual(AdaptationEvidenceLedgerValidator().validate([a,b], expectedScope: s,
             evaluatedAt: Date(timeIntervalSince1970: 10)).status, .fail)
@@ -47,7 +47,7 @@ final class AdaptationIdentityAndEvidenceTests: XCTestCase {
     func testInvalidatingEventMakesEvidenceUnknown() {
         let s = scope()
         let record = EvidenceRecord(evidenceID: "e1", evidenceType: .syntheticTest, grade: .e3,
-            result: .pass, scope: s, sourceReference: "synthetic://fixture",
+            result: .pass, scope: s, sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, artifactSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", methodSummary: "synthetic fixture"),
             observedAt: Date(timeIntervalSince1970: 1), invalidatingEvents: ["os-build-change"], reviewer: "fixture")
         let result = AdaptationEvidenceLedgerValidator().validate([record], expectedScope: s,
             evaluatedAt: Date(timeIntervalSince1970: 10), observedInvalidatingEvents: ["os-build-change"])
