@@ -6,6 +6,8 @@ on:
       - work/p2-mvp1-import
     paths:
       - ".github/workflows/swift-darwin-intel-fallback.yml"
+      - "Sources/WQHDCapabilityCore/**"
+      - "Tests/WQHDCapabilityCoreTests/**"
       - "Sources/WQHDImportCore/**"
       - "Sources/WQHDCoreByteViewPrototype/**"
       - "Tests/WQHDImportCoreTests/**"
