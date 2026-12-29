@@ -82,7 +82,7 @@ ADP-FMT-011|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTes
 ADP-FMT-012|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-013|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-014|V06|单元、契约/集成|NOT_ASSERTED|
-ADP-FMT-015|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-015|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageHardeningTests.testOversizedFormatIntegerDoesNotTrapOrBecomeVerified
 ADP-FMT-016|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-017|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-018|V06|单元、契约/集成|NOT_ASSERTED|
@@ -177,7 +177,7 @@ ADP-RMT-004|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-005|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-006|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-007|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-RMT-008|V01|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-008|V01|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testRejectsInvalidUTF8AndBOM
 ADP-RMT-009|V02|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-010|V02/V03|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testUnknownSchemaAndUnknownFieldsFailClosed
 ADP-RMT-011|V02/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
@@ -194,7 +194,7 @@ ADP-RMT-021|V03|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPack
 ADP-RMT-022|V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-023|V03|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testTrustDimensionsAreIndependent
 ADP-RMT-024|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-RMT-025|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-025|V03/V08|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageHardeningTests.testManifestIssuedAfterExpiryIsRejected
 ADP-RMT-026|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-027|V03/V08|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-028|V03/V09/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
