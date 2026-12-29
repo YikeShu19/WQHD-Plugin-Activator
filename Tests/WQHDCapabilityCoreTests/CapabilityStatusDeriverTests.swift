@@ -37,7 +37,7 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         case .e4: sourceKind = .targetObservation
         case .e5: sourceKind = .restoreArtifact
         }
-        EvidenceRecord(evidenceID: id, evidenceType: type ?? pair(grade), grade: grade, result: result,
+        return EvidenceRecord(evidenceID: id, evidenceType: type ?? pair(grade), grade: grade,
                        scope: scope ?? self.scope(),
                        sourceLocator: EvidenceSourceLocator(kind: sourceKind, uri: source ?? "synthetic://\(id)"),
                        observedAt: observedAt ?? now.addingTimeInterval(-60), expiresAt: expiresAt,
