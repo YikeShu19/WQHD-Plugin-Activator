@@ -1,6 +1,19 @@
 import Foundation
 
-extension AdaptationJSONValue: Hashable {}
+extension AdaptationJSONValue: Hashable {
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .object(let values):
+            hasher.combine(0)
+            for key in values.keys.sorted() { hasher.combine(key); hasher.combine(values[key]) }
+        case .array(let values): hasher.combine(1); values.forEach { hasher.combine($0) }
+        case .string(let value): hasher.combine(2); hasher.combine(value)
+        case .number(let value): hasher.combine(3); hasher.combine(value)
+        case .bool(let value): hasher.combine(4); hasher.combine(value)
+        case .null: hasher.combine(5)
+        }
+    }
+}
 
 public struct AdaptationFeatureGraphDefinition: Codable, Hashable, Sendable {
     public let featureID: String
