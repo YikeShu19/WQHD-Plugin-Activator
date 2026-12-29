@@ -143,8 +143,9 @@ public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
             return value.count == count && value.allSatisfy { $0.isHexDigit }
         }
         let hasLocator = uri != nil || (sourceCommit != nil && filePath != nil) || artifactSHA256 != nil || archivePath != nil
+        let uriHasScheme = uri.map { URLComponents(string: $0)?.scheme != nil } ?? true
         let numbers = [archiveSourceIndex, sliceIndex, recordIndex, byteOffset, byteLength].compactMap { $0 }
-        return hasLocator &&
+        return hasLocator && uriHasScheme &&
             bounded(uri, 2048) && bounded(filePath, 1024) && bounded(methodSummary, 2048) &&
             bounded(archivePath, 1024) &&
             hex(sourceCommit, count: 40) && hex(blobSHA, count: 40) && hex(artifactSHA256, count: 64) &&
@@ -209,11 +210,29 @@ public struct EvidenceRecord: Codable, Hashable, Sendable {
 
     public func hasValidGradeTypePairing() -> Bool {
         switch (grade, evidenceType) {
-        case (.e0, .sourceDoc), (.e1, .sourceCode), (.e2, .staticAnalysis),
+        case (.e0, .sourceDoc), (.e1, .sourceCode),
+             (.e2, .sourceCode), (.e2, .staticAnalysis),
              (.e3, .syntheticTest), (.e4, .targetObservation), (.e5, .restoreTest):
             return true
         default:
             return false
+        }
+    }
+
+    public func hasCompatibleSourceKind() -> Bool {
+        switch evidenceType {
+        case .sourceDoc:
+            return sourceLocator.kind == .sourceDocument || sourceLocator.kind == .archiveEntry
+        case .sourceCode:
+            return sourceLocator.kind == .sourceCode
+        case .staticAnalysis:
+            return sourceLocator.kind == .sourceCode || sourceLocator.kind == .archiveEntry || sourceLocator.kind == .machoSlice
+        case .syntheticTest:
+            return sourceLocator.kind == .syntheticArtifact || sourceLocator.kind == .testArtifact
+        case .targetObservation:
+            return sourceLocator.kind == .targetObservation
+        case .restoreTest:
+            return sourceLocator.kind == .restoreArtifact
         }
     }
 
@@ -223,7 +242,7 @@ public struct EvidenceRecord: Codable, Hashable, Sendable {
         let eventsValid = invalidatingEvents.count <= 32 && invalidatingEvents.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 128 }
         let limitationsValid = limitations.count <= 32 && limitations.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 512 }
         return identifierValid && reviewerValid && eventsValid && limitationsValid &&
-            sourceLocator.isValid && hasValidGradeTypePairing() &&
+            sourceLocator.isValid && hasValidGradeTypePairing() && hasCompatibleSourceKind() &&
             observedAt <= date && (expiresAt.map { $0 > observedAt && $0 > date } ?? true) &&
             Set(invalidatingEvents).isDisjoint(with: observedInvalidatingEvents) &&
             result != .unknown && result != .notApplicable

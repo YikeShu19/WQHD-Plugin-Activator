@@ -28,9 +28,18 @@ final class CapabilityStatusDeriverTests: XCTestCase {
                           scope: TargetScope? = nil, source: String? = nil,
                           observedAt: Date? = nil, expiresAt: Date? = nil,
                           invalidatingEvents: [String] = [], type: EvidenceType? = nil) -> EvidenceRecord {
+        let sourceKind: EvidenceSourceKind
+        switch grade {
+        case .e0: sourceKind = .sourceDocument
+        case .e1: sourceKind = .sourceCode
+        case .e2: sourceKind = .sourceCode
+        case .e3: sourceKind = .syntheticArtifact
+        case .e4: sourceKind = .targetObservation
+        case .e5: sourceKind = .restoreArtifact
+        }
         EvidenceRecord(evidenceID: id, evidenceType: type ?? pair(grade), grade: grade, result: result,
                        scope: scope ?? self.scope(),
-                       sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, uri: source ?? "synthetic://\(id)"),
+                       sourceLocator: EvidenceSourceLocator(kind: sourceKind, uri: source ?? "synthetic://\(id)"),
                        observedAt: observedAt ?? now.addingTimeInterval(-60), expiresAt: expiresAt,
                        invalidatingEvents: invalidatingEvents, reviewer: "synthetic-reviewer")
     }
@@ -110,6 +119,17 @@ final class CapabilityStatusDeriverTests: XCTestCase {
         let long = String(repeating: "x", count: 5000)
         let locator = EvidenceSourceLocator(kind: .syntheticArtifact, uri: "synthetic://ok", methodSummary: long)
         XCTAssertFalse(locator.isValid)
+    }
+    func testAssessmentEvidenceCountBudgetIsEnforced() {
+        let records = (0..<129).map { evidence("e\($0)", grade: .e2) }
+        XCTAssertEqual(assess(records).reasonCodes, ["ASSESSMENT_RESOURCE_BUDGET_EXCEEDED"])
+    }
+    func testSourceKindMustMatchEvidenceType() {
+        let record = EvidenceRecord(evidenceID: "wrong-kind", evidenceType: .targetObservation, grade: .e4,
+                    result: .pass, scope: scope(),
+                    sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, uri: "synthetic://wrong-kind"),
+                    observedAt: now.addingTimeInterval(-1), reviewer: "reviewer")
+        XCTAssertEqual(assess([record]).reasonCodes, ["EVIDENCE_SOURCE_KIND_MISMATCH"])
     }
     func testDecisionIsDeterministicAndIDsSorted() {
         let a = [evidence("z", grade: .e2), evidence("a", grade: .e2)]

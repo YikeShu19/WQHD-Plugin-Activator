@@ -16,6 +16,13 @@ public struct CapabilityStatusDeriver: Sendable {
         }
         guard request.scope.isComplete else { return decision(.pending, ["TARGET_SCOPE_INCOMPLETE"]) }
         guard !request.evidence.isEmpty else { return decision(.pending, ["EVIDENCE_MISSING"]) }
+        guard request.evidence.count <= 128,
+              request.evidence.reduce(0, { $0 + $1.sourceLocator.totalUTF8Bytes }) <= 65_536,
+              request.observedInvalidatingEvents.count <= 64,
+              request.conditions.count <= 32,
+              request.conditions.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 512 }) else {
+            return decision(.pending, ["ASSESSMENT_RESOURCE_BUDGET_EXCEEDED"])
+        }
         guard request.evidence.allSatisfy({ $0.scope == request.scope }) else {
             return decision(.pending, ["EVIDENCE_SCOPE_MISMATCH"])
         }
@@ -24,6 +31,9 @@ public struct CapabilityStatusDeriver: Sendable {
         }
         guard request.evidence.allSatisfy({ $0.hasValidGradeTypePairing() }) else {
             return decision(.pending, ["EVIDENCE_GRADE_TYPE_MISMATCH"])
+        }
+        guard request.evidence.allSatisfy({ $0.hasCompatibleSourceKind() }) else {
+            return decision(.pending, ["EVIDENCE_SOURCE_KIND_MISMATCH"])
         }
         guard request.evidence.allSatisfy({ $0.isUsable(at: evaluatedAt, observedInvalidatingEvents: request.observedInvalidatingEvents) }) else {
             return decision(.pending, ["EVIDENCE_UNUSABLE_EXPIRED_INVALIDATED_OR_MALFORMED"])
