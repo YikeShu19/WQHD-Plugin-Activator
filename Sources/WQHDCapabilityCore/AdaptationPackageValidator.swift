@@ -14,6 +14,7 @@ public struct AdaptationPackageValidator: Sendable {
         var identity: AdaptationIdentityMatchResult?
         var evidenceLedger: AdaptationEvidenceLedgerResult?
         var packageIdentityBindingFailed = false
+        var packageIdentityBindingUnknown = false
         var issues = schemaIssues + semantic.issues + trust.issues
         issues += semantic.featureGraphs.flatMap(\.issues)
         issues += semantic.formatProfiles.flatMap(\.issues)
@@ -37,19 +38,25 @@ public struct AdaptationPackageValidator: Sendable {
                 case "LIVE_CONTAINER_GUEST":
                     routeMatches = input.snapshot.executionContext.route == .liveContainerGuest &&
                         input.applicability.allowedRoutes.contains(.liveContainerGuest)
+                case "UNKNOWN":
+                    routeMatches = true
                 default:
                     routeMatches = false
                 }
-                let matches = targetID == input.snapshot.targetID &&
+                let channelMatches = channel == "UNKNOWN" ||
+                    (channel == input.snapshot.distributionChannel.rawValue &&
+                     input.applicability.allowedChannels.contains(input.snapshot.distributionChannel))
+                let identityFieldsMatch = targetID == input.snapshot.targetID &&
                     targetID == input.applicability.targetID &&
                     platform == input.snapshot.platform && platform == input.applicability.platform &&
-                    bundleID == input.snapshot.bundleID && bundleID == input.applicability.bundleID &&
-                    channel == input.snapshot.distributionChannel.rawValue &&
-                    input.applicability.allowedChannels.contains(input.snapshot.distributionChannel) &&
-                    routeMatches
-                if !matches {
+                    bundleID == input.snapshot.bundleID && bundleID == input.applicability.bundleID
+                if !identityFieldsMatch || !channelMatches || !routeMatches {
                     packageIdentityBindingFailed = true
                     issues.append(.init(code: "WQADP-ID-010", status: .fail, path: "$.target"))
+                } else if channel == "UNKNOWN" || installMode == "UNKNOWN" {
+                    packageIdentityBindingUnknown = true
+                    issues.append(.init(code: "WQADP-ID-008", status: .unknown,
+                        path: "$.target.distribution_channel/install_mode"))
                 }
             }
         } else {
@@ -100,7 +107,7 @@ public struct AdaptationPackageValidator: Sendable {
             status = .quarantined
         } else if issues.contains(where: { $0.code == "WQADP-EVD-004" }) {
             status = .blocked
-        } else if issues.contains(where: { $0.code == "WQADP-EVD-002" }) {
+        } else if issues.contains(where: { $0.code == "WQADP-EVD-002" }) || packageIdentityBindingUnknown {
             status = .unknown
         } else if freshness.state == .stale {
             status = .blocked
