@@ -124,6 +124,8 @@ private final class SHA256DigestSession: DigestSession {
 #endif
 
 public final class LocalStagingStore: @unchecked Sendable {
+    /// Sibling directory reserved for immutable inspection-report objects.
+    public var reportsRootURL: URL { rootURL.appendingPathComponent("reports", isDirectory: true) }
     private let rootURL: URL
     private let temporaryURL: URL
     private let objectsURL: URL

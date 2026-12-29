@@ -52,6 +52,50 @@ public struct ImportedMaterialRecord: Sendable, Equatable, Codable, Identifiable
     public let stagedObjectID: UUID?
     public let transferStatus: TransferStatus
     public let inspectionStatus: InspectionStatus
+    public let reportPersistenceState: ReportPersistenceState
+    public let reportReference: ReportReference?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, batchID, selectionIndex, createdAtMilliseconds, safeDisplayName
+        case declaredExtension, reportedByteCount, byteCount, sha256, stagedObjectID
+        case transferStatus, inspectionStatus, reportPersistenceState, reportReference
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        batchID = try values.decode(UUID.self, forKey: .batchID)
+        selectionIndex = try values.decode(Int.self, forKey: .selectionIndex)
+        createdAtMilliseconds = try values.decode(Int64.self, forKey: .createdAtMilliseconds)
+        safeDisplayName = try values.decode(String.self, forKey: .safeDisplayName)
+        declaredExtension = try values.decodeIfPresent(String.self, forKey: .declaredExtension)
+        reportedByteCount = try values.decodeIfPresent(Int64.self, forKey: .reportedByteCount)
+        byteCount = try values.decode(Int64.self, forKey: .byteCount)
+        sha256 = try values.decodeIfPresent(String.self, forKey: .sha256)
+        stagedObjectID = try values.decodeIfPresent(UUID.self, forKey: .stagedObjectID)
+        transferStatus = try values.decode(TransferStatus.self, forKey: .transferStatus)
+        inspectionStatus = try values.decode(InspectionStatus.self, forKey: .inspectionStatus)
+        reportPersistenceState = try values.decodeIfPresent(ReportPersistenceState.self, forKey: .reportPersistenceState) ?? .notRequested
+        reportReference = try values.decodeIfPresent(ReportReference.self, forKey: .reportReference)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(batchID, forKey: .batchID)
+        try values.encode(selectionIndex, forKey: .selectionIndex)
+        try values.encode(createdAtMilliseconds, forKey: .createdAtMilliseconds)
+        try values.encode(safeDisplayName, forKey: .safeDisplayName)
+        try values.encodeIfPresent(declaredExtension, forKey: .declaredExtension)
+        try values.encodeIfPresent(reportedByteCount, forKey: .reportedByteCount)
+        try values.encode(byteCount, forKey: .byteCount)
+        try values.encodeIfPresent(sha256, forKey: .sha256)
+        try values.encodeIfPresent(stagedObjectID, forKey: .stagedObjectID)
+        try values.encode(transferStatus, forKey: .transferStatus)
+        try values.encode(inspectionStatus, forKey: .inspectionStatus)
+        try values.encode(reportPersistenceState, forKey: .reportPersistenceState)
+        try values.encodeIfPresent(reportReference, forKey: .reportReference)
+    }
 
     public init(
         id: UUID = UUID(),
@@ -65,7 +109,9 @@ public struct ImportedMaterialRecord: Sendable, Equatable, Codable, Identifiable
         sha256: String?,
         stagedObjectID: UUID?,
         transferStatus: TransferStatus,
-        inspectionStatus: InspectionStatus
+        inspectionStatus: InspectionStatus,
+        reportPersistenceState: ReportPersistenceState = .notRequested,
+        reportReference: ReportReference? = nil
     ) {
         self.id = id
         self.batchID = batchID
@@ -79,6 +125,8 @@ public struct ImportedMaterialRecord: Sendable, Equatable, Codable, Identifiable
         self.stagedObjectID = stagedObjectID
         self.transferStatus = transferStatus
         self.inspectionStatus = inspectionStatus
+        self.reportPersistenceState = reportPersistenceState
+        self.reportReference = reportReference
     }
 }
 
@@ -112,7 +160,7 @@ public struct ImportIssueRecord: Sendable, Equatable, Codable, Identifiable {
 
 public struct InventorySnapshot: Sendable, Equatable, Codable {
     public static let currentSchemaVersion = 2
-    public static let currentWriterProtocolEpoch = 3
+    public static let currentWriterProtocolEpoch = 4
     public let schemaVersion: Int
     public let writerProtocolEpoch: Int
     public var batches: [ImportBatchRecord]
@@ -530,7 +578,7 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
                 try Self.validate(try loadSnapshotUnlocked())
                 return
             }
-            guard initialSnapshot.writerProtocolEpoch == 1 || initialSnapshot.writerProtocolEpoch == 2 else {
+            guard initialSnapshot.writerProtocolEpoch == 1 || initialSnapshot.writerProtocolEpoch == 2 || initialSnapshot.writerProtocolEpoch == 3 else {
                 throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(initialSnapshot.writerProtocolEpoch)
             }
 
@@ -556,10 +604,10 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
                 try Self.validate(current)
                 return
             }
-            guard current.writerProtocolEpoch == 1 || current.writerProtocolEpoch == 2 else {
+            guard current.writerProtocolEpoch == 1 || current.writerProtocolEpoch == 2 || current.writerProtocolEpoch == 3 else {
                 throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(current.writerProtocolEpoch)
             }
-            try writeValidated(Self.migrateProtocolV1Snapshot(current), to: manifestURL)
+            try writeValidated(current.writerProtocolEpoch == 3 ? Self.migrateProtocolV3Snapshot(current) : Self.migrateProtocolV1Snapshot(current), to: manifestURL)
             return
         }
 
@@ -1202,6 +1250,22 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
         )
     }
 
+    /// Epoch 3 already contains immutable terminal summaries. Preserve their exact
+    /// canonical bytes and fingerprints; absent report fields decode as notRequested.
+    private static func migrateProtocolV3Snapshot(_ old: InventorySnapshot) throws -> InventorySnapshot {
+        guard old.schemaVersion == InventorySnapshot.currentSchemaVersion,
+              old.writerProtocolEpoch == 3 else {
+            throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(old.writerProtocolEpoch)
+        }
+        return InventorySnapshot(
+            schemaVersion: old.schemaVersion,
+            writerProtocolEpoch: InventorySnapshot.currentWriterProtocolEpoch,
+            batches: old.batches,
+            materials: old.materials,
+            issues: old.issues
+        )
+    }
+
     private static func migrateProtocolV1Snapshot(_ old: InventorySnapshot) throws -> InventorySnapshot {
         guard old.schemaVersion == InventorySnapshot.currentSchemaVersion,
               (old.writerProtocolEpoch == 1 || old.writerProtocolEpoch == 2) else {
@@ -1287,6 +1351,27 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             }
         } else if material.stagedObjectID != nil {
             throw InventoryRepositoryError.invalidMaterialRecord
+        }
+        switch material.reportPersistenceState {
+        case .pending:
+            throw InventoryRepositoryError.invalidMaterialRecord
+        case .persisted:
+            guard material.transferStatus == .staged,
+                  material.inspectionStatus == .ready || material.inspectionStatus == .unsupported,
+                  let reference = material.reportReference,
+                  reference.isStructurallyValid else {
+                throw InventoryRepositoryError.invalidMaterialRecord
+            }
+        case .notRequested, .notProduced, .persistenceFailed:
+            guard material.reportReference == nil else {
+                throw InventoryRepositoryError.invalidMaterialRecord
+            }
+            if material.reportPersistenceState == .persistenceFailed {
+                guard material.transferStatus == .staged,
+                      material.inspectionStatus == .ready || material.inspectionStatus == .unsupported else {
+                    throw InventoryRepositoryError.invalidMaterialRecord
+                }
+            }
         }
     }
 

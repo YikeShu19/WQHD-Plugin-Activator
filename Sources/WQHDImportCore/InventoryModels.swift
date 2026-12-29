@@ -13,6 +13,7 @@ public enum ImportBatchStatus: String, Sendable, Codable {
 }
 
 private struct TerminalBatchCanonicalSummary: Codable {
+    let summarySchemaVersion: Int
     let batchID: UUID
     let generation: UUID
     let status: ImportBatchStatus
@@ -20,6 +21,43 @@ private struct TerminalBatchCanonicalSummary: Codable {
     let cancellationRequestID: UUID?
     let materials: [ImportedMaterialRecord]
     let issues: [ImportIssueRecord]
+
+    init(
+        summarySchemaVersion: Int = 2,
+        batchID: UUID,
+        generation: UUID,
+        status: ImportBatchStatus,
+        requestedItemCount: Int,
+        cancellationRequestID: UUID?,
+        materials: [ImportedMaterialRecord],
+        issues: [ImportIssueRecord]
+    ) {
+        self.summarySchemaVersion = summarySchemaVersion
+        self.batchID = batchID
+        self.generation = generation
+        self.status = status
+        self.requestedItemCount = requestedItemCount
+        self.cancellationRequestID = cancellationRequestID
+        self.materials = materials
+        self.issues = issues
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case summarySchemaVersion, batchID, generation, status, requestedItemCount
+        case cancellationRequestID, materials, issues
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        summarySchemaVersion = try values.decodeIfPresent(Int.self, forKey: .summarySchemaVersion) ?? 1
+        batchID = try values.decode(UUID.self, forKey: .batchID)
+        generation = try values.decode(UUID.self, forKey: .generation)
+        status = try values.decode(ImportBatchStatus.self, forKey: .status)
+        requestedItemCount = try values.decode(Int.self, forKey: .requestedItemCount)
+        cancellationRequestID = try values.decodeIfPresent(UUID.self, forKey: .cancellationRequestID)
+        materials = try values.decode([ImportedMaterialRecord].self, forKey: .materials)
+        issues = try values.decode([ImportIssueRecord].self, forKey: .issues)
+    }
 }
 
 public struct TerminalBatchOutcome: Sendable, Equatable, Codable {
@@ -90,6 +128,25 @@ public struct TerminalBatchOutcome: Sendable, Equatable, Codable {
             payload.issues.map(\.id).sorted { $0.uuidString < $1.uuidString } == outcome.issueIDs
     }
 
+    /// Returns the immutable historical material snapshot only after validating its
+    /// original fingerprint and all terminal identity fields.
+    public static func validatedHistoricalMaterials(_ outcome: TerminalBatchOutcome) -> [ImportedMaterialRecord]? {
+        guard outcome.summaryFingerprint == fingerprint(outcome.canonicalSummary),
+              let payload = try? JSONDecoder().decode(
+                TerminalBatchCanonicalSummary.self, from: outcome.canonicalSummary
+              ),
+              payload.summarySchemaVersion == 1 || payload.summarySchemaVersion == 2,
+              payload.batchID == outcome.batchID,
+              payload.generation == outcome.generation,
+              payload.status == outcome.status,
+              payload.requestedItemCount == outcome.requestedItemCount,
+              payload.cancellationRequestID == outcome.cancellationRequestID,
+              payload.materials.map(\.id).sorted(by: { $0.uuidString < $1.uuidString }) == outcome.materialIDs,
+              payload.issues.map(\.id).sorted(by: { $0.uuidString < $1.uuidString }) == outcome.issueIDs
+        else { return nil }
+        return payload.materials
+    }
+
     private static func fingerprint(_ data: Data) -> String {
         var hash: UInt64 = 14_695_981_039_346_656_037
         for byte in data {
@@ -106,13 +163,23 @@ public enum CancellationRequestResult: Sendable, Equatable {
     case alreadyTerminal
 }
 
+public enum ReportPersistenceState: String, Sendable, Codable {
+    case notRequested, notProduced, pending, persisted, persistenceFailed
+}
+
 public struct MaterialOutcome: Sendable, Equatable {
     public let transfer: TransferStatus
     public let inspection: InspectionStatus
+    public let reportPersistenceState: ReportPersistenceState
 
-    public init(transfer: TransferStatus, inspection: InspectionStatus) {
+    public init(
+        transfer: TransferStatus,
+        inspection: InspectionStatus,
+        reportPersistenceState: ReportPersistenceState = .notRequested
+    ) {
         self.transfer = transfer
         self.inspection = inspection
+        self.reportPersistenceState = reportPersistenceState
     }
 }
 
@@ -140,7 +207,8 @@ public enum ImportBatchStateDeriver {
         }
 
         let allClean = outcomes.allSatisfy {
-            $0.transfer == .staged && $0.inspection == .ready
+            $0.transfer == .staged && $0.inspection == .ready &&
+            $0.reportPersistenceState != .persistenceFailed
         }
         return allClean ? .completed : .completedWithIssues
     }

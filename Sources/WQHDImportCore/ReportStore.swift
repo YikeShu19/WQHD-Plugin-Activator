@@ -1,4 +1,5 @@
 import Foundation
+import WQHDCoreByteViewPrototype
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -117,7 +118,7 @@ public enum InspectionReportProductionState: String, Sendable, Codable {
     case notRequested, notProduced, produced
 }
 
-public struct InspectionExecutionResult: Sendable, Equatable {
+public struct InspectionExecutionResult: Equatable {
     public let inspectionStatus: InspectionStatus
     public let reportProductionState: InspectionReportProductionState
     public let report: InspectionReport?
@@ -416,6 +417,26 @@ public final class ReportStore: @unchecked Sendable {
         #else
         return ""
         #endif
+    }
+}
+
+public enum ReportReadCoordinator {
+    public static func read(
+        material: ImportedMaterialRecord,
+        batchGeneration: UUID,
+        store: ReportStore
+    ) throws -> InspectionReport {
+        guard material.reportPersistenceState == .persisted,
+              let reference = material.reportReference,
+              let stagedObjectID = material.stagedObjectID,
+              let sourceSHA256 = material.sha256 else {
+            throw ReportStoreError.invalidReference
+        }
+        return try store.read(
+            reference: reference, materialID: material.id, batchID: material.batchID,
+            batchGeneration: batchGeneration, stagedObjectID: stagedObjectID,
+            sourceSHA256: sourceSHA256, sourceByteCount: material.byteCount
+        )
     }
 }
 

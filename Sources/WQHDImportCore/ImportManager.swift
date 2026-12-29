@@ -497,6 +497,21 @@ public actor ImportManager {
             try repository.commitOutcome(material, issue: issue, generation: generation)
         } catch {
             let firstError = error
+            // A manifest replacement can succeed even when the caller observes an error
+            // at the return boundary. Read back before retrying so a committed Material
+            // and its REPORT Issue are never submitted a second time.
+            do {
+                let snapshot = try repository.loadSnapshot()
+                if let existing = snapshot.materials.first(where: { $0.id == material.id }) {
+                    guard existing == material else { throw firstError }
+                    if let issue {
+                        guard snapshot.issues.contains(issue) else { throw firstError }
+                    }
+                    return
+                }
+            } catch {
+                throw firstError
+            }
             do {
                 try repository.commitOutcome(material, issue: issue, generation: generation)
             } catch {

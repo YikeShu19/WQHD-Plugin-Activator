@@ -29,6 +29,39 @@ public struct StagedObjectInspector: StagedMaterialInspector, Sendable {
         }
     }
 
+    public func inspectExecution(
+        objectID: UUID,
+        fileName: String,
+        expectedByteCount: Int64,
+        expectedSHA256: String,
+        cancellationCheck: @escaping @Sendable () -> Bool
+    ) throws -> InspectionExecutionResult {
+        do {
+            let report = try inspectReport(
+                objectID: objectID, fileName: fileName,
+                expectedByteCount: expectedByteCount, expectedSHA256: expectedSHA256,
+                cancellationCheck: cancellationCheck
+            )
+            return InspectionExecutionResult(
+                inspectionStatus: report.kind == .unknown ? .unsupported : .ready,
+                reportProductionState: .produced, report: report
+            )
+        } catch let error as StaticInspectionError {
+            switch error {
+            case .truncated:
+                return InspectionExecutionResult(inspectionStatus: .truncated, reportProductionState: .notProduced, report: nil)
+            case .malformed:
+                return InspectionExecutionResult(inspectionStatus: .malformed, reportProductionState: .notProduced, report: nil)
+            case .unsupported:
+                return InspectionExecutionResult(inspectionStatus: .unsupported, reportProductionState: .notProduced, report: nil)
+            case .inputTooLarge:
+                return InspectionExecutionResult(inspectionStatus: .failed, reportProductionState: .notProduced, report: nil)
+            case .cancelled:
+                throw StagingStoreError.cancelled
+            }
+        }
+    }
+
     public func inspect(
         objectID: UUID,
         fileName: String,
