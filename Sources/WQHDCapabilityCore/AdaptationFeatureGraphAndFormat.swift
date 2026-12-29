@@ -1,0 +1,104 @@
+import Foundation
+
+extension AdaptationJSONValue: Hashable {}
+
+public struct AdaptationFeatureGraphDefinition: Codable, Hashable, Sendable {
+    public let featureID: String
+    public let keys: [AdaptationFeatureKeyDefinition]
+    public let requires: [String]
+    public let conflictsWith: [String]
+    public let supersedes: [String]
+    public let partialWriteAllowed: Bool
+    public init(featureID: String, keys: [AdaptationFeatureKeyDefinition], requires: [String] = [],
+                conflictsWith: [String] = [], supersedes: [String] = [], partialWriteAllowed: Bool = false) {
+        self.featureID = featureID; self.keys = keys; self.requires = requires
+        self.conflictsWith = conflictsWith; self.supersedes = supersedes
+        self.partialWriteAllowed = partialWriteAllowed
+    }
+}
+public struct AdaptationFeatureGraphResult: Codable, Hashable, Sendable {
+    public let status: AdaptationValidationStatus
+    public let issues: [AdaptationValidationIssue]
+}
+public struct AdaptationFeatureGraphValidator: Sendable {
+    public init() {}
+    public func validate(_ features: [AdaptationFeatureGraphDefinition]) -> AdaptationFeatureGraphResult {
+        var issues: [AdaptationValidationIssue] = []
+        let ids = Set(features.map(\.featureID))
+        if ids.count != features.count {
+            issues.append(.init(code: "WQADP-SCH-008", status: .fail, path: "features"))
+        }
+        var keyIDs = Set<String>(), paths = Set<String>()
+        for feature in features {
+            if feature.partialWriteAllowed {
+                issues.append(.init(code: "WQADP-GRP-012", status: .fail, path: feature.featureID))
+            }
+            for key in feature.keys {
+                let duplicatePath = key.keyPath.map { !paths.insert($0).inserted } ?? false
+                if !key.isStructurallyValid || !keyIDs.insert(key.keyID).inserted || duplicatePath {
+                    issues.append(.init(code: "WQADP-GRP-009", status: .fail, path: feature.featureID+"."+key.keyID))
+                }
+                if key.role == .optional && key.presenceSemantics == .unknown {
+                    issues.append(.init(code: "WQADP-GRP-013", status: .unknown, path: feature.featureID+"."+key.keyID))
+                }
+                if (key.role == .derived || key.role == .observationOnly) && key.writePolicy != .forbidden {
+                    issues.append(.init(code: "WQADP-GRP-007", status: .fail, path: feature.featureID+"."+key.keyID))
+                }
+            }
+            for reference in feature.requires + feature.conflictsWith + feature.supersedes where !ids.contains(reference) {
+                issues.append(.init(code: "WQADP-GRP-006", status: .fail, path: feature.featureID+"."+reference))
+            }
+        }
+        if hasCycle(features, relation: { $0.requires }) {
+            issues.append(.init(code: "WQADP-GRP-004", status: .fail, path: "requires"))
+        }
+        if hasCycle(features, relation: { $0.supersedes }) {
+            issues.append(.init(code: "WQADP-GRP-015", status: .fail, path: "supersedes"))
+        }
+        issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }
+        return AdaptationFeatureGraphResult(status: issues.contains(where: { $0.status == .fail }) ? .fail :
+            (issues.isEmpty ? .pass : .unknown), issues: issues)
+    }
+    private func hasCycle(_ features: [AdaptationFeatureGraphDefinition],
+                          relation: (AdaptationFeatureGraphDefinition) -> [String]) -> Bool {
+        let map = Dictionary(features.map { ($0.featureID, $0) }, uniquingKeysWith: { first,_ in first })
+        var visiting = Set<String>(), visited = Set<String>()
+        func visit(_ id: String) -> Bool {
+            if visiting.contains(id) { return true }
+            if visited.contains(id) { return false }
+            visiting.insert(id)
+            if let feature = map[id] {
+                for next in relation(feature) where map[next] != nil {
+                    if visit(next) { return true }
+                }
+            }
+            visiting.remove(id); visited.insert(id); return false
+        }
+        return map.keys.sorted().contains(where: visit)
+    }
+}
+public struct AdaptationDataFormatProfileValidator: Sendable {
+    public init() {}
+    public func validate(_ profile: AdaptationDataFormatProfile) -> AdaptationValidationResult {
+        var issues: [AdaptationValidationIssue] = []
+        if !profile.isStructurallyValid {
+            issues.append(.init(code: "WQADP-FMT-006", status: .fail, path: profile.formatID))
+        }
+        if profile.encoding == "UNKNOWN" || profile.containerFormat == "UNKNOWN" {
+            issues.append(.init(code: "WQADP-FMT-002", status: .unknown, path: profile.formatID))
+        }
+        if profile.compressionState == "UNKNOWN" || profile.encryptionState == "UNKNOWN" {
+            issues.append(.init(code: "WQADP-FMT-009", status: .unknown, path: profile.formatID))
+        }
+        if profile.roundTripGuarantee != "VERIFIED" {
+            issues.append(.init(code: "WQADP-FMT-010", status: .unknown, path: profile.formatID))
+        }
+        issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }
+        return AdaptationValidationResult(status: issues.contains(where: { $0.status == .fail }) ? .fail :
+            (issues.isEmpty ? .pass : .unknown), issues: issues)
+    }
+}
+public struct AdaptationValidationResult: Codable, Hashable, Sendable {
+    public let status: AdaptationValidationStatus
+    public let issues: [AdaptationValidationIssue]
+}

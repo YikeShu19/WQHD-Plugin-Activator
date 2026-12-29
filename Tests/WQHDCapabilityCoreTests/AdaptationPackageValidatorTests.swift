@@ -1,0 +1,112 @@
+import Foundation
+import XCTest
+@testable import WQHDCapabilityCore
+
+final class AdaptationPackageValidatorTests: XCTestCase {
+    private let budget = AdaptationResourceBudget(maximumBytes: 262_144, maximumDepth: 32,
+        maximumNodes: 10_000, maximumStringBytes: 16_384, maximumArrayItems: 2_048)
+    private func json(_ extra: String = "") -> Data {
+        Data("""
+        {
+          "schema_version":"1.0",
+          "manifest":{"manifest_id":"synthetic.pack","package_revision":1,"publisher_id":"synthetic.publisher","issued_at":"2026-01-01T00:00:00Z","expires_at":"2027-01-01T00:00:00Z","content_hash":"sha256:synthetic","signature":"synthetic"},
+          "target":{"target_id":"synthetic.target","platform":"iOS","bundle_id":"com.example.synthetic","distribution_channel":"APP_STORE","app_version_range":">=1.0,<2.0","app_build_range":["1"],"os_version_range":">=1.0,<2.0","os_build_allowlist":["SYNTHETIC"],"install_mode":"INDEPENDENT_APP"},
+          "features":[{"feature_id":"f.synthetic","revision":1,"title":"Synthetic","category":"UI","risk_level":"LOW","lifecycle_status":"ANALYZED","applicability":{"target_ref":"synthetic.target"},"key_group":{"completeness":"ALL_REQUIRED","partial_write_allowed":false,"keys":[{"key_id":"k1","key_path":"synthetic.key","role":"REQUIRED","value_type":"boolean","allowed_values":[true,false],"presence_semantics":"UNKNOWN","write_policy":"FORBIDDEN","evidence_refs":[]}]},"dependencies":[],"conflicts":[],"data_format":{"format_id":"fmt1","container_format":"PLIST","encoding":"BINARY","schema_version":"UNKNOWN","parser_profile_id":"synthetic-v1","round_trip_guarantee":"NOT_TESTED"},"read_timing":{"type":"COLD_LAUNCH"},"change_policy":{"mode":"READ_ONLY","user_authorization_required":true},"restore_policy":{"backup_required":true,"restore_original_absence":true,"group_atomicity":"REQUIRED","verification":"NOT_TESTED"},"evidence_refs":[]}],
+          "evidence":[]
+          \(extra)
+        }
+        """.utf8)
+    }
+    private func parsed(_ data: Data? = nil) throws -> AdaptationPackageEnvelope {
+        try AdaptationPackageEnvelopeParser(budget: budget).parse(data ?? json())
+    }
+    private func trusted() -> AdaptationTrustSnapshot {
+        AdaptationTrustSnapshot(snapshotID: "synthetic-trust", signatureState: .verified,
+            publisherState: .verified, digestState: .verified, revocationState: .verified,
+            timeState: .verified, revisionState: .verified)
+    }
+    func testParsesUTF8JSONAndPreservesRawBytes() throws {
+        let data = json(); let envelope = try parsed(data)
+        XCTAssertEqual(envelope.rawBytes, data)
+        XCTAssertEqual(envelope.root.objectValue?["schema_version"]?.stringValue, "1.0")
+    }
+    func testRejectsEmptyAndOversizedInput() {
+        XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: budget).parse(Data()))
+        let small = AdaptationResourceBudget(maximumBytes: 4, maximumDepth: 4, maximumNodes: 10, maximumStringBytes: 4, maximumArrayItems: 4)
+        XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: small).parse(Data("12345".utf8)))
+    }
+    func testRejectsInvalidUTF8AndBOM() {
+        XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: budget).parse(Data([0xFF,0xFE])))
+        XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: budget).parse(Data([0xEF,0xBB,0xBF,0x7B,0x7D])))
+    }
+    func testRejectsDuplicateObjectKeys() {
+        XCTAssertThrowsError(try parsed(Data("{\"a\":1,\"a\":2}".utf8)))
+    }
+    func testRejectsMalformedJSONAndNonObjectRoot() {
+        XCTAssertThrowsError(try parsed(Data("{".utf8)))
+        XCTAssertThrowsError(try parsed(Data("[1,2]".utf8)))
+    }
+    func testRejectsDepthAndNodeBudget() {
+        let b = AdaptationResourceBudget(maximumBytes: 100, maximumDepth: 1, maximumNodes: 10, maximumStringBytes: 10, maximumArrayItems: 10)
+        XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: b).parse(Data("{\"a\":{\"b\":1}}".utf8)))
+    }
+    func testSchemaAcceptsSyntheticV1Fixture() throws {
+        XCTAssertTrue(AdaptationPackageSchemaValidator().validate(try parsed()).isEmpty)
+    }
+    func testUnknownSchemaAndUnknownFieldsFailClosed() throws {
+        let e = try parsed(Data("{\"schema_version\":\"2.0\",\"unexpected\":true}".utf8))
+        XCTAssertTrue(AdaptationPackageSchemaValidator().validate(e).contains { $0.code == "WQADP-SCH-002" })
+        XCTAssertTrue(AdaptationPackageSchemaValidator().validate(e).contains { $0.code == "WQADP-SCH-005" })
+    }
+    func testDerivedAndObservationOnlyCannotBeWritable() throws {
+        let text = String(decoding: json(), as: UTF8.self).replacingOccurrences(of: "\"REQUIRED\"", with: "\"DERIVED\"")
+            .replacingOccurrences(of: "\"FORBIDDEN\"", with: "\"ALLOWED\"")
+        let e = try parsed(Data(text.utf8))
+        XCTAssertTrue(AdaptationPackageSchemaValidator().validate(e).contains { $0.code == "WQADP-GRP-007" })
+    }
+    func testTrustUnknownNeverPasses() {
+        let result = AdaptationPackageTrustEvaluator().evaluate(AdaptationTrustSnapshot(snapshotID: "missing"))
+        XCTAssertEqual(result.status, .unknown)
+        XCTAssertFalse(result.issues.isEmpty)
+    }
+    func testTrustDimensionsAreIndependent() {
+        let s = AdaptationTrustSnapshot(snapshotID: "partial", signatureState: .verified,
+            publisherState: .verified, digestState: .verified, revocationState: .unknown,
+            timeState: .verified, revisionState: .verified)
+        XCTAssertEqual(AdaptationPackageTrustEvaluator().evaluate(s).status, .unknown)
+    }
+    func testRevocationAndInvalidSignatureQuarantine() {
+        let s = AdaptationTrustSnapshot(snapshotID: "revoked", signatureState: .invalid,
+            publisherState: .verified, digestState: .verified, revocationState: .revoked,
+            timeState: .verified, revisionState: .verified)
+        XCTAssertEqual(AdaptationPackageTrustEvaluator().evaluate(s).status, .quarantined)
+    }
+    func testFreshnessOnlyInvalidatesMatchingScope() {
+        let change = AdaptationChangeSnapshot(eventID: "event1", changedDimensions: ["os_build"], scopeID: "scope-a")
+        let engine = AdaptationFreshnessInvalidationEngine()
+        XCTAssertEqual(engine.evaluate(scopeID: "scope-b", knownDimensions: ["os_build"], changes: [change]).state, .current)
+        let result = engine.evaluate(scopeID: "scope-a", knownDimensions: ["os_build"], changes: [change])
+        XCTAssertEqual(result.state, .stale)
+        XCTAssertEqual(result.invalidatedDimensions, ["os_build"])
+        XCTAssertTrue(result.retainedHistoryReadOnly)
+    }
+    func testDuplicateInvalidationEventIsConflict() {
+        let change = AdaptationChangeSnapshot(eventID: "event1", changedDimensions: ["schema"], scopeID: "scope-a")
+        XCTAssertEqual(AdaptationFreshnessInvalidationEngine().evaluate(scopeID: "scope-a",
+            knownDimensions: ["schema"], changes: [change,change]).state, .conflict)
+    }
+    func testValidationRequiresSchemaTrustAndFreshness() throws {
+        let report = AdaptationPackageValidator().validate(try parsed(), trustSnapshot: trusted(), scopeID: "scope-a")
+        XCTAssertEqual(report.status, .pass)
+        let unknown = AdaptationPackageValidator().validate(try parsed(),
+            trustSnapshot: AdaptationTrustSnapshot(snapshotID: "unknown"), scopeID: "scope-a")
+        XCTAssertEqual(unknown.status, .unknown)
+    }
+    func testStaleReportRetainsHistoryButBlocksCurrentUse() throws {
+        let change = AdaptationChangeSnapshot(eventID: "change", changedDimensions: ["app_build"], scopeID: "scope-a")
+        let report = AdaptationPackageValidator().validate(try parsed(), trustSnapshot: trusted(),
+            scopeID: "scope-a", changes: [change])
+        XCTAssertEqual(report.status, .blocked)
+        XCTAssertTrue(report.freshness.retainedHistoryReadOnly)
+    }
+}

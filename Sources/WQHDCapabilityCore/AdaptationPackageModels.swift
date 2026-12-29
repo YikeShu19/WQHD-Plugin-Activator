@@ -1,0 +1,197 @@
+import Foundation
+
+public enum AdaptationValidationStatus: String, Codable, Hashable, Sendable {
+    case pass = "PASS", fail = "FAIL", unknown = "UNKNOWN", quarantined = "QUARANTINED", blocked = "BLOCKED"
+}
+public enum AdaptationTrustState: String, Codable, Hashable, Sendable {
+    case verified = "VERIFIED", invalid = "INVALID", unknown = "UNKNOWN", revoked = "REVOKED", expired = "EXPIRED"
+}
+public enum AdaptationFreshnessState: String, Codable, Hashable, Sendable {
+    case current = "CURRENT", stale = "STALE", unknown = "UNKNOWN", conflict = "CONFLICT"
+}
+public enum AdaptationJSONValue: Codable, Equatable, Sendable {
+    case object([String: AdaptationJSONValue]), array([AdaptationJSONValue]), string(String)
+    case number(Double), bool(Bool), null
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Double.self) { self = .number(v) }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
+        else if let v = try? c.decode([AdaptationJSONValue].self) { self = .array(v) }
+        else if let v = try? c.decode([String: AdaptationJSONValue].self) { self = .object(v) }
+        else { throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unsupported JSON value.") }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .object(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .string(let v): try c.encode(v)
+        case .number(let v): try c.encode(v)
+        case .bool(let v): try c.encode(v)
+        case .null: try c.encodeNil()
+        }
+    }
+    public var objectValue: [String: AdaptationJSONValue]? { if case .object(let v) = self { return v }; return nil }
+    public var arrayValue: [AdaptationJSONValue]? { if case .array(let v) = self { return v }; return nil }
+    public var stringValue: String? { if case .string(let v) = self { return v }; return nil }
+}
+public struct AdaptationResourceBudget: Sendable, Equatable {
+    public let maximumBytes: Int
+    public let maximumDepth: Int
+    public let maximumNodes: Int
+    public let maximumStringBytes: Int
+    public let maximumArrayItems: Int
+    public init(maximumBytes: Int, maximumDepth: Int, maximumNodes: Int, maximumStringBytes: Int, maximumArrayItems: Int) {
+        self.maximumBytes = maximumBytes; self.maximumDepth = maximumDepth
+        self.maximumNodes = maximumNodes; self.maximumStringBytes = maximumStringBytes
+        self.maximumArrayItems = maximumArrayItems
+    }
+    public var isValid: Bool { maximumBytes > 0 && maximumDepth > 0 && maximumNodes > 0 && maximumStringBytes > 0 && maximumArrayItems > 0 }
+}
+public struct AdaptationPackageEnvelope: Sendable, Equatable {
+    public let rawBytes: Data
+    public let rawSHA256: String?
+    public let root: AdaptationJSONValue
+    public let parserVersion: String
+    public init(rawBytes: Data, rawSHA256: String?, root: AdaptationJSONValue, parserVersion: String = "1") {
+        self.rawBytes = rawBytes; self.rawSHA256 = rawSHA256; self.root = root; self.parserVersion = parserVersion
+    }
+}
+public struct AdaptationValidationIssue: Codable, Hashable, Sendable {
+    public let code: String
+    public let status: AdaptationValidationStatus
+    public let path: String
+    public init(code: String, status: AdaptationValidationStatus, path: String) {
+        self.code = code; self.status = status; self.path = path
+    }
+}
+public struct AdaptationTrustSnapshot: Codable, Hashable, Sendable {
+    public let snapshotID: String
+    public let signatureState: AdaptationTrustState
+    public let publisherState: AdaptationTrustState
+    public let digestState: AdaptationTrustState
+    public let revocationState: AdaptationTrustState
+    public let timeState: AdaptationTrustState
+    public let revisionState: AdaptationTrustState
+    public init(snapshotID: String, signatureState: AdaptationTrustState = .unknown,
+                publisherState: AdaptationTrustState = .unknown, digestState: AdaptationTrustState = .unknown,
+                revocationState: AdaptationTrustState = .unknown, timeState: AdaptationTrustState = .unknown,
+                revisionState: AdaptationTrustState = .unknown) {
+        self.snapshotID = snapshotID; self.signatureState = signatureState; self.publisherState = publisherState
+        self.digestState = digestState; self.revocationState = revocationState; self.timeState = timeState
+        self.revisionState = revisionState
+    }
+}
+public struct AdaptationTrustResult: Codable, Hashable, Sendable {
+    public let status: AdaptationValidationStatus
+    public let states: AdaptationTrustSnapshot
+    public let issues: [AdaptationValidationIssue]
+}
+public struct AdaptationChangeSnapshot: Codable, Hashable, Sendable {
+    public let eventID: String
+    public let changedDimensions: Set<String>
+    public let scopeID: String
+    public init(eventID: String, changedDimensions: Set<String>, scopeID: String) {
+        self.eventID = eventID; self.changedDimensions = changedDimensions; self.scopeID = scopeID
+    }
+}
+public struct AdaptationFreshnessResult: Codable, Hashable, Sendable {
+    public let state: AdaptationFreshnessState
+    public let invalidatedDimensions: [String]
+    public let retainedHistoryReadOnly: Bool
+}
+public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
+    public let status: AdaptationValidationStatus
+    public let issues: [AdaptationValidationIssue]
+    public let trust: AdaptationTrustResult
+    public let freshness: AdaptationFreshnessResult
+    public init(status: AdaptationValidationStatus, issues: [AdaptationValidationIssue],
+                trust: AdaptationTrustResult, freshness: AdaptationFreshnessResult) {
+        self.status = status; self.issues = issues; self.trust = trust; self.freshness = freshness
+    }
+}
+public enum AdaptationKeyRole: String, Codable, CaseIterable, Sendable {
+    case required = "REQUIRED", optional = "OPTIONAL", dependency = "DEPENDENCY"
+    case conflict = "CONFLICT", derived = "DERIVED", observationOnly = "OBSERVATION_ONLY"
+}
+public enum AdaptationPresenceSemantics: String, Codable, CaseIterable, Sendable {
+    case absentIsDefault = "ABSENT_IS_DEFAULT", absentIsDisabled = "ABSENT_IS_DISABLED"
+    case absentIsInvalid = "ABSENT_IS_INVALID", unknown = "UNKNOWN"
+}
+public enum AdaptationWritePolicy: String, Codable, CaseIterable, Sendable {
+    case forbidden = "FORBIDDEN", readOnly = "READ_ONLY", allowed = "ALLOWED", unknown = "UNKNOWN"
+}
+public struct AdaptationFeatureKeyDefinition: Codable, Hashable, Sendable {
+    public let keyID: String
+    public let keyPath: String?
+    public let role: AdaptationKeyRole
+    public let valueType: String
+    public let allowedValues: [AdaptationJSONValue]
+    public let constraints: [String]
+    public let defaultState: AdaptationJSONValue?
+    public let presenceSemantics: AdaptationPresenceSemantics
+    public let formatProfileRef: String?
+    public let evidenceRefs: [String]
+    public let writePolicy: AdaptationWritePolicy
+    public let restoreSemantics: String?
+    public init(keyID: String, keyPath: String? = nil, role: AdaptationKeyRole, valueType: String,
+                allowedValues: [AdaptationJSONValue] = [], constraints: [String] = [],
+                defaultState: AdaptationJSONValue? = nil, presenceSemantics: AdaptationPresenceSemantics,
+                formatProfileRef: String? = nil, evidenceRefs: [String] = [],
+                writePolicy: AdaptationWritePolicy = .forbidden, restoreSemantics: String? = nil) {
+        self.keyID = keyID; self.keyPath = keyPath; self.role = role; self.valueType = valueType
+        self.allowedValues = allowedValues; self.constraints = constraints; self.defaultState = defaultState
+        self.presenceSemantics = presenceSemantics; self.formatProfileRef = formatProfileRef
+        self.evidenceRefs = evidenceRefs; self.writePolicy = writePolicy; self.restoreSemantics = restoreSemantics
+    }
+    public var isStructurallyValid: Bool {
+        !keyID.isEmpty && keyID.utf8.count <= 128 && (keyPath.map { $0.utf8.count <= 1024 } ?? true) &&
+        !valueType.isEmpty && valueType.utf8.count <= 64 && allowedValues.count <= 256 &&
+        constraints.count <= 64 && evidenceRefs.count <= 128 &&
+        (role != .derived && role != .observationOnly || writePolicy == .forbidden)
+    }
+}
+public struct AdaptationDataFormatProfile: Codable, Hashable, Sendable {
+    public let formatID: String
+    public let revision: Int
+    public let containerFormat: String
+    public let encoding: String
+    public let schemaVersion: String
+    public let compressionState: String
+    public let encryptionState: String
+    public let parserProfileID: String
+    public let parserProfileVersion: String
+    public let maximumLength: Int?
+    public let maximumDepth: Int?
+    public let maximumEntries: Int?
+    public let duplicateKeyPolicy: String
+    public let unknownFieldPolicy: String
+    public let truncationPolicy: String
+    public let roundTripGuarantee: String
+    public let semanticValidationRules: [String]
+    public let evidenceRefs: [String]
+    public init(formatID: String, revision: Int, containerFormat: String, encoding: String,
+                schemaVersion: String, compressionState: String = "UNKNOWN", encryptionState: String = "UNKNOWN",
+                parserProfileID: String, parserProfileVersion: String = "UNKNOWN",
+                maximumLength: Int? = nil, maximumDepth: Int? = nil, maximumEntries: Int? = nil,
+                duplicateKeyPolicy: String = "UNKNOWN", unknownFieldPolicy: String = "UNKNOWN",
+                truncationPolicy: String = "UNKNOWN", roundTripGuarantee: String,
+                semanticValidationRules: [String] = [], evidenceRefs: [String] = []) {
+        self.formatID = formatID; self.revision = revision; self.containerFormat = containerFormat
+        self.encoding = encoding; self.schemaVersion = schemaVersion; self.compressionState = compressionState
+        self.encryptionState = encryptionState; self.parserProfileID = parserProfileID
+        self.parserProfileVersion = parserProfileVersion; self.maximumLength = maximumLength
+        self.maximumDepth = maximumDepth; self.maximumEntries = maximumEntries
+        self.duplicateKeyPolicy = duplicateKeyPolicy; self.unknownFieldPolicy = unknownFieldPolicy
+        self.truncationPolicy = truncationPolicy; self.roundTripGuarantee = roundTripGuarantee
+        self.semanticValidationRules = semanticValidationRules; self.evidenceRefs = evidenceRefs
+    }
+    public var isStructurallyValid: Bool {
+        !formatID.isEmpty && revision > 0 && !containerFormat.isEmpty && !encoding.isEmpty &&
+        !parserProfileID.isEmpty && (maximumLength.map { $0 > 0 } ?? true) &&
+        (maximumDepth.map { $0 > 0 } ?? true) && (maximumEntries.map { $0 > 0 } ?? true) &&
+        semanticValidationRules.count <= 128 && evidenceRefs.count <= 128
+    }
+}
