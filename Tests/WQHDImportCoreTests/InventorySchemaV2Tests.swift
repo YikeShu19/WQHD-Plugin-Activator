@@ -75,7 +75,7 @@ final class InventorySchemaV2Tests: XCTestCase {
         let migratedRepository = try JSONInventoryRepository(directoryURL: root)
         let migrated = try migratedRepository.loadSnapshot()
         XCTAssertEqual(migrated.schemaVersion, 2)
-        XCTAssertEqual(migrated.writerProtocolEpoch, 3)
+        XCTAssertEqual(migrated.writerProtocolEpoch, InventorySnapshot.currentWriterProtocolEpoch)
         XCTAssertEqual(migrated.batches.count, 1)
         XCTAssertEqual(migrated.batches[0].id, batchID)
         XCTAssertEqual(migrated.batches[0].status, .interrupted)

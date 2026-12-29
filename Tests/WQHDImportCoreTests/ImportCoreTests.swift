@@ -4887,7 +4887,7 @@ extension ImportCoreTests {
         XCTAssertEqual(snapshot.batches.first?.terminalOutcome?.materialIDs.count, 2)
     }
 
-    func testEpochTwoImportingBatchMigratesToEpochThreeAsInterrupted() throws {
+    func testEpochTwoImportingBatchMigratesToEpochFourAsInterrupted() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -4903,7 +4903,7 @@ extension ImportCoreTests {
         try data.write(to: root.appendingPathComponent("inventory-v1.json"), options: [])
         let repository = try JSONInventoryRepository(directoryURL: root)
         let migrated = try repository.loadSnapshot()
-        XCTAssertEqual(migrated.writerProtocolEpoch, 3)
+        XCTAssertEqual(migrated.writerProtocolEpoch, InventorySnapshot.currentWriterProtocolEpoch)
         XCTAssertEqual(migrated.batches.first?.status, .interrupted)
         XCTAssertTrue(migrated.issues.contains(where: { $0.code == "writer_protocol_migration_interrupted" }))
     }
