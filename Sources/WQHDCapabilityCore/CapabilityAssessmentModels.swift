@@ -15,7 +15,7 @@ public enum ScopeValue: Codable, Hashable, Sendable {
 
     public var resolvedValue: String? {
         guard case let .known(value) = self else { return nil }
-        return value.isEmpty ? nil : value
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
     }
 }
 
@@ -51,18 +51,7 @@ public struct TargetScope: Codable, Hashable, Sendable {
     public let installationMode: InstallationMode
     public let architecture: TargetArchitecture
 
-    public init(
-        targetID: String,
-        platform: ScopeValue,
-        bundleID: ScopeValue,
-        appVersion: ScopeValue,
-        appBuild: ScopeValue,
-        osVersion: ScopeValue,
-        osBuild: ScopeValue,
-        distributionChannel: DistributionChannel,
-        installationMode: InstallationMode,
-        architecture: TargetArchitecture
-    ) {
+    public init(targetID: String, platform: ScopeValue, bundleID: ScopeValue, appVersion: ScopeValue, appBuild: ScopeValue, osVersion: ScopeValue, osBuild: ScopeValue, distributionChannel: DistributionChannel, installationMode: InstallationMode, architecture: TargetArchitecture) {
         self.targetID = targetID
         self.platform = platform
         self.bundleID = bundleID
@@ -76,26 +65,17 @@ public struct TargetScope: Codable, Hashable, Sendable {
     }
 
     public var isComplete: Bool {
-        !targetID.isEmpty &&
-        platform.resolvedValue != nil &&
-        bundleID.resolvedValue != nil &&
-        appVersion.resolvedValue != nil &&
-        appBuild.resolvedValue != nil &&
-        osVersion.resolvedValue != nil &&
-        osBuild.resolvedValue != nil &&
-        distributionChannel != .unknown &&
-        installationMode != .unknown &&
+        !targetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        platform.resolvedValue != nil && bundleID.resolvedValue != nil &&
+        appVersion.resolvedValue != nil && appBuild.resolvedValue != nil &&
+        osVersion.resolvedValue != nil && osBuild.resolvedValue != nil &&
+        distributionChannel != .unknown && installationMode != .unknown &&
         architecture != .unknown
     }
 }
 
 public enum EvidenceGrade: Int, Codable, CaseIterable, Sendable {
-    case e0 = 0
-    case e1 = 1
-    case e2 = 2
-    case e3 = 3
-    case e4 = 4
-    case e5 = 5
+    case e0 = 0, e1 = 1, e2 = 2, e3 = 3, e4 = 4, e5 = 5
 }
 
 public enum EvidenceType: String, Codable, Sendable {
@@ -108,10 +88,80 @@ public enum EvidenceType: String, Codable, Sendable {
 }
 
 public enum EvidenceResult: String, Codable, Sendable {
-    case pass = "PASS"
-    case fail = "FAIL"
-    case unknown = "UNKNOWN"
-    case notApplicable = "NOT_APPLICABLE"
+    case pass = "PASS", fail = "FAIL", unknown = "UNKNOWN", notApplicable = "NOT_APPLICABLE"
+}
+
+public enum EvidenceSourceKind: String, Codable, Sendable {
+    case sourceDocument = "SOURCE_DOCUMENT"
+    case sourceCode = "SOURCE_CODE"
+    case archiveEntry = "ARCHIVE_ENTRY"
+    case machoSlice = "MACHO_SLICE"
+    case syntheticArtifact = "SYNTHETIC_ARTIFACT"
+    case testArtifact = "TEST_ARTIFACT"
+    case targetObservation = "TARGET_OBSERVATION"
+    case restoreArtifact = "RESTORE_ARTIFACT"
+}
+
+public struct EvidenceSourceLocator: Codable, Hashable, Sendable {
+    public let kind: EvidenceSourceKind
+    public let uri: String?
+    public let sourceCommit: String?
+    public let filePath: String?
+    public let blobSHA: String?
+    public let artifactSHA256: String?
+    public let methodSummary: String?
+    public let archivePath: String?
+    public let archiveSourceIndex: Int?
+    public let sliceIndex: Int?
+    public let recordIndex: Int?
+    public let byteOffset: Int?
+    public let byteLength: Int?
+
+    public init(kind: EvidenceSourceKind, uri: String? = nil, sourceCommit: String? = nil, filePath: String? = nil, blobSHA: String? = nil, artifactSHA256: String? = nil, methodSummary: String? = nil, archivePath: String? = nil, archiveSourceIndex: Int? = nil, sliceIndex: Int? = nil, recordIndex: Int? = nil, byteOffset: Int? = nil, byteLength: Int? = nil) {
+        self.kind = kind
+        self.uri = uri
+        self.sourceCommit = sourceCommit
+        self.filePath = filePath
+        self.blobSHA = blobSHA
+        self.artifactSHA256 = artifactSHA256
+        self.methodSummary = methodSummary
+        self.archivePath = archivePath
+        self.archiveSourceIndex = archiveSourceIndex
+        self.sliceIndex = sliceIndex
+        self.recordIndex = recordIndex
+        self.byteOffset = byteOffset
+        self.byteLength = byteLength
+    }
+
+    public var isValid: Bool {
+        func bounded(_ value: String?, _ limit: Int) -> Bool {
+            guard let value else { return true }
+            return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.utf8.count <= limit
+        }
+        func hex(_ value: String?, count: Int) -> Bool {
+            guard let value else { return true }
+            return value.count == count && value.allSatisfy { $0.isHexDigit }
+        }
+        let hasLocator = uri != nil || (sourceCommit != nil && filePath != nil) || artifactSHA256 != nil || archivePath != nil
+        let numbers = [archiveSourceIndex, sliceIndex, recordIndex, byteOffset, byteLength].compactMap { $0 }
+        return hasLocator &&
+            bounded(uri, 2048) && bounded(filePath, 1024) && bounded(methodSummary, 2048) &&
+            bounded(archivePath, 1024) &&
+            hex(sourceCommit, count: 40) && hex(blobSHA, count: 40) && hex(artifactSHA256, count: 64) &&
+            numbers.allSatisfy { $0 >= 0 } &&
+            (byteOffset == nil || byteLength != nil) &&
+            (byteLength == nil || byteOffset != nil) &&
+            totalUTF8Bytes <= 8192
+    }
+
+    public var totalUTF8Bytes: Int {
+        [uri, sourceCommit, filePath, blobSHA, artifactSHA256, methodSummary, archivePath]
+            .compactMap { $0 }.reduce(0) { $0 + $1.utf8.count }
+    }
+
+    public static func legacyURI(_ value: String) -> EvidenceSourceLocator {
+        EvidenceSourceLocator(kind: .syntheticArtifact, uri: value)
+    }
 }
 
 public struct EvidenceRecord: Codable, Hashable, Sendable {
@@ -120,32 +170,22 @@ public struct EvidenceRecord: Codable, Hashable, Sendable {
     public let grade: EvidenceGrade
     public let result: EvidenceResult
     public let scope: TargetScope
-    public let sourceReference: String
+    public let sourceLocator: EvidenceSourceLocator
     public let observedAt: Date
     public let expiresAt: Date?
     public let invalidatingEvents: [String]
     public let limitations: [String]
     public let reviewer: String
 
-    public init(
-        evidenceID: String,
-        evidenceType: EvidenceType,
-        grade: EvidenceGrade,
-        result: EvidenceResult,
-        scope: TargetScope,
-        sourceReference: String,
-        observedAt: Date,
-        expiresAt: Date? = nil,
-        invalidatingEvents: [String] = [],
-        limitations: [String] = [],
-        reviewer: String
-    ) {
+    public var sourceReference: String { sourceLocator.uri ?? sourceLocator.filePath ?? sourceLocator.archivePath ?? sourceLocator.artifactSHA256 ?? "" }
+
+    public init(evidenceID: String, evidenceType: EvidenceType, grade: EvidenceGrade, result: EvidenceResult, scope: TargetScope, sourceReference: String, observedAt: Date, expiresAt: Date? = nil, invalidatingEvents: [String] = [], limitations: [String] = [], reviewer: String) {
         self.evidenceID = evidenceID
         self.evidenceType = evidenceType
         self.grade = grade
         self.result = result
         self.scope = scope
-        self.sourceReference = sourceReference
+        self.sourceLocator = .legacyURI(sourceReference)
         self.observedAt = observedAt
         self.expiresAt = expiresAt
         self.invalidatingEvents = invalidatingEvents
@@ -153,13 +193,71 @@ public struct EvidenceRecord: Codable, Hashable, Sendable {
         self.reviewer = reviewer
     }
 
-    public func isUsable(at date: Date) -> Bool {
-        !evidenceID.isEmpty &&
-        !sourceReference.isEmpty &&
-        !reviewer.isEmpty &&
-        (expiresAt.map { $0 > date } ?? true) &&
-        result != .unknown &&
-        result != .notApplicable
+    public init(evidenceID: String, evidenceType: EvidenceType, grade: EvidenceGrade, result: EvidenceResult, scope: TargetScope, sourceLocator: EvidenceSourceLocator, observedAt: Date, expiresAt: Date? = nil, invalidatingEvents: [String] = [], limitations: [String] = [], reviewer: String) {
+        self.evidenceID = evidenceID
+        self.evidenceType = evidenceType
+        self.grade = grade
+        self.result = result
+        self.scope = scope
+        self.sourceLocator = sourceLocator
+        self.observedAt = observedAt
+        self.expiresAt = expiresAt
+        self.invalidatingEvents = invalidatingEvents
+        self.limitations = limitations
+        self.reviewer = reviewer
+    }
+
+    public func hasValidGradeTypePairing() -> Bool {
+        switch (grade, evidenceType) {
+        case (.e0, .sourceDoc), (.e1, .sourceCode), (.e2, .staticAnalysis),
+             (.e3, .syntheticTest), (.e4, .targetObservation), (.e5, .restoreTest):
+            return true
+        default:
+            return false
+        }
+    }
+
+    public func isUsable(at date: Date, observedInvalidatingEvents: Set<String> = []) -> Bool {
+        let identifierValid = !evidenceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && evidenceID.utf8.count <= 128
+        let reviewerValid = !reviewer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && reviewer.utf8.count <= 128
+        let eventsValid = invalidatingEvents.count <= 32 && invalidatingEvents.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 128 }
+        let limitationsValid = limitations.count <= 32 && limitations.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 512 }
+        return identifierValid && reviewerValid && eventsValid && limitationsValid &&
+            sourceLocator.isValid && hasValidGradeTypePairing() &&
+            observedAt <= date && (expiresAt.map { $0 > observedAt && $0 > date } ?? true) &&
+            Set(invalidatingEvents).isDisjoint(with: observedInvalidatingEvents) &&
+            result != .unknown && result != .notApplicable
+    }
+}
+
+public enum HardConstraintKind: String, Codable, Sendable {
+    case platformRestriction = "PLATFORM_RESTRICTION"
+    case signingRestriction = "SIGNING_RESTRICTION"
+    case entitlementRestriction = "ENTITLEMENT_RESTRICTION"
+    case unavailableRuntime = "UNAVAILABLE_RUNTIME"
+    case explicitProductScopeExclusion = "EXPLICIT_PRODUCT_SCOPE_EXCLUSION"
+}
+
+public struct HardConstraintRecord: Codable, Hashable, Sendable {
+    public let constraintID: String
+    public let evidenceID: String
+    public let kind: HardConstraintKind
+    public let rationale: String
+    public let scope: TargetScope
+
+    public init(constraintID: String, evidenceID: String, kind: HardConstraintKind, rationale: String, scope: TargetScope) {
+        self.constraintID = constraintID
+        self.evidenceID = evidenceID
+        self.kind = kind
+        self.rationale = rationale
+        self.scope = scope
+    }
+
+    public var isStructurallyValid: Bool {
+        !constraintID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !evidenceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !rationale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        rationale.utf8.count <= 1024
     }
 }
 
@@ -169,22 +267,19 @@ public struct CapabilityAssessmentRequest: Sendable {
     public let evidence: [EvidenceRecord]
     public let reconstructionBasis: String?
     public let conditions: [String]
-    public let hardConstraintRecord: String?
+    public let hardConstraint: HardConstraintRecord?
+    public let observedInvalidatingEvents: Set<String>
+    public let legacyHardConstraintReference: String?
 
-    public init(
-        featureID: String,
-        scope: TargetScope,
-        evidence: [EvidenceRecord],
-        reconstructionBasis: String? = nil,
-        conditions: [String] = [],
-        hardConstraintRecord: String? = nil
-    ) {
+    public init(featureID: String, scope: TargetScope, evidence: [EvidenceRecord], reconstructionBasis: String? = nil, conditions: [String] = [], hardConstraint: HardConstraintRecord? = nil, observedInvalidatingEvents: Set<String> = [], hardConstraintRecord: String? = nil) {
         self.featureID = featureID
         self.scope = scope
         self.evidence = evidence
         self.reconstructionBasis = reconstructionBasis
         self.conditions = conditions
-        self.hardConstraintRecord = hardConstraintRecord
+        self.hardConstraint = hardConstraint
+        self.observedInvalidatingEvents = observedInvalidatingEvents
+        self.legacyHardConstraintReference = hardConstraintRecord
     }
 }
 
@@ -196,14 +291,7 @@ public struct CapabilityDecision: Codable, Hashable, Sendable {
     public let evaluatedScope: TargetScope
     public let evaluationTimestamp: Date
 
-    public init(
-        featureID: String,
-        capabilityStatus: CapabilityStatus,
-        reasonCodes: [String],
-        evidenceIDs: [String],
-        evaluatedScope: TargetScope,
-        evaluationTimestamp: Date
-    ) {
+    public init(featureID: String, capabilityStatus: CapabilityStatus, reasonCodes: [String], evidenceIDs: [String], evaluatedScope: TargetScope, evaluationTimestamp: Date) {
         self.featureID = featureID
         self.capabilityStatus = capabilityStatus
         self.reasonCodes = reasonCodes

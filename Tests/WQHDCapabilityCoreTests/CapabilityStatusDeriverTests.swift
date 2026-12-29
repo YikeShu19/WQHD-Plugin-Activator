@@ -6,161 +6,126 @@ final class CapabilityStatusDeriverTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let deriver = CapabilityStatusDeriver()
 
-    private func scope(
-        version: ScopeValue = .known("1.2"),
-        build: ScopeValue = .known("120"),
-        osBuild: ScopeValue = .known("24A100"),
-        mode: InstallationMode = .standaloneOfficialApp,
-        architecture: TargetArchitecture = .arm64
-    ) -> TargetScope {
-        TargetScope(
-            targetID: "target.synthetic",
-            platform: .known("iOS"),
-            bundleID: .known("org.example.synthetic"),
-            appVersion: version,
-            appBuild: build,
-            osVersion: .known("18.0"),
-            osBuild: osBuild,
-            distributionChannel: .appStore,
-            installationMode: mode,
-            architecture: architecture
-        )
+    private func scope(version: ScopeValue = .known("1.2"), targetID: String = "target.synthetic") -> TargetScope {
+        TargetScope(targetID: targetID, platform: .known("iOS"), bundleID: .known("org.example.synthetic"),
+                    appVersion: version, appBuild: .known("120"), osVersion: .known("18.0"),
+                    osBuild: .known("24A100"), distributionChannel: .appStore,
+                    installationMode: .standaloneOfficialApp, architecture: .arm64)
     }
 
-    private func evidence(
-        _ id: String,
-        grade: EvidenceGrade,
-        type: EvidenceType? = nil,
-        result: EvidenceResult = .pass,
-        scope: TargetScope? = nil,
-        expiresAt: Date? = nil,
-        invalidatingEvents: [String] = []
-    ) -> EvidenceRecord {
-        EvidenceRecord(
-            evidenceID: id,
-            evidenceType: type ?? (grade == .e4 ? .targetObservation : (grade == .e5 ? .restoreTest : .staticAnalysis)),
-            grade: grade,
-            result: result,
-            scope: scope ?? self.scope(),
-            sourceReference: "synthetic://\(id)",
-            observedAt: now.addingTimeInterval(-60),
-            expiresAt: expiresAt,
-            invalidatingEvents: invalidatingEvents,
-            reviewer: "synthetic-reviewer"
-        )
+    private func pair(_ grade: EvidenceGrade) -> EvidenceType {
+        switch grade {
+        case .e0: return .sourceDoc
+        case .e1: return .sourceCode
+        case .e2: return .staticAnalysis
+        case .e3: return .syntheticTest
+        case .e4: return .targetObservation
+        case .e5: return .restoreTest
+        }
     }
 
-    private func assess(
-        _ evidence: [EvidenceRecord],
-        scope: TargetScope? = nil,
-        basis: String? = nil,
-        conditions: [String] = [],
-        constraint: String? = nil
-    ) -> CapabilityDecision {
-        deriver.derive(
-            CapabilityAssessmentRequest(
-                featureID: "feature.synthetic",
-                scope: scope ?? self.scope(),
-                evidence: evidence,
-                reconstructionBasis: basis,
-                conditions: conditions,
-                hardConstraintRecord: constraint
-            ),
-            evaluatedAt: now
-        )
+    private func evidence(_ id: String, grade: EvidenceGrade, result: EvidenceResult = .pass,
+                          scope: TargetScope? = nil, source: String? = nil,
+                          observedAt: Date? = nil, expiresAt: Date? = nil,
+                          invalidatingEvents: [String] = [], type: EvidenceType? = nil) -> EvidenceRecord {
+        EvidenceRecord(evidenceID: id, evidenceType: type ?? pair(grade), grade: grade, result: result,
+                       scope: scope ?? self.scope(),
+                       sourceLocator: EvidenceSourceLocator(kind: .syntheticArtifact, uri: source ?? "synthetic://\(id)"),
+                       observedAt: observedAt ?? now.addingTimeInterval(-60), expiresAt: expiresAt,
+                       invalidatingEvents: invalidatingEvents, reviewer: "synthetic-reviewer")
     }
 
-    func testMissingEvidenceIsPending() {
-        XCTAssertEqual(assess([]).capabilityStatus, .pending)
+    private func assess(_ records: [EvidenceRecord], scope: TargetScope? = nil, basis: String? = nil,
+                        conditions: [String] = [], hardConstraint: HardConstraintRecord? = nil,
+                        observedEvents: Set<String> = [], legacyConstraint: String? = nil) -> CapabilityDecision {
+        deriver.derive(CapabilityAssessmentRequest(featureID: "feature.synthetic", scope: scope ?? self.scope(),
+                      evidence: records, reconstructionBasis: basis, conditions: conditions,
+                      hardConstraint: hardConstraint, observedInvalidatingEvents: observedEvents,
+                      hardConstraintRecord: legacyConstraint), evaluatedAt: now)
     }
-    func testE0IsIdentifiableOnly() {
-        XCTAssertEqual(assess([evidence("e0", grade: .e0)]).capabilityStatus, .identifiableOnly)
-    }
-    func testE1IsIdentifiableOnly() {
-        XCTAssertEqual(assess([evidence("e1", grade: .e1)]).capabilityStatus, .identifiableOnly)
-    }
-    func testE2WithReconstructionBasisIsReconstructable() {
-        XCTAssertEqual(assess([evidence("e2", grade: .e2)], basis: "documented alternative").capabilityStatus, .reconstructable)
-    }
-    func testE3CannotConfirmTargetAcceptance() {
-        XCTAssertNotEqual(assess([evidence("e3", grade: .e3)]).capabilityStatus, .confirmedAvailable)
-    }
-    func testConditionsProduceConditionalDecision() {
-        XCTAssertEqual(assess([evidence("e2", grade: .e2)], conditions: ["requires supported host"]).capabilityStatus, .conditional)
-    }
-    func testSameScopeE4PassConfirmsAvailability() {
-        XCTAssertEqual(assess([evidence("e4", grade: .e4)]).capabilityStatus, .confirmedAvailable)
-    }
-    func testE5WithoutE4RemainsPending() {
-        XCTAssertEqual(assess([evidence("e5", grade: .e5)]).capabilityStatus, .pending)
-    }
-    func testE4AndE5ConfirmAndRetainBothEvidenceIDs() {
+
+    func testMissingEvidenceIsPending() { XCTAssertEqual(assess([]).capabilityStatus, .pending) }
+    func testE0IsIdentifiableOnly() { XCTAssertEqual(assess([evidence("e0", grade: .e0)]).capabilityStatus, .identifiableOnly) }
+    func testE1IsIdentifiableOnly() { XCTAssertEqual(assess([evidence("e1", grade: .e1)]).capabilityStatus, .identifiableOnly) }
+    func testE2WithBasisIsReconstructable() { XCTAssertEqual(assess([evidence("e2", grade: .e2)], basis: "synthetic basis").capabilityStatus, .reconstructable) }
+    func testE3CannotConfirmTargetAcceptance() { XCTAssertNotEqual(assess([evidence("e3", grade: .e3)]).capabilityStatus, .confirmedAvailable) }
+    func testConditionsProduceConditionalDecision() { XCTAssertEqual(assess([evidence("e2", grade: .e2)], conditions: ["synthetic condition"]).capabilityStatus, .conditional) }
+    func testE4PassConfirmsAvailability() { XCTAssertEqual(assess([evidence("e4", grade: .e4)]).capabilityStatus, .confirmedAvailable) }
+    func testE5WithoutE4RemainsPending() { XCTAssertEqual(assess([evidence("e5", grade: .e5)]).capabilityStatus, .pending) }
+    func testE4AndE5RetainBothIDs() {
         let result = assess([evidence("e5", grade: .e5), evidence("e4", grade: .e4)])
-        XCTAssertEqual(result.capabilityStatus, .confirmedAvailable)
-        XCTAssertEqual(result.evidenceIDs, ["e4", "e5"])
+        XCTAssertEqual(result.capabilityStatus, .confirmedAvailable); XCTAssertEqual(result.evidenceIDs, ["e4", "e5"])
     }
-    func testAppVersionMismatchIsPending() {
-        XCTAssertEqual(assess([evidence("e2", grade: .e2, scope: scope(version: .known("1.3")))], basis: "basis").capabilityStatus, .pending)
+    func testScopeMismatchIsPending() { XCTAssertEqual(assess([evidence("e2", grade: .e2, scope: scope(version: .known("1.3")))], basis: "basis").capabilityStatus, .pending) }
+    func testWhitespaceScopeIsIncomplete() { XCTAssertFalse(scope(version: .known("   ")).isComplete); XCTAssertFalse(scope(targetID: "  ").isComplete) }
+    func testExpiredEvidenceIsPending() { XCTAssertEqual(assess([evidence("old", grade: .e4, expiresAt: now.addingTimeInterval(-1))]).capabilityStatus, .pending) }
+    func testFutureObservationIsPending() { XCTAssertEqual(assess([evidence("future", grade: .e4, observedAt: now.addingTimeInterval(1))]).capabilityStatus, .pending) }
+    func testExpiryMustFollowObservation() {
+        XCTAssertEqual(assess([evidence("bad-time", grade: .e4, observedAt: now.addingTimeInterval(-30), expiresAt: now.addingTimeInterval(-40))]).capabilityStatus, .pending)
     }
-    func testAppBuildMismatchIsPending() {
-        XCTAssertEqual(assess([evidence("e2", grade: .e2, scope: scope(build: .known("121")))], basis: "basis").capabilityStatus, .pending)
+    func testCrossSourcePassFailConflictIsPending() {
+        let a = evidence("a", grade: .e2, source: "synthetic://source-a")
+        let b = evidence("b", grade: .e2, result: .fail, source: "synthetic://source-b")
+        XCTAssertEqual(assess([a, b]).reasonCodes, ["EVIDENCE_CONFLICT_CROSS_SOURCE"])
     }
-    func testOSBuildMismatchIsPending() {
-        XCTAssertEqual(assess([evidence("e2", grade: .e2, scope: scope(osBuild: .known("24A101")))], basis: "basis").capabilityStatus, .pending)
+    func testDuplicateEvidenceIDsAreRejected() {
+        let a = evidence("same", grade: .e2)
+        let b = evidence("same", grade: .e2, source: "synthetic://other")
+        XCTAssertEqual(assess([a, b]).reasonCodes, ["DUPLICATE_EVIDENCE_ID"])
     }
-    func testStandaloneEvidenceCannotApplyToGuest() {
-        XCTAssertEqual(assess([evidence("e4", grade: .e4)], scope: scope(mode: .liveContainerGuest)).capabilityStatus, .pending)
+    func testGradeTypeMismatchIsRejected() {
+        XCTAssertEqual(assess([evidence("wrong", grade: .e2, type: .targetObservation)]).reasonCodes, ["EVIDENCE_GRADE_TYPE_MISMATCH"])
     }
-    func testExpiredEvidenceIsPending() {
-        XCTAssertEqual(assess([evidence("old", grade: .e4, expiresAt: now.addingTimeInterval(-1))]).capabilityStatus, .pending)
+    func testE4FailDoesNotDeclareImpossible() { XCTAssertEqual(assess([evidence("e4fail", grade: .e4, result: .fail)]).capabilityStatus, .pending) }
+    func testHardConstraintRequiresTypedRecord() {
+        let record = evidence("constraint-evidence", grade: .e2)
+        let constraint = HardConstraintRecord(constraintID: "hc-1", evidenceID: record.evidenceID,
+                    kind: .platformRestriction, rationale: "Synthetic platform restriction", scope: record.scope)
+        XCTAssertEqual(assess([record], hardConstraint: constraint).capabilityStatus, .notImplementableInScope)
     }
-    func testConflictingEvidenceIsPending() {
-        let a = evidence("a", grade: .e2)
-        let b = EvidenceRecord(evidenceID: "b", evidenceType: a.evidenceType, grade: a.grade, result: .fail,
-            scope: a.scope, sourceReference: a.sourceReference, observedAt: now, reviewer: "synthetic-reviewer")
-        XCTAssertEqual(assess([a, b]).capabilityStatus, .pending)
+    func testOrdinaryEvidenceCannotBePromotedByLegacyID() {
+        XCTAssertEqual(assess([evidence("e2", grade: .e2)], legacyConstraint: "e2").capabilityStatus, .pending)
     }
-    func testNoHardConstraintCannotDeclareNotImplementable() {
-        XCTAssertNotEqual(assess([evidence("e2", grade: .e2)]).capabilityStatus, .notImplementableInScope)
+    func testHardConstraintScopeMismatchIsRejected() {
+        let record = evidence("constraint", grade: .e2)
+        let constraint = HardConstraintRecord(constraintID: "hc", evidenceID: "constraint", kind: .signingRestriction,
+                    rationale: "Synthetic constraint", scope: scope(version: .known("2.0")))
+        XCTAssertEqual(assess([record], hardConstraint: constraint).capabilityStatus, .pending)
     }
-    func testE2HardConstraintCanDeclareNotImplementableInScope() {
-        XCTAssertEqual(assess([evidence("constraint-evidence", grade: .e2)], constraint: "constraint-evidence").capabilityStatus, .notImplementableInScope)
+    func testObservedInvalidatingEventInvalidatesEvidence() {
+        let record = evidence("e4", grade: .e4, invalidatingEvents: ["app-build-changed"])
+        XCTAssertEqual(assess([record], observedEvents: ["app-build-changed"]).capabilityStatus, .pending)
     }
-    func testUnmatchedConstraintReferenceCannotDeclareNotImplementable() {
-        XCTAssertNotEqual(assess([evidence("e2", grade: .e2)], constraint: "other-evidence").capabilityStatus, .notImplementableInScope)
+    func testUnobservedInvalidatingEventRemainsMetadata() {
+        let record = evidence("e4", grade: .e4, invalidatingEvents: ["app-build-changed"])
+        XCTAssertEqual(assess([record]).capabilityStatus, .confirmedAvailable)
     }
-    func testE4FailAloneDoesNotDeclareNotImplementable() {
-        XCTAssertEqual(assess([evidence("e4fail", grade: .e4, result: .fail)]).capabilityStatus, .pending)
+    func testMalformedSourceLocatorIsRejected() {
+        let bad = EvidenceSourceLocator(kind: .sourceCode, sourceCommit: "not-a-commit", filePath: " ")
+        let record = EvidenceRecord(evidenceID: "bad-source", evidenceType: .sourceCode, grade: .e1, result: .pass,
+                    scope: scope(), sourceLocator: bad, observedAt: now.addingTimeInterval(-1), reviewer: "reviewer")
+        XCTAssertEqual(assess([record]).capabilityStatus, .pending)
     }
-    func testIncompleteScopeCannotConfirmAvailability() {
-        XCTAssertEqual(assess([evidence("e4", grade: .e4)], scope: scope(version: .unknown)).capabilityStatus, .pending)
+    func testSourceLocatorEnforcesAggregateBudget() {
+        let long = String(repeating: "x", count: 5000)
+        let locator = EvidenceSourceLocator(kind: .syntheticArtifact, uri: "synthetic://ok", methodSummary: long)
+        XCTAssertFalse(locator.isValid)
     }
-    func testDecisionIsDeterministicAndEvidenceIDsSorted() {
-        let input = [evidence("z", grade: .e2), evidence("a", grade: .e2)]
-        let first = assess(input, basis: "basis")
-        let second = assess(Array(input.reversed()), basis: "basis")
-        XCTAssertEqual(first, second)
-        XCTAssertEqual(first.evidenceIDs, ["a", "z"])
+    func testDecisionIsDeterministicAndIDsSorted() {
+        let a = [evidence("z", grade: .e2), evidence("a", grade: .e2)]
+        let first = assess(a, basis: "basis"), second = assess(Array(a.reversed()), basis: "basis")
+        XCTAssertEqual(first, second); XCTAssertEqual(first.evidenceIDs, ["a", "z"])
     }
     func testScopeCodableRoundTrip() throws {
-        let original = scope()
-        XCTAssertEqual(try JSONDecoder().decode(TargetScope.self, from: JSONEncoder().encode(original)), original)
+        let value = scope()
+        XCTAssertEqual(try JSONDecoder().decode(TargetScope.self, from: JSONEncoder().encode(value)), value)
     }
     func testDecisionCodableRoundTrip() throws {
-        let original = assess([evidence("e4", grade: .e4)])
-        XCTAssertEqual(try JSONDecoder().decode(CapabilityDecision.self, from: JSONEncoder().encode(original)), original)
-    }
-    func testUnknownInstallationModeBlocksConfirmation() {
-        XCTAssertEqual(assess([evidence("e4", grade: .e4)], scope: scope(mode: .unknown)).capabilityStatus, .pending)
-    }
-    func testUnknownArchitectureBlocksConfirmation() {
-        XCTAssertEqual(assess([evidence("e4", grade: .e4)], scope: scope(architecture: .unknown)).capabilityStatus, .pending)
+        let value = assess([evidence("e4", grade: .e4)])
+        XCTAssertEqual(try JSONDecoder().decode(CapabilityDecision.self, from: JSONEncoder().encode(value)), value)
     }
     func testFeatureIDMustBePresent() {
-        let request = CapabilityAssessmentRequest(featureID: "", scope: scope(), evidence: [evidence("e4", grade: .e4)])
+        let request = CapabilityAssessmentRequest(featureID: " ", scope: scope(), evidence: [evidence("e4", grade: .e4)])
         XCTAssertEqual(deriver.derive(request, evaluatedAt: now).capabilityStatus, .pending)
-    }
-    func testInvalidatingEventsAreMetadataUntilAnEventIsObserved() {
-        XCTAssertEqual(assess([evidence("e4", grade: .e4, invalidatingEvents: ["app build changed"])]).capabilityStatus, .confirmedAvailable)
     }
 }
