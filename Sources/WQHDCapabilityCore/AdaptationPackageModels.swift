@@ -112,15 +112,15 @@ public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
         self.status = status; self.issues = issues; self.trust = trust; self.freshness = freshness
     }
 }
-public enum AdaptationKeyRole: String, Codable, CaseIterable, Sendable {
+public enum AdaptationKeyRole: String, Codable, Hashable, CaseIterable, Sendable {
     case required = "REQUIRED", optional = "OPTIONAL", dependency = "DEPENDENCY"
     case conflict = "CONFLICT", derived = "DERIVED", observationOnly = "OBSERVATION_ONLY"
 }
-public enum AdaptationPresenceSemantics: String, Codable, CaseIterable, Sendable {
+public enum AdaptationPresenceSemantics: String, Codable, Hashable, CaseIterable, Sendable {
     case absentIsDefault = "ABSENT_IS_DEFAULT", absentIsDisabled = "ABSENT_IS_DISABLED"
     case absentIsInvalid = "ABSENT_IS_INVALID", unknown = "UNKNOWN"
 }
-public enum AdaptationWritePolicy: String, Codable, CaseIterable, Sendable {
+public enum AdaptationWritePolicy: String, Codable, Hashable, CaseIterable, Sendable {
     case forbidden = "FORBIDDEN", readOnly = "READ_ONLY", allowed = "ALLOWED", unknown = "UNKNOWN"
 }
 public struct AdaptationFeatureKeyDefinition: Codable, Hashable, Sendable {
