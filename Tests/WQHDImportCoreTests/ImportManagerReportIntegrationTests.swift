@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import WQHDCoreByteViewPrototype
 @testable import WQHDImportCore
 
 private struct ReportIntegrationDigestFactory: DigestFactory {
