@@ -43,7 +43,7 @@ final class AdaptationPackageHardeningTests: XCTestCase {
 
     func testKeyEvidenceReferencesMustResolve() throws {
         let text = String(decoding: fixture(), as: UTF8.self)
-            .replacingOccurrences(of: "\"write_policy\":\"FORBIDDEN\",\"evidence_refs":[]",
+            .replacingOccurrences(of: "\"write_policy\":\"FORBIDDEN\",\"evidence_refs\":[]",
                                   with: "\"write_policy\":\"FORBIDDEN\",\"evidence_refs\":[\"missing-evidence\"]")
         XCTAssertTrue(try issues(Data(text.utf8)).contains { $0.code == "WQADP-EVD-009" })
     }
