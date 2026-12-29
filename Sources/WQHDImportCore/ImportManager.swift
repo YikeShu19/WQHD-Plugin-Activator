@@ -478,6 +478,18 @@ public actor ImportManager {
         } catch {
             let firstError = error
             do {
+                let snapshot = try repository.loadSnapshot()
+                if let existing = snapshot.batches.first(where: { $0.id == batch.id }),
+                   existing.generation == batch.generation,
+                   existing.status == batch.status,
+                   let outcome = existing.terminalOutcome,
+                   TerminalBatchOutcome.hasValidFingerprint(outcome) {
+                    return
+                }
+            } catch {
+                throw firstError
+            }
+            do {
                 try repository.commitTerminalBatch(
                     batchID: batch.id, generation: batch.generation, status: batch.status
                 )

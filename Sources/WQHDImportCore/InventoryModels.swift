@@ -119,7 +119,8 @@ public struct TerminalBatchOutcome: Sendable, Equatable, Codable {
               ) else {
             return false
         }
-        return payload.batchID == outcome.batchID &&
+        return (payload.summarySchemaVersion == 1 || payload.summarySchemaVersion == 2) &&
+            payload.batchID == outcome.batchID &&
             payload.generation == outcome.generation &&
             payload.status == outcome.status &&
             payload.requestedItemCount == outcome.requestedItemCount &&

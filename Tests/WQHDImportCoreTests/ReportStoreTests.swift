@@ -96,7 +96,7 @@ final class ReportStoreTests: XCTestCase {
             requestedItemCount: 1, cancellationRequestID: nil,
             materials: [material], issues: []
         )
-        let historical = try XCTUnwrap(TerminalBatchOutcome.validatedHistoricalMaterials(outcome).first)
+        let historical = try XCTUnwrap(TerminalBatchOutcome.validatedHistoricalMaterials(outcome)?.first)
         XCTAssertEqual(historical.reportReference, reference)
 
         let snapshot = InventorySnapshot(
@@ -124,23 +124,66 @@ final class ReportStoreTests: XCTestCase {
         XCTAssertEqual(recovery.removedOrphanCount, 0)
         let retained = try XCTUnwrap(TerminalBatchOutcome.validatedHistoricalMaterials(
             try XCTUnwrap(repository.loadSnapshot().batches.first?.terminalOutcome)
-        ).first)
+        )?.first)
         XCTAssertEqual(try ReportReadCoordinator.read(
             material: retained, batchGeneration: generation, store: store
         ), makeReport())
     }
 
-    func testEpochThreeInventoryMigratesToFourWithoutChangingTerminalSummaryBytes() throws {
+    func testEpochThreeInventoryMigrationPreservesTerminalSummaryBytes() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("wqhd-report-migration-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let old = InventorySnapshot(schemaVersion: 2, writerProtocolEpoch: 3)
+        let batchID = UUID()
+        let generation = UUID()
+        let outcome = try TerminalBatchOutcome(
+            status: .completed, batchID: batchID, generation: generation,
+            requestedItemCount: 0, cancellationRequestID: nil, materials: [], issues: []
+        )
+        let batch = ImportBatchRecord(
+            id: batchID, generation: generation, createdAtMilliseconds: 1,
+            requestedItemCount: 0, status: .completed, materialIDs: [], issueIDs: [],
+            terminalOutcome: outcome
+        )
+        let old = InventorySnapshot(
+            schemaVersion: 2, writerProtocolEpoch: 3,
+            batches: [batch], materials: [], issues: []
+        )
+        let originalSummary = outcome.canonicalSummary
+        let originalFingerprint = outcome.summaryFingerprint
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         try encoder.encode(old).write(to: root.appendingPathComponent("inventory-v1.json"))
         let repository = try JSONInventoryRepository(directoryURL: root)
+        let migrated = try XCTUnwrap(repository.loadSnapshot().batches.first?.terminalOutcome)
         XCTAssertEqual(try repository.loadSnapshot().writerProtocolEpoch, 4)
+        XCTAssertEqual(migrated.canonicalSummary, originalSummary)
+        XCTAssertEqual(migrated.summaryFingerprint, originalFingerprint)
+    }
+
+    func testLegacyMaterialJSONDefaultsReportFieldsToNotRequested() throws {
+        let id = UUID()
+        let batchID = UUID()
+        let json = """
+        {
+          "id": "\(id.uuidString)",
+          "batchID": "\(batchID.uuidString)",
+          "selectionIndex": 0,
+          "createdAtMilliseconds": 1,
+          "safeDisplayName": "legacy.dylib",
+          "declaredExtension": "dylib",
+          "reportedByteCount": 4,
+          "byteCount": 4,
+          "sha256": "\(String(repeating: "d", count: 64))",
+          "stagedObjectID": "\(UUID().uuidString)",
+          "transferStatus": "staged",
+          "inspectionStatus": "ready"
+        }
+        """.data(using: .utf8)!
+        let material = try JSONDecoder().decode(ImportedMaterialRecord.self, from: json)
+        XCTAssertEqual(material.reportPersistenceState, .notRequested)
+        XCTAssertNil(material.reportReference)
     }
 
     func testReadyMaterialWithReportPersistenceFailureDerivesCompletedWithIssues() {

@@ -172,6 +172,8 @@ public final class ReportStore: @unchecked Sendable {
     private let objectsURL: URL
     private let fileManager: FileManager
     private let directoryHandle: POSIXDirectoryHandle
+    private let temporaryDirectoryHandle: POSIXDirectoryHandle
+    private let objectsDirectoryHandle: POSIXDirectoryHandle
     private let rootLock: POSIXDirectoryFileLock
     private let recoveryBarrier: POSIXDirectoryFileLock
 
@@ -193,7 +195,11 @@ public final class ReportStore: @unchecked Sendable {
             try fileManager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: objectsURL.path)
             #endif
             let handle = try POSIXDirectoryHandle(rootURL: rootURL)
+            let temporaryHandle = try POSIXDirectoryHandle(parentDirectoryHandle: handle, childName: "tmp")
+            let objectsHandle = try POSIXDirectoryHandle(parentDirectoryHandle: handle, childName: "objects")
             self.directoryHandle = handle
+            self.temporaryDirectoryHandle = temporaryHandle
+            self.objectsDirectoryHandle = objectsHandle
             self.rootLock = try POSIXDirectoryFileLock(
                 directoryHandle: handle, lockFileName: ".wqhd-report-root.lock", fileManager: fileManager
             )
@@ -223,7 +229,8 @@ public final class ReportStore: @unchecked Sendable {
         inspectorVersion: String = "static-inspector-v1",
         rulesetVersion: String = "default-v1"
     ) throws -> ReportReference {
-        guard sourceByteCount > 0, ReportReference.isDigest(sourceSHA256) else {
+        guard sourceByteCount > 0, report.byteCount == sourceByteCount,
+              ReportReference.isDigest(sourceSHA256) else {
             throw ReportStoreError.invalidIdentity
         }
         let payload: Data
@@ -264,33 +271,50 @@ public final class ReportStore: @unchecked Sendable {
         try validateDirectory(objectsURL)
 
         let name = reportID.uuidString.lowercased()
-        let partial = temporaryURL.appendingPathComponent(name + ".partial", isDirectory: true)
+        let partialName = name + ".partial"
+        let partial = temporaryURL.appendingPathComponent(partialName, isDirectory: true)
         let final = objectsURL.appendingPathComponent(name, isDirectory: true)
-        guard !fileManager.fileExists(atPath: partial.path), !fileManager.fileExists(atPath: final.path) else {
-            throw ReportStoreError.objectAlreadyExists
+        let created = partialName.withCString {
+            mkdirat(temporaryDirectoryHandle.descriptor, $0, mode_t(0o700))
+        }
+        guard created == 0 else {
+            if errno == EEXIST { throw ReportStoreError.objectAlreadyExists }
+            throw ReportStoreError.unavailable
         }
         do {
-            try fileManager.createDirectory(at: partial, withIntermediateDirectories: false)
-            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: partial.path)
-            let payloadURL = partial.appendingPathComponent("payload.json")
-            let envelopeURL = partial.appendingPathComponent("envelope.json")
-            try payload.write(to: payloadURL, options: [])
-            try envelopeData.write(to: envelopeURL, options: [])
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: payloadURL.path)
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: envelopeURL.path)
+            let partialHandle = try POSIXDirectoryHandle(
+                parentDirectoryHandle: temporaryDirectoryHandle, childName: partialName
+            )
+            try writeRegularFile("payload.json", data: payload, in: partialHandle)
+            try writeRegularFile("envelope.json", data: envelopeData, in: partialHandle)
             #if os(iOS)
-            try fileManager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: payloadURL.path)
-            try fileManager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: envelopeURL.path)
+            try fileManager.setAttributes([.protectionKey: FileProtectionType.complete],
+                                          ofItemAtPath: partial.appendingPathComponent("payload.json").path)
+            try fileManager.setAttributes([.protectionKey: FileProtectionType.complete],
+                                          ofItemAtPath: partial.appendingPathComponent("envelope.json").path)
             #endif
-            let verifiedPayload = try Data(contentsOf: payloadURL, options: [.mappedIfSafe])
-            let verifiedEnvelope = try Data(contentsOf: envelopeURL, options: [.mappedIfSafe])
+            let verifiedPayload = try readRegularFile(
+                "payload.json", in: partialHandle, maximumBytes: Self.maximumPayloadBytes
+            )
+            let verifiedEnvelope = try readRegularFile(
+                "envelope.json", in: partialHandle, maximumBytes: Self.maximumEnvelopeBytes
+            )
             guard verifiedPayload.count == payload.count,
                   Self.sha256(verifiedPayload) == payloadDigest,
                   verifiedEnvelope == envelopeData,
                   Self.sha256(verifiedEnvelope) == reference.envelopeSHA256 else {
                 throw ReportStoreError.digestMismatch
             }
-            try fileManager.moveItem(at: partial, to: final)
+            let moved = partialName.withCString { source in
+                name.withCString { destination in
+                    renameat(temporaryDirectoryHandle.descriptor, source,
+                             objectsDirectoryHandle.descriptor, destination)
+                }
+            }
+            guard moved == 0 else {
+                if errno == EEXIST { throw ReportStoreError.objectAlreadyExists }
+                throw ReportStoreError.unavailable
+            }
             try validateDirectory(final)
             return reference
         } catch let error as ReportStoreError {
@@ -319,11 +343,17 @@ public final class ReportStore: @unchecked Sendable {
         catch { throw ReportStoreError.unavailable }
         defer { rootLease.release() }
 
-        let folder = objectsURL.appendingPathComponent(reference.reportID.uuidString.lowercased(), isDirectory: true)
         do {
-            try validateDirectory(folder)
-            let envelopeData = try Data(contentsOf: folder.appendingPathComponent("envelope.json"), options: [.mappedIfSafe])
-            let payload = try Data(contentsOf: folder.appendingPathComponent("payload.json"), options: [.mappedIfSafe])
+            let objectHandle = try POSIXDirectoryHandle(
+                parentDirectoryHandle: objectsDirectoryHandle,
+                childName: reference.reportID.uuidString.lowercased()
+            )
+            let envelopeData = try readRegularFile(
+                "envelope.json", in: objectHandle, maximumBytes: Self.maximumEnvelopeBytes
+            )
+            let payload = try readRegularFile(
+                "payload.json", in: objectHandle, maximumBytes: Self.maximumPayloadBytes
+            )
             guard Int64(envelopeData.count) == reference.envelopeByteCount,
                   Self.sha256(envelopeData) == reference.envelopeSHA256,
                   Int64(payload.count) == reference.payloadByteCount,
@@ -396,6 +426,81 @@ public final class ReportStore: @unchecked Sendable {
             removedPartialCount: partialCount, removedOrphanCount: orphanCount,
             skippedBecauseReferenceAuditFailed: false
         )
+    }
+
+    private func writeRegularFile(
+        _ name: String,
+        data: Data,
+        in directory: POSIXDirectoryHandle
+    ) throws {
+        let descriptor = name.withCString {
+            openat(directory.descriptor, $0,
+                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                   mode_t(0o600))
+        }
+        guard descriptor >= 0 else { throw ReportStoreError.unavailable }
+        defer { _ = close(descriptor) }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              metadata.st_uid == geteuid(),
+              metadata.st_nlink == 1,
+              (metadata.st_mode & mode_t(0o7777)) == mode_t(0o600) else {
+            throw ReportStoreError.unsafeFilesystemObject
+        }
+        var offset = 0
+        while offset < data.count {
+            let written = data.withUnsafeBytes { buffer -> Int in
+                guard let base = buffer.baseAddress else { return -1 }
+                return write(descriptor, base.advanced(by: offset), data.count - offset)
+            }
+            if written < 0 && errno == EINTR { continue }
+            guard written > 0 else { throw ReportStoreError.unavailable }
+            offset += written
+        }
+    }
+
+    private func readRegularFile(
+        _ name: String,
+        in directory: POSIXDirectoryHandle,
+        maximumBytes: Int
+    ) throws -> Data {
+        let descriptor = name.withCString {
+            openat(directory.descriptor, $0,
+                   O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, mode_t(0))
+        }
+        guard descriptor >= 0 else {
+            if errno == ENOENT { throw ReportStoreError.objectMissing }
+            throw ReportStoreError.unsafeFilesystemObject
+        }
+        defer { _ = close(descriptor) }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              metadata.st_uid == geteuid(),
+              metadata.st_nlink == 1,
+              (metadata.st_mode & mode_t(0o7777)) == mode_t(0o600),
+              metadata.st_size > 0,
+              metadata.st_size <= Int64(maximumBytes) else {
+            throw ReportStoreError.unsafeFilesystemObject
+        }
+        var result = Data()
+        result.reserveCapacity(Int(metadata.st_size))
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                read(descriptor, bytes.baseAddress, bytes.count)
+            }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw ReportStoreError.corruptObject
+            }
+            guard result.count <= maximumBytes - count else { throw ReportStoreError.payloadTooLarge }
+            result.append(contentsOf: buffer.prefix(count))
+        }
+        guard result.count == Int(metadata.st_size) else { throw ReportStoreError.corruptObject }
+        return result
     }
 
     private func validateDirectory(_ url: URL) throws {

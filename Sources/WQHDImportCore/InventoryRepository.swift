@@ -637,8 +637,14 @@ public final class JSONInventoryRepository: InventoryRepository, @unchecked Send
             let current = try JSONDecoder().decode(InventorySnapshot.self, from: currentData)
             if current.writerProtocolEpoch == InventorySnapshot.currentWriterProtocolEpoch {
                 try Self.validate(current)
-            } else if current.writerProtocolEpoch == 1 || current.writerProtocolEpoch == 2 {
-                try writeValidated(Self.migrateProtocolV1Snapshot(current), to: manifestURL)
+            } else if current.writerProtocolEpoch == 1 || current.writerProtocolEpoch == 2 || current.writerProtocolEpoch == 3 {
+                let migrated: InventorySnapshot
+                if current.writerProtocolEpoch == 3 {
+                    migrated = try Self.migrateProtocolV3Snapshot(current)
+                } else {
+                    migrated = try Self.migrateProtocolV1Snapshot(current)
+                }
+                try writeValidated(migrated, to: manifestURL)
             } else {
                 throw InventoryRepositoryError.unsupportedWriterProtocolEpoch(current.writerProtocolEpoch)
             }
