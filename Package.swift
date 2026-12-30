@@ -11,9 +11,12 @@ let package = Package(
         .library(name: "WQHDImportCapabilityBridge", targets: ["WQHDImportCapabilityBridge"]),
         .executable(name: "WQHDLockProbe", targets: ["WQHDLockProbe"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.3.1")
+    ],
     targets: [
         .target(name: "WQHDImportCore", dependencies: ["WQHDCoreByteViewPrototype"]),
-        .target(name: "WQHDCapabilityCore"),
+        .target(name: "WQHDCapabilityCore", dependencies: [.product(name: "Crypto", package: "swift-crypto")]),
         .target(name: "WQHDImportCapabilityBridge", dependencies: ["WQHDImportCore", "WQHDCoreByteViewPrototype", "WQHDCapabilityCore"]),
         .executableTarget(name: "WQHDLockProbe"),
         .testTarget(name: "WQHDImportCoreTests", dependencies: ["WQHDImportCore"]),

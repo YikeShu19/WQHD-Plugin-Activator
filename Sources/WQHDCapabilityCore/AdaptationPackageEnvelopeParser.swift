@@ -10,17 +10,24 @@ public struct AdaptationPackageEnvelopeParser: Sendable {
         guard budget.isValid else { throw AdaptationEnvelopeParserError.invalidBudget }
         guard !data.isEmpty else { throw AdaptationEnvelopeParserError.emptyInput }
         guard data.count <= budget.maximumBytes else { throw AdaptationEnvelopeParserError.tooLarge }
-        guard String(data: data, encoding: .utf8) != nil else { throw AdaptationEnvelopeParserError.invalidUTF8 }
-        if data.starts(with: [0xEF, 0xBB, 0xBF]) { throw AdaptationEnvelopeParserError.byteOrderMark }
-        var scanner = DuplicateKeyScanner(Array(data))
-        try scanner.validate()
-        let root: AdaptationJSONValue
-        do { root = try JSONDecoder().decode(AdaptationJSONValue.self, from: data) }
-        catch { throw AdaptationEnvelopeParserError.malformedJSON }
-        var nodes = 0
-        try Self.measure(root, depth: 0, budget: budget, nodes: &nodes)
-        guard root.objectValue != nil else { throw AdaptationEnvelopeParserError.malformedJSON }
-        return AdaptationPackageEnvelope(rawBytes: data, rawSHA256: digest, root: root)
+        do {
+            let scanned = try AdaptationJSONScanner(budget: budget).scan(data)
+            let root = scanned.tree.semanticProjection
+            guard root.objectValue != nil else { throw AdaptationEnvelopeParserError.malformedJSON }
+            _ = digest
+            return AdaptationPackageEnvelope(rawBytes: data,
+                rawSHA256: scanned.tree.source.sha256, root: root)
+        } catch AdaptationJSONScannerError.duplicateObjectKey {
+            throw AdaptationEnvelopeParserError.duplicateObjectKey
+        } catch AdaptationJSONScannerError.resourceLimit {
+            throw AdaptationEnvelopeParserError.resourceLimit
+        } catch AdaptationJSONScannerError.invalidUTF8 {
+            throw AdaptationEnvelopeParserError.invalidUTF8
+        } catch AdaptationJSONScannerError.byteOrderMark {
+            throw AdaptationEnvelopeParserError.byteOrderMark
+        } catch {
+            throw AdaptationEnvelopeParserError.malformedJSON
+        }
     }
     private static func measure(_ value: AdaptationJSONValue, depth: Int, budget: AdaptationResourceBudget, nodes: inout Int) throws {
         nodes += 1

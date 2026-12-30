@@ -16,6 +16,12 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
             return AdaptationPackageSemanticValidation(featureGraphs: [], formatProfiles: [], formatSamples: [:], rawFormatSamples: [:], recommendations: .init(items: [], isAdvisoryOnly: true),
                 issues: [.init(code: "WQADP-SCH-004", status: .fail, path: "$.features")])
         }
+        let rawTree: AdaptationJSONRawSyntaxTree? = {
+            let byteCount = max(envelope.rawBytes.count, 1)
+            let budget = AdaptationResourceBudget(maximumBytes: byteCount, maximumDepth: 256,
+                maximumNodes: 1_000_000, maximumStringBytes: byteCount, maximumArrayItems: 1_000_000)
+            return try? AdaptationJSONScanner(budget: budget).scan(envelope.rawBytes).tree
+        }()
         var graphDefinitions: [AdaptationFeatureGraphDefinition] = []
         var formats: [AdaptationValidationResult] = []
         var parsedSamples: [String: AdaptationFormatSampleResult] = [:]
@@ -98,14 +104,14 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 continue
             }
             let profile = AdaptationDataFormatProfile(formatID: formatID,
-                revision: Self.integer(format["revision"]) ?? 1,
+                revision: Self.integer(format["revision"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/revision")) ?? 1,
                 containerFormat: container, encoding: encoding, schemaVersion: schema,
                 compressionState: format["compression"]?.stringValue ?? "UNKNOWN",
                 encryptionState: format["encryption"]?.stringValue ?? "UNKNOWN",
                 parserProfileID: parser, parserProfileVersion: format["parser_profile_version"]?.stringValue ?? "UNKNOWN",
-                maximumLength: Self.integer(constraints["maximum_length"]),
-                maximumDepth: Self.integer(constraints["maximum_depth"]),
-                maximumEntries: Self.integer(constraints["maximum_entries"]),
+                maximumLength: Self.integer(constraints["maximum_length"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_length")),
+                maximumDepth: Self.integer(constraints["maximum_depth"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_depth")),
+                maximumEntries: Self.integer(constraints["maximum_entries"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_entries")),
                 duplicateKeyPolicy: format["duplicate_key_policy"]?.stringValue ?? "UNKNOWN",
                 unknownFieldPolicy: format["unknown_field_policy"]?.stringValue ?? "UNKNOWN",
                 truncationPolicy: format["truncation_policy"]?.stringValue ?? "UNKNOWN",
@@ -207,11 +213,11 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
         guard let value else { return [] }
         return stringArray(value)
     }
-    private static func integer(_ value: AdaptationJSONValue?) -> Int? {
-        guard case .number(let number) = value, number.isFinite,
-              number.rounded(.towardZero) == number,
-              number >= Double(Int.min), number < 9_223_372_036_854_775_808.0 else { return nil }
-        return Int(number)
+    private static func integer(_ value: AdaptationJSONValue?, rawLexeme: String?) -> Int? {
+        guard let rawLexeme else { return nil }
+        guard case .integer(let exact) = AdaptationJSONExactIntegerParser.int64(rawLexeme),
+              exact >= Int64(Int.min), exact <= Int64(Int.max) else { return nil }
+        return Int(exact)
     }
     private static func references(_ value: AdaptationJSONValue?) -> [String]? {
         guard let values = value?.arrayValue else { return value == nil ? [] : nil }
