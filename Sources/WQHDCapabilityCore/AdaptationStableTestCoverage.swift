@@ -57,7 +57,7 @@ ADP-FMT-016|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-017|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-018|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-019|V06|单元、契约/集成|NOT_ASSERTED|
-ADP-FMT-020|V06|单元、契约/集成|NOT_ASSERTED|
+ADP-FMT-020|V06|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testUnsupportedSchemaVersionIsRejected
 ADP-FMT-021|V06|单元、契约/集成|NOT_ASSERTED|
 ADP-FMT-022|V06|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testUnknownEncryptionStateRemainsUnknown
 ADP-FMT-023|V06|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testUnverifiedRoundTripRemainsUnknown
