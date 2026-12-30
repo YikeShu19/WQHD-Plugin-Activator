@@ -89,7 +89,11 @@ public struct AdaptationDataFormatProfileValidator: Sendable {
     public func validate(_ profile: AdaptationDataFormatProfile) -> AdaptationValidationResult {
         var issues: [AdaptationValidationIssue] = []
         if !profile.isStructurallyValid { issues.append(.init(code: "WQADP-FMT-006", status: .fail, path: profile.formatID)) }
-        if profile.encoding == "UNKNOWN" || profile.containerFormat == "UNKNOWN" ||
+        let supportedContainers: Set<String> = ["PLIST", "JSON", "SQLITE", "PROTOBUF", "CUSTOM_BINARY", "KEY_VALUE"]
+        let supportedEncodings: Set<String> = ["UTF-8", "UTF8", "UTF-16", "UTF16", "BINARY"]
+        let container = profile.containerFormat.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let encoding = profile.encoding.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !supportedContainers.contains(container) || !supportedEncodings.contains(encoding) ||
             profile.parserProfileVersion == "UNKNOWN" || profile.duplicateKeyPolicy == "UNKNOWN" ||
             profile.unknownFieldPolicy == "UNKNOWN" || profile.truncationPolicy == "UNKNOWN" {
             issues.append(.init(code: "WQADP-FMT-002", status: .unknown, path: profile.formatID))

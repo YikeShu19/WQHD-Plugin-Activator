@@ -46,7 +46,7 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         XCTAssertThrowsError(try parsed(Data("{".utf8)))
         XCTAssertThrowsError(try parsed(Data("[1,2]".utf8)))
     }
-    func testRejectsDepthAndNodeBudget() {
+    func testRejectsExcessiveDepth() {
         let b = AdaptationResourceBudget(maximumBytes: 100, maximumDepth: 1, maximumNodes: 10, maximumStringBytes: 10, maximumArrayItems: 10)
         XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: b).parse(Data("{\"a\":{\"b\":1}}".utf8)))
     }
