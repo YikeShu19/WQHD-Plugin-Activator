@@ -443,4 +443,13 @@ final class AdaptationStableCoverageSupplementTests: XCTestCase {
         XCTAssertEqual(result.status, .unknown)
         XCTAssertTrue(result.issues.contains { $0.code == "WQADP-TRU-010" })
     }
+
+    func testUnknownFeatureKeyRoleIsRejected() throws {
+        let json = "{\"schema_version\":\"1.0\",\"manifest\":{},\"target\":{},\"features\":[{\"feature_id\":\"f.synthetic\",\"key_group\":{\"completeness\":\"ALL_REQUIRED\",\"partial_write_allowed\":false,\"keys\":[{\"key_id\":\"k.synthetic\",\"role\":\"ALIEN\",\"value_type\":\"boolean\",\"presence_semantics\":\"UNKNOWN\",\"write_policy\":\"FORBIDDEN\",\"evidence_refs\":[]}]}}],\"evidence\":[]}"
+        let issues = try schemaIssues(json)
+        XCTAssertTrue(issues.contains {
+            $0.code == "WQADP-SCH-009" && $0.path == "$.features[0].key_group.keys[0].role"
+        })
+    }
+
 }

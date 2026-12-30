@@ -49,14 +49,14 @@ ADP-GRP-008|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-009|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-010|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDerivedAndObservationOnlyMustRemainForbidden
 ADP-GRP-011|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDerivedAndObservationOnlyMustRemainForbidden
-ADP-GRP-012|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-012|V05|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testUnknownFeatureKeyRoleIsRejected
 ADP-GRP-013|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphBoundaryTests.testDuplicateKeyIdentifiersWithinFeatureFailClosed
 ADP-GRP-014|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphBoundaryTests.testDuplicateKeyPathsWithinFeatureFailClosed
 ADP-GRP-015|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testPartialWriteIsRejected
 ADP-GRP-016|V05|单元、契约/集成|NOT_ASSERTED|
 ADP-GRP-017|V05|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testFeatureGraphKeyOrderDoesNotChangeResult
 ADP-GRP-018|V05|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testFeatureGraphSameKeyDeclaredWithDifferentRolesFails
-ADP-GRP-019|V05|单元、契约/集成|NOT_ASSERTED|
+ADP-GRP-019|V05|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testFeatureGraphIndependentDAGBranchesPass
 ADP-GRP-020|V05|单元、契约/集成|DIRECT_UNIT|AdaptationFeatureGraphAndFormatTests.testDependencyCycleIsRejected
 ADP-GRP-021|V05|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testFeatureGraphThreeNodeDependencyCycleFails
 ADP-GRP-022|V05|单元、契约/集成|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testFeatureGraphIndependentDAGBranchesPass
@@ -148,7 +148,7 @@ ADP-LC-023|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-LC-024|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-LC-025|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-LC-026|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-LC-027|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-LC-027|V08/V09|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testUnknownTimeSourceRemainsUnknown
 ADP-LC-028|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-LC-029|V08/V09|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationPackageValidatorTests.testFreshnessOnlyInvalidatesMatchingScope
 ADP-LC-030|V08/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
@@ -203,7 +203,7 @@ ADP-RMT-030|V03/V09/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-031|V03/V09/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-032|V04/V03|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-033|V07/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-RMT-034|V03/V12|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-RMT-034|V03/V12|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationStableCoverageSupplementTests.testUnknownRevocationSnapshotRemainsUnknown
 ADP-RMT-035|V03/V09/V13|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-RMT-036|V03/V09|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-ISO-001|V11/V12|契约/集成、系统模拟|NOT_ASSERTED|
