@@ -5,13 +5,18 @@ import XCTest
 final class AdaptationJSONTokenScannerTests: XCTestCase {
     private let budget = AdaptationResourceBudget(maximumBytes: 4096, maximumDepth: 32, maximumNodes: 256, maximumStringBytes: 1024, maximumArrayItems: 128)
     func testStrictScanProducesByteBoundNodesAndMembers() throws {
-        let data = Data("{\"a\":[1,true]}".utf8)
+        let data = Data("{\"a\":[1,true],\"nested\":{\"b\":2}}".utf8)
         let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
         XCTAssertEqual(tree.rootNodeID, 0)
         XCTAssertEqual(tree.source.byteCount, data.count)
         XCTAssertEqual(tree.members.first?.decodedName, "a")
         XCTAssertEqual(tree.members.first?.colonSpan.count, 1)
         XCTAssertEqual(tree.members.first?.valueSpan, tree.node(id: tree.members.first!.valueNodeID)?.span)
+        XCTAssertEqual(tree.members.map(\.decodedName), ["a", "nested", "b"])
+        XCTAssertTrue(tree.members.allSatisfy { member in
+            tree.node(id: member.valueNodeID)?.span == member.valueSpan
+        })
+        XCTAssertEqual(tree.numberLexeme(at: "/nested/b"), "2")
         XCTAssertEqual(tree.numberLexeme(at: "/a/0"), "1")
         XCTAssertTrue(tree.nodes.allSatisfy { $0.span.upperBound <= data.count })
         XCTAssertNoThrow(try tree.validateInvariants(data: data))

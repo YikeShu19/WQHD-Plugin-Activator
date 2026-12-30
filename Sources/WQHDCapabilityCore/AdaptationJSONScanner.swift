@@ -236,6 +236,7 @@ public struct AdaptationJSONScanner: Sendable {
                         guard nodes.indices.contains(childID), nodes[childID].id == childID else {
                             throw AdaptationJSONScannerError.invalidSpan
                         }
+                        let childNode = nodes[childID]
                         let member = AdaptationJSONRawMember(parentObjectID: id, decodedName: key,
                             keySpan: try AdaptationJSONByteRange(lowerBound: keyStart, upperBound: keyEnd),
                             colonSpan: try AdaptationJSONByteRange(lowerBound: colonStart, upperBound: colonStart + 1),
@@ -511,10 +512,6 @@ public enum AdaptationJSONUInt64Result: Sendable, Equatable {
     case value(UInt64), notInteger, outOfRange, invalid
 }
 
-public struct AdaptationJSONUnknownField: Sendable, Equatable {
-    public let pointer: String
-    public let rawMemberBytes: Data
-}
 public struct AdaptationJSONSchemaProfileKey: Sendable, Equatable, Hashable {
     public let formatID: String
     public let parserProfileID: String
