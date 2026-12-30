@@ -113,7 +113,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 for (j, keyValue) in keys.enumerated() {
                     let kp = path+".key_group.keys[\(j)]"
                     guard let key = keyValue.objectValue else { issue("WQADP-SCH-004", kp); continue }
-                    check(key, allowed: ["key_id","key_path","role","value_type","allowed_values","constraints","default_state","presence_semantics","format_profile_ref","write_policy","restore_semantics","evidence_refs"],
+                    check(key, allowed: ["key_id","key_path","role","value_type","allowed_values","constraints","default_state","presence_semantics","format_profile_ref","path_location","write_policy","restore_semantics","evidence_refs"],
                           required: ["key_id","role","value_type","presence_semantics","write_policy","evidence_refs"],
                           path: kp, issue: issue)
                     for name in ["key_id","role","value_type","presence_semantics","write_policy"] { requireString(key[name], kp+"."+name, issue) }
@@ -132,6 +132,24 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                         }
                     }
                     if let profileRef = key["format_profile_ref"]?.stringValue { referencedFormats.insert(profileRef) }
+                    if let locationValue = key["path_location"] {
+                        let locationPath = kp+".path_location"
+                        guard let location = locationValue.objectValue else {
+                            issue("WQADP-SCH-004", locationPath); continue
+                        }
+                        check(location, allowed: ["location_type","relative_locator"],
+                            required: ["location_type"], path: locationPath, issue: issue)
+                        guard let rawType = location["location_type"]?.stringValue,
+                              let type = AdaptationPathLocationType(rawValue: rawType) else {
+                            issue("WQADP-SCH-009", locationPath+".location_type"); continue
+                        }
+                        let locator = location["relative_locator"]?.stringValue
+                        if location["relative_locator"] != nil && locator == nil {
+                            issue("WQADP-SCH-004", locationPath+".relative_locator")
+                        } else if !AdaptationPathLocation(locationType: type, relativeLocator: locator).isStructurallyValid {
+                            issue("WQADP-SCH-004", locationPath)
+                        }
+                    }
                     if let values = key["allowed_values"], values.arrayValue == nil { issue("WQADP-SCH-004", kp+".allowed_values") }
                     if key["constraints"] != nil { requireStringArray(key["constraints"], kp+".constraints", issue) }
                     if key["evidence_refs"] != nil { requireStringArray(key["evidence_refs"], kp+".evidence_refs", issue) }
@@ -142,19 +160,23 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 }
             }
             if let format = feature["data_format"]?.objectValue {
-                check(format, allowed: ["format_id","container_format","encoding","schema_version","compression","encryption","parser_profile_id","parser_profile_version","structural_constraints","unknown_field_policy","duplicate_key_policy","truncation_policy","round_trip_guarantee","semantic_validation_rules","evidence_refs"],
-                      required: ["format_id","container_format","encoding","schema_version","parser_profile_id","round_trip_guarantee"],
+                check(format, allowed: ["format_id","revision","container_format","encoding","schema_version","compression","encryption","parser_profile_id","parser_profile_version","structural_constraints","unknown_field_policy","duplicate_key_policy","truncation_policy","round_trip_guarantee","semantic_validation_rules","evidence_refs"],
+                      required: ["format_id","revision","container_format","encoding","schema_version","compression","encryption","parser_profile_id","parser_profile_version","structural_constraints","unknown_field_policy","duplicate_key_policy","truncation_policy","round_trip_guarantee","semantic_validation_rules","evidence_refs"],
                       path: path+".data_format", issue: issue)
-                for name in ["format_id","container_format","encoding","schema_version","parser_profile_id","round_trip_guarantee"] {
+                for name in ["format_id","container_format","encoding","schema_version","compression","encryption","parser_profile_id","parser_profile_version","unknown_field_policy","duplicate_key_policy","truncation_policy","round_trip_guarantee"] {
                     requireString(format[name], path+".data_format."+name, issue)
                 }
                 if let formatID = format["format_id"]?.stringValue, !formatIDs.insert(formatID).inserted {
                     issue("WQADP-SCH-008", path+".data_format.format_id")
                 }
+                if format["revision"] != nil && !isPositiveInteger(format["revision"]) {
+                    issue("WQADP-SCH-004", path+".data_format.revision")
+                }
                 if let constraintsValue = format["structural_constraints"] {
                     if let constraints = constraintsValue.objectValue {
                         check(constraints, allowed: ["maximum_length","maximum_depth","maximum_entries"],
-                            required: [], path: path+".data_format.structural_constraints", issue: issue)
+                            required: ["maximum_length","maximum_depth","maximum_entries"],
+                            path: path+".data_format.structural_constraints", issue: issue)
                         for name in ["maximum_length","maximum_depth","maximum_entries"] where constraints[name] != nil {
                             if !isPositiveInteger(constraints[name]) {
                                 issue("WQADP-SCH-004", path+".data_format.structural_constraints."+name)
@@ -167,7 +189,10 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 let policyValues: [String: Set<String>] = [
                     "unknown_field_policy": ["PRESERVE_READ_ONLY","REJECT","UNKNOWN"],
                     "duplicate_key_policy": ["REJECT","UNKNOWN"],
-                    "truncation_policy": ["REJECT","UNKNOWN"]
+                    "truncation_policy": ["REJECT","UNKNOWN"],
+                    "compression": ["NONE","COMPRESSED","UNKNOWN"],
+                    "encryption": ["NONE","ENCRYPTED","UNKNOWN"],
+                    "round_trip_guarantee": ["VERIFIED","NOT_TESTED","FAILED","UNKNOWN"]
                 ]
                 for (name, allowedValues) in policyValues {
                     if let raw = format[name]?.stringValue, !allowedValues.contains(raw) {
@@ -179,6 +204,16 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 }
                 if format["evidence_refs"] != nil {
                     requireStringArray(format["evidence_refs"], path+".data_format.evidence_refs", issue)
+                    let refs = stringValues(format["evidence_refs"])
+                    if Set(refs).count != refs.count {
+                        issue("WQADP-EVD-009", path+".data_format.evidence_refs")
+                    }
+                }
+                if format["semantic_validation_rules"] != nil {
+                    let rules = stringValues(format["semantic_validation_rules"])
+                    if Set(rules).count != rules.count {
+                        issue("WQADP-SCH-008", path+".data_format.semantic_validation_rules")
+                    }
                 }
             }
         }

@@ -21,16 +21,37 @@ public struct AdaptationFeatureGraphDefinition: Codable, Hashable, Sendable {
     public let requires: [String]
     public let conflictsWith: [String]
     public let supersedes: [String]
+    public let evidenceRefs: [String]
     public let recommends: [String]?
     public let conditionalOn: AdaptationConditionExpression?
     public let partialWriteAllowed: Bool
     public init(featureID: String, keys: [AdaptationFeatureKeyDefinition], requires: [String] = [],
-                conflictsWith: [String] = [], supersedes: [String] = [], recommends: [String]? = nil,
-                conditionalOn: AdaptationConditionExpression? = nil, partialWriteAllowed: Bool = false) {
+                conflictsWith: [String] = [], supersedes: [String] = [], evidenceRefs: [String] = [],
+                recommends: [String]? = nil, conditionalOn: AdaptationConditionExpression? = nil,
+                partialWriteAllowed: Bool = false) {
         self.featureID = featureID; self.keys = keys; self.requires = requires
         self.conflictsWith = conflictsWith; self.supersedes = supersedes
-        self.recommends = recommends; self.conditionalOn = conditionalOn
+        self.evidenceRefs = evidenceRefs; self.recommends = recommends; self.conditionalOn = conditionalOn
         self.partialWriteAllowed = partialWriteAllowed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case featureID, keys, requires, conflictsWith, supersedes, evidenceRefs, recommends, conditionalOn, partialWriteAllowed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            featureID: try c.decode(String.self, forKey: .featureID),
+            keys: try c.decode([AdaptationFeatureKeyDefinition].self, forKey: .keys),
+            requires: try c.decodeIfPresent([String].self, forKey: .requires) ?? [],
+            conflictsWith: try c.decodeIfPresent([String].self, forKey: .conflictsWith) ?? [],
+            supersedes: try c.decodeIfPresent([String].self, forKey: .supersedes) ?? [],
+            evidenceRefs: try c.decodeIfPresent([String].self, forKey: .evidenceRefs) ?? [],
+            recommends: try c.decodeIfPresent([String].self, forKey: .recommends),
+            conditionalOn: try c.decodeIfPresent(AdaptationConditionExpression.self, forKey: .conditionalOn),
+            partialWriteAllowed: try c.decodeIfPresent(Bool.self, forKey: .partialWriteAllowed) ?? false
+        )
     }
 }
 public struct AdaptationFeatureGraphResult: Codable, Hashable, Sendable {
@@ -57,6 +78,19 @@ public struct AdaptationFeatureGraphValidator: Sendable {
                 if key.presenceSemantics == .unknown || key.valueType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     issues.append(.init(code: "WQADP-GRP-013", status: .unknown, path: feature.featureID+"."+key.keyID))
                 }
+                if let keyPath = key.keyPath,
+                   keyPath.hasPrefix("/") || keyPath.hasPrefix("~/") || keyPath.contains("\\") ||
+                    keyPath.contains("://") || keyPath.lowercased().hasPrefix("file:") ||
+                    Self.hasDrivePrefix(keyPath) ||
+                    keyPath.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) {
+                    issues.append(.init(code: "WQADP-FMT-028", status: .fail, path: feature.featureID+"."+key.keyID+".key_path"))
+                }
+                if key.keyPath != nil && key.pathLocation == nil {
+                    issues.append(.init(code: "WQADP-FMT-027", status: .unknown, path: feature.featureID+"."+key.keyID+".path_location"))
+                }
+                if let pathLocation = key.pathLocation, !pathLocation.isStructurallyValid {
+                    issues.append(.init(code: "WQADP-FMT-028", status: .fail, path: feature.featureID+"."+key.keyID+".path_location"))
+                }
                 if (key.role == .derived || key.role == .observationOnly) && key.writePolicy != .forbidden {
                     issues.append(.init(code: "WQADP-GRP-007", status: .fail, path: feature.featureID+"."+key.keyID))
                 }
@@ -81,6 +115,11 @@ public struct AdaptationFeatureGraphValidator: Sendable {
         return AdaptationFeatureGraphResult(status: issues.contains(where: { $0.status == .fail }) ? .fail :
             (issues.contains(where: { $0.status == .blocked }) ? .blocked : (issues.isEmpty ? .pass : .unknown)), issues: issues)
     }
+    private static func hasDrivePrefix(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        return bytes.count >= 2 && ((65...90).contains(bytes[0]) || (97...122).contains(bytes[0])) && bytes[1] == 58
+    }
+
     private func hasCycle(_ features: [AdaptationFeatureGraphDefinition],
                           relation: (AdaptationFeatureGraphDefinition) -> [String]) -> Bool {
         let map = Dictionary(features.map { ($0.featureID, $0) }, uniquingKeysWith: { first,_ in first })
@@ -111,14 +150,24 @@ public struct AdaptationDataFormatProfileValidator: Sendable {
             profile.unknownFieldPolicy == "UNKNOWN" || profile.truncationPolicy == "UNKNOWN" {
             issues.append(.init(code: "WQADP-FMT-002", status: .unknown, path: profile.formatID))
         }
-        if profile.compressionState == "UNKNOWN" || profile.encryptionState == "UNKNOWN" {
+        if !["PRESERVE_READ_ONLY", "REJECT", "UNKNOWN"].contains(profile.unknownFieldPolicy) ||
+            !["REJECT", "UNKNOWN"].contains(profile.duplicateKeyPolicy) ||
+            !["REJECT", "UNKNOWN"].contains(profile.truncationPolicy) {
+            issues.append(.init(code: "WQADP-FMT-006", status: .fail, path: profile.formatID))
+        }
+        if !["NONE", "COMPRESSED", "UNKNOWN"].contains(profile.compressionState) ||
+            !["NONE", "ENCRYPTED", "UNKNOWN"].contains(profile.encryptionState) {
+            issues.append(.init(code: "WQADP-FMT-009", status: .fail, path: profile.formatID))
+        } else if profile.compressionState == "UNKNOWN" || profile.encryptionState == "UNKNOWN" {
             issues.append(.init(code: "WQADP-FMT-009", status: .unknown, path: profile.formatID))
         }
         if profile.maximumLength == nil || profile.maximumDepth == nil || profile.maximumEntries == nil ||
             profile.evidenceRefs.isEmpty {
             issues.append(.init(code: "WQADP-FMT-006", status: .unknown, path: profile.formatID))
         }
-        if profile.roundTripGuarantee == "FAILED" {
+        if !["VERIFIED", "NOT_TESTED", "FAILED", "UNKNOWN"].contains(profile.roundTripGuarantee) {
+            issues.append(.init(code: "WQADP-FMT-010", status: .fail, path: profile.formatID))
+        } else if profile.roundTripGuarantee == "FAILED" {
             issues.append(.init(code: "WQADP-FMT-011", status: .fail, path: profile.formatID))
         } else if profile.roundTripGuarantee != "VERIFIED" {
             issues.append(.init(code: "WQADP-FMT-010", status: .unknown, path: profile.formatID))

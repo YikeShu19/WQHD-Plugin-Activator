@@ -5,16 +5,33 @@ public struct AdaptationFormatParserRegistration: Sendable, Equatable {
     public let profileID: String
     public let supportedVersions: Set<String>
     public let containers: Set<String>
-    public init(profileID: String, supportedVersions: Set<String>, containers: Set<String>) {
+    public let supportedSchemaVersions: Set<String>
+    public let supportedProfileRevisions: Set<Int>
+    public let encodings: Set<String>
+    public init(profileID: String, supportedVersions: Set<String>, containers: Set<String>,
+                supportedSchemaVersions: Set<String> = [], supportedProfileRevisions: Set<Int> = [],
+                encodings: Set<String> = []) {
         self.profileID = profileID
         self.supportedVersions = supportedVersions
         self.containers = Set(containers.map { $0.uppercased() })
+        self.supportedSchemaVersions = supportedSchemaVersions
+        self.supportedProfileRevisions = supportedProfileRevisions
+        self.encodings = Set(encodings.map { Self.canonicalEncoding($0) })
+    }
+
+    static func canonicalEncoding(_ value: String) -> String {
+        switch value.uppercased() {
+        case "UTF8": return "UTF-8"
+        case "UTF16": return "UTF-16"
+        default: return value.uppercased()
+        }
     }
 }
 
 public enum AdaptationFormatSampleError: Error, Equatable {
-    case unknownProfile, unsupportedVersion, unsupportedContainer, invalidBudget
-    case tooLarge, malformedSample, resourceLimit, unknownEncoding, encryptedOrCompressed
+    case unknownProfile, duplicateProfile, unsupportedVersion, unsupportedRevision, unsupportedSchemaVersion, unsupportedContainer, invalidBudget
+    case tooLarge, malformedSample, resourceLimit, unknownEncoding, encryptedOrCompressed, unsupportedPolicy
+    case unknownCompressionEvidence, compressionMismatch
 }
 
 public struct AdaptationFormatSampleResult: Codable, Hashable, Sendable, Equatable {
@@ -22,33 +39,119 @@ public struct AdaptationFormatSampleResult: Codable, Hashable, Sendable, Equatab
     public let rawBytes: Data
     public let readOnly: Bool
     public let unknownFieldPolicy: String
+    public let verificationState: AdaptationFormatVerificationState
+    public let roundTripState: AdaptationRoundTripVerificationState
+
+    public init(value: AdaptationJSONValue, rawBytes: Data, readOnly: Bool,
+                unknownFieldPolicy: String,
+                verificationState: AdaptationFormatVerificationState = .unknown,
+                roundTripState: AdaptationRoundTripVerificationState = .notTested) {
+        self.value = value
+        self.rawBytes = rawBytes
+        self.readOnly = readOnly
+        self.unknownFieldPolicy = unknownFieldPolicy
+        self.verificationState = verificationState
+        self.roundTripState = roundTripState
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case value, rawBytes, readOnly, unknownFieldPolicy, verificationState, roundTripState
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            value: try c.decode(AdaptationJSONValue.self, forKey: .value),
+            rawBytes: try c.decode(Data.self, forKey: .rawBytes),
+            readOnly: try c.decode(Bool.self, forKey: .readOnly),
+            unknownFieldPolicy: try c.decode(String.self, forKey: .unknownFieldPolicy),
+            verificationState: try c.decodeIfPresent(AdaptationFormatVerificationState.self, forKey: .verificationState) ?? .unknown,
+            roundTripState: try c.decodeIfPresent(AdaptationRoundTripVerificationState.self, forKey: .roundTripState) ?? .notTested
+        )
+    }
 }
 
 public struct AdaptationFormatParserRegistry: Sendable {
     private let registrations: [String: AdaptationFormatParserRegistration]
+    private let duplicateProfileIDs: Set<String>
     public init(registrations: [AdaptationFormatParserRegistration]) {
-        self.registrations = Dictionary(registrations.map { ($0.profileID, $0) },
-                                        uniquingKeysWith: { first, _ in first })
+        let grouped = Dictionary(grouping: registrations, by: \.profileID)
+        self.duplicateProfileIDs = Set(grouped.filter { $0.value.count != 1 }.keys)
+        self.registrations = Dictionary(grouped.compactMap { key, values in
+            values.count == 1 ? values.first.map { (key, $0) } : nil
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
+    public func validateCompatibility(_ profile: AdaptationDataFormatProfile) -> AdaptationValidationResult {
+        guard !duplicateProfileIDs.contains(profile.parserProfileID),
+              let registration = registrations[profile.parserProfileID],
+              !registration.profileID.isEmpty, !registration.supportedVersions.isEmpty,
+              !registration.supportedProfileRevisions.isEmpty, !registration.supportedSchemaVersions.isEmpty,
+              !registration.containers.isEmpty, !registration.encodings.isEmpty else {
+            return .init(status: .unknown,
+                         issues: [.init(code: "WQADP-FMT-002", status: .unknown, path: profile.formatID)])
+        }
+        let descriptor = AdaptationFormatProfileCompatibilityDescriptor(
+            parserProfileID: registration.profileID,
+            supportedParserProfileVersions: registration.supportedVersions,
+            supportedProfileRevisions: registration.supportedProfileRevisions,
+            schemaVersions: registration.supportedSchemaVersions,
+            containers: registration.containers,
+            encodings: registration.encodings)
+        return AdaptationFormatProfileCompatibilityValidator().validate(profile, against: descriptor)
     }
 
     public func parse(_ data: Data, profile: AdaptationDataFormatProfile,
-                      budget: AdaptationResourceBudget) throws -> AdaptationFormatSampleResult {
+                      budget: AdaptationResourceBudget,
+                      compressionInspector: AdaptationCompressionEvidenceInspector? = nil) throws -> AdaptationFormatSampleResult {
         guard budget.isValid else { throw AdaptationFormatSampleError.invalidBudget }
-        guard let registration = registrations[profile.parserProfileID] else {
+        guard !duplicateProfileIDs.contains(profile.parserProfileID) else {
+            throw AdaptationFormatSampleError.duplicateProfile
+        }
+        guard let registration = registrations[profile.parserProfileID],
+              !registration.profileID.isEmpty, !registration.supportedVersions.isEmpty,
+              !registration.supportedProfileRevisions.isEmpty, !registration.supportedSchemaVersions.isEmpty,
+              !registration.containers.isEmpty, !registration.encodings.isEmpty else {
             throw AdaptationFormatSampleError.unknownProfile
         }
         guard registration.supportedVersions.contains(profile.parserProfileVersion) else {
             throw AdaptationFormatSampleError.unsupportedVersion
         }
+        guard registration.supportedProfileRevisions.contains(profile.revision) else {
+            throw AdaptationFormatSampleError.unsupportedRevision
+        }
+        guard registration.supportedSchemaVersions.contains(profile.schemaVersion) else {
+            throw AdaptationFormatSampleError.unsupportedSchemaVersion
+        }
         let container = profile.containerFormat.uppercased()
         guard registration.containers.contains(container) else {
             throw AdaptationFormatSampleError.unsupportedContainer
+        }
+        guard registration.encodings.contains(AdaptationFormatParserRegistration.canonicalEncoding(profile.encoding)) else {
+            throw AdaptationFormatSampleError.unknownEncoding
         }
         guard data.count <= budget.maximumBytes,
               profile.maximumLength.map({ data.count <= $0 }) ?? true else {
             throw AdaptationFormatSampleError.tooLarge
         }
-        guard profile.compressionState == "NONE", profile.encryptionState == "NONE" else {
+        guard profile.duplicateKeyPolicy == "REJECT", profile.truncationPolicy == "REJECT",
+              ["PRESERVE_READ_ONLY", "REJECT"].contains(profile.unknownFieldPolicy) else {
+            throw AdaptationFormatSampleError.unsupportedPolicy
+        }
+        guard profile.encryptionState == "NONE" else {
+            throw AdaptationFormatSampleError.encryptedOrCompressed
+        }
+        guard let compressionInspector else {
+            throw AdaptationFormatSampleError.unknownCompressionEvidence
+        }
+        let compression = compressionInspector.inspect(data, container: container)
+        guard let compressionMatches = compressionInspector.matchesDeclaredState(profile.compressionState,
+                                                                                  inspection: compression) else {
+            throw AdaptationFormatSampleError.unknownCompressionEvidence
+        }
+        guard compressionMatches else { throw AdaptationFormatSampleError.compressionMismatch }
+        guard profile.compressionState == "NONE" else {
+            // Detection is not decompression support. Compressed content remains read-only unsupported.
             throw AdaptationFormatSampleError.encryptedOrCompressed
         }
         let value: AdaptationJSONValue

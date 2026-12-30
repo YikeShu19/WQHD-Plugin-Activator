@@ -124,16 +124,21 @@ public struct AdaptationPackageValidationContext: Sendable {
     public let activeFeatureIDs: Set<String>?
     public let formatSamples: [String: Data]
     public let formatParserRegistry: AdaptationFormatParserRegistry?
+    public let compressionInspector: AdaptationCompressionEvidenceInspector?
+    public let semanticRuleRegistry: AdaptationSemanticRuleRegistry?
     public init(identity: AdaptationIdentityValidationInput? = nil, evidenceRecords: [EvidenceRecord]? = nil,
                 evidenceScope: TargetScope? = nil, evaluatedAt: Date,
                 observedInvalidatingEvents: Set<String> = [],
                 observedKeyStates: [String: AdaptationObservedKeyState] = [:],
                 activeFeatureIDs: Set<String>? = nil, formatSamples: [String: Data] = [:],
-                formatParserRegistry: AdaptationFormatParserRegistry? = nil) {
+                formatParserRegistry: AdaptationFormatParserRegistry? = nil,
+                compressionInspector: AdaptationCompressionEvidenceInspector? = nil,
+                semanticRuleRegistry: AdaptationSemanticRuleRegistry? = nil) {
         self.identity = identity; self.evidenceRecords = evidenceRecords; self.evidenceScope = evidenceScope
         self.evaluatedAt = evaluatedAt; self.observedInvalidatingEvents = observedInvalidatingEvents
         self.observedKeyStates = observedKeyStates; self.activeFeatureIDs = activeFeatureIDs
         self.formatSamples = formatSamples; self.formatParserRegistry = formatParserRegistry
+        self.compressionInspector = compressionInspector; self.semanticRuleRegistry = semanticRuleRegistry
     }
 }
 public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
@@ -147,17 +152,20 @@ public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
     public let formatSamples: [String: AdaptationFormatSampleResult]
     public let rawFormatSamples: [String: Data]
     public let evidenceLedger: AdaptationEvidenceLedgerResult?
+    public let recommendations: AdaptationRecommendationPresentation?
     public init(status: AdaptationValidationStatus, issues: [AdaptationValidationIssue],
                 trust: AdaptationTrustResult, freshness: AdaptationFreshnessResult,
                 identity: AdaptationIdentityMatchResult? = nil,
                 featureGraphs: [AdaptationFeatureGraphResult] = [],
                 formatProfiles: [AdaptationValidationResult] = [],
                 formatSamples: [String: AdaptationFormatSampleResult] = [:],
-                rawFormatSamples: [String: Data] = [:], evidenceLedger: AdaptationEvidenceLedgerResult? = nil) {
+                rawFormatSamples: [String: Data] = [:], evidenceLedger: AdaptationEvidenceLedgerResult? = nil,
+                recommendations: AdaptationRecommendationPresentation? = .init(items: [], isAdvisoryOnly: true)) {
         self.status = status; self.issues = issues; self.trust = trust; self.freshness = freshness
         self.identity = identity; self.featureGraphs = featureGraphs
         self.formatProfiles = formatProfiles; self.formatSamples = formatSamples
         self.rawFormatSamples = rawFormatSamples; self.evidenceLedger = evidenceLedger
+        self.recommendations = recommendations
     }
 }
 public enum AdaptationKeyRole: String, Codable, Hashable, CaseIterable, Sendable {
@@ -182,17 +190,20 @@ public struct AdaptationFeatureKeyDefinition: Codable, Hashable, Sendable {
     public let presenceSemantics: AdaptationPresenceSemantics
     public let formatProfileRef: String?
     public let evidenceRefs: [String]
+    public let pathLocation: AdaptationPathLocation?
     public let writePolicy: AdaptationWritePolicy
     public let restoreSemantics: String?
     public init(keyID: String, keyPath: String? = nil, role: AdaptationKeyRole, valueType: String,
                 allowedValues: [AdaptationJSONValue] = [], constraints: [String] = [],
                 defaultState: AdaptationJSONValue? = nil, presenceSemantics: AdaptationPresenceSemantics,
                 formatProfileRef: String? = nil, evidenceRefs: [String] = [],
+                pathLocation: AdaptationPathLocation? = nil,
                 writePolicy: AdaptationWritePolicy = .forbidden, restoreSemantics: String? = nil) {
         self.keyID = keyID; self.keyPath = keyPath; self.role = role; self.valueType = valueType
         self.allowedValues = allowedValues; self.constraints = constraints; self.defaultState = defaultState
         self.presenceSemantics = presenceSemantics; self.formatProfileRef = formatProfileRef
-        self.evidenceRefs = evidenceRefs; self.writePolicy = writePolicy; self.restoreSemantics = restoreSemantics
+        self.evidenceRefs = evidenceRefs; self.pathLocation = pathLocation
+        self.writePolicy = writePolicy; self.restoreSemantics = restoreSemantics
     }
     public var isStructurallyValid: Bool {
         !keyID.isEmpty && keyID.utf8.count <= 128 && (keyPath.map { $0.utf8.count <= 1024 } ?? true) &&
@@ -237,9 +248,15 @@ public struct AdaptationDataFormatProfile: Codable, Hashable, Sendable {
         self.semanticValidationRules = semanticValidationRules; self.evidenceRefs = evidenceRefs
     }
     public var isStructurallyValid: Bool {
-        !formatID.isEmpty && revision > 0 && !containerFormat.isEmpty && !encoding.isEmpty &&
-        !parserProfileID.isEmpty && (maximumLength.map { $0 > 0 } ?? true) &&
-        (maximumDepth.map { $0 > 0 } ?? true) && (maximumEntries.map { $0 > 0 } ?? true) &&
-        semanticValidationRules.count <= 128 && evidenceRefs.count <= 128
+        func token(_ value: String, limit: Int = 128) -> Bool {
+            !value.isEmpty && value == value.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            value.utf8.count <= limit && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        }
+        return token(formatID) && revision > 0 && token(containerFormat) && token(encoding) &&
+            token(schemaVersion) && token(parserProfileID) && token(parserProfileVersion) &&
+            (maximumLength.map { $0 > 0 } ?? true) &&
+            (maximumDepth.map { $0 > 0 } ?? true) && (maximumEntries.map { $0 > 0 } ?? true) &&
+            semanticValidationRules.count <= 128 && semanticValidationRules.allSatisfy { token($0) } &&
+            evidenceRefs.count <= 128 && evidenceRefs.allSatisfy { token($0) }
     }
 }

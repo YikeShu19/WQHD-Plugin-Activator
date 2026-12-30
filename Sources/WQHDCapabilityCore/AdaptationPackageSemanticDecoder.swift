@@ -5,6 +5,7 @@ public struct AdaptationPackageSemanticValidation: Sendable {
     public let formatProfiles: [AdaptationValidationResult]
     public let formatSamples: [String: AdaptationFormatSampleResult]
     public let rawFormatSamples: [String: Data]
+    public let recommendations: AdaptationRecommendationPresentation
     public let issues: [AdaptationValidationIssue]
 }
 public struct AdaptationPackageSemanticDecoder: Sendable {
@@ -12,7 +13,7 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
     public func validate(_ envelope: AdaptationPackageEnvelope,
                          context: AdaptationPackageValidationContext? = nil) -> AdaptationPackageSemanticValidation {
         guard let root = envelope.root.objectValue, let features = root["features"]?.arrayValue else {
-            return AdaptationPackageSemanticValidation(featureGraphs: [], formatProfiles: [], formatSamples: [:], rawFormatSamples: [:],
+            return AdaptationPackageSemanticValidation(featureGraphs: [], formatProfiles: [], formatSamples: [:], rawFormatSamples: [:], recommendations: .init(items: [], isAdvisoryOnly: true),
                 issues: [.init(code: "WQADP-SCH-004", status: .fail, path: "$.features")])
         }
         var graphDefinitions: [AdaptationFeatureGraphDefinition] = []
@@ -55,6 +56,7 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                     defaultState: object["default_state"], presenceSemantics: presence,
                     formatProfileRef: object["format_profile_ref"]?.stringValue,
                     evidenceRefs: evidenceRefs,
+                    pathLocation: Self.pathLocation(object["path_location"]),
                     writePolicy: write, restoreSemantics: object["restore_semantics"]?.stringValue))
             }
             guard let requires = Self.references(feature["dependencies"]),
@@ -76,7 +78,9 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
             }
             graphDefinitions.append(AdaptationFeatureGraphDefinition(featureID: id, keys: keys,
                 requires: requires, conflictsWith: conflicts,
-                supersedes: supersedes, recommends: recommends, conditionalOn: conditionalOn,
+                supersedes: supersedes,
+                evidenceRefs: Self.optionalStringArray(feature["evidence_refs"]) ?? [],
+                recommends: recommends, conditionalOn: conditionalOn,
                 partialWriteAllowed: group["partial_write_allowed"]?.boolValue ?? false))
             guard let format = feature["data_format"]?.objectValue,
                   let formatID = format["format_id"]?.stringValue,
@@ -93,7 +97,8 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 issues.append(.init(code: "WQADP-SCH-004", status: .fail, path: path+".data_format"))
                 continue
             }
-            let profile = AdaptationDataFormatProfile(formatID: formatID, revision: 1,
+            let profile = AdaptationDataFormatProfile(formatID: formatID,
+                revision: Self.integer(format["revision"]) ?? 1,
                 containerFormat: container, encoding: encoding, schemaVersion: schema,
                 compressionState: format["compression"]?.stringValue ?? "UNKNOWN",
                 encryptionState: format["encryption"]?.stringValue ?? "UNKNOWN",
@@ -108,12 +113,38 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 semanticValidationRules: semanticRules,
                 evidenceRefs: formatEvidenceRefs)
             var profileResult = AdaptationDataFormatProfileValidator().validate(profile)
+            if let registry = context?.formatParserRegistry {
+                let compatibility = registry.validateCompatibility(profile)
+                if compatibility.status != .pass {
+                    profileResult = AdaptationValidationResult(status: compatibility.status,
+                        issues: profileResult.issues + compatibility.issues)
+                }
+            } else {
+                profileResult = AdaptationValidationResult(status: .unknown,
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-002", status: .unknown, path: formatID)])
+            }
             if let context, let sample = context.formatSamples[formatID], let registry = context.formatParserRegistry {
                 do {
                     parsedSamples[formatID] = try registry.parse(sample, profile: profile,
                         budget: AdaptationResourceBudget(maximumBytes: profile.maximumLength ?? 8_388_608,
                             maximumDepth: profile.maximumDepth ?? 64, maximumNodes: profile.maximumEntries ?? 100_000,
-                            maximumStringBytes: 1_048_576, maximumArrayItems: profile.maximumEntries ?? 100_000))
+                            maximumStringBytes: 1_048_576, maximumArrayItems: profile.maximumEntries ?? 100_000),
+                        compressionInspector: context.compressionInspector)
+                } catch let error as AdaptationFormatSampleError {
+                    let failure: AdaptationValidationStatus
+                    let code: String
+                    switch error {
+                    case .compressionMismatch:
+                        failure = .fail; code = "WQADP-FMT-021"
+                    case .malformedSample:
+                        failure = .fail; code = "WQADP-FMT-012"
+                    case .tooLarge, .resourceLimit, .invalidBudget:
+                        failure = .fail; code = "WQADP-FMT-006"
+                    default:
+                        failure = .unknown; code = "WQADP-FMT-012"
+                    }
+                    profileResult = AdaptationValidationResult(status: failure,
+                        issues: profileResult.issues + [.init(code: code, status: failure, path: formatID)])
                 } catch {
                     profileResult = AdaptationValidationResult(status: .unknown,
                         issues: profileResult.issues + [.init(code: "WQADP-FMT-012", status: .unknown, path: formatID)])
@@ -131,17 +162,41 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                     issues: profileResult.issues + [.init(code: "WQADP-FMT-015", status: .unknown, path: formatID)])
             }
             if !semanticRules.isEmpty {
+                if let registry = context?.semanticRuleRegistry, let parsed = parsedSamples[formatID] {
+                    let evaluation = registry.evaluate(ruleIDs: semanticRules, value: parsed.value,
+                        schemaVersion: profile.schemaVersion, profileRevision: profile.revision,
+                        container: profile.containerFormat)
+                    if evaluation.status != .pass {
+                        profileResult = AdaptationValidationResult(status: evaluation.status,
+                            issues: profileResult.issues + evaluation.issues)
+                    }
+                } else {
+                    profileResult = AdaptationValidationResult(status: .unknown,
+                        issues: profileResult.issues + [.init(code: "WQADP-FMT-014", status: .unknown, path: formatID)])
+                }
+            }
+            if format["revision"] == nil {
                 profileResult = AdaptationValidationResult(status: .unknown,
-                    issues: profileResult.issues + [.init(code: "WQADP-FMT-014", status: .unknown, path: formatID)])
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-006", status: .unknown, path: formatID+".revision")])
             }
             formats.append(profileResult)
         }
         let graphResult = AdaptationFeatureGraphValidator().validate(graphDefinitions,
             observations: context?.observedKeyStates ?? [:], activeFeatureIDs: context?.activeFeatureIDs)
         issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }
+        let recommendationPresentation = AdaptationRecommendationPresentationMapper.map(
+            graphDefinitions, hasObservationContext: !(context?.observedKeyStates.isEmpty ?? true))
         return AdaptationPackageSemanticValidation(featureGraphs: graphDefinitions.isEmpty ? [] : [graphResult],
             formatProfiles: formats, formatSamples: parsedSamples,
-            rawFormatSamples: context?.formatSamples ?? [:], issues: issues)
+            rawFormatSamples: context?.formatSamples ?? [:],
+            recommendations: recommendationPresentation, issues: issues)
+    }
+    private static func pathLocation(_ value: AdaptationJSONValue?) -> AdaptationPathLocation? {
+        guard let object = value?.objectValue,
+              let rawType = object["location_type"]?.stringValue,
+              let type = AdaptationPathLocationType(rawValue: rawType) else { return nil }
+        return AdaptationPathLocation(locationType: type,
+            relativeLocator: object["relative_locator"]?.stringValue)
     }
     private static func stringArray(_ value: AdaptationJSONValue?) -> [String]? {
         guard let values = value?.arrayValue else { return nil }

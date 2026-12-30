@@ -15,6 +15,7 @@ public struct AdaptationPackageValidator: Sendable {
         var evidenceLedger: AdaptationEvidenceLedgerResult?
         var packageIdentityBindingFailed = false
         var packageIdentityBindingUnknown = false
+        var profileEvidenceBindingFailed = false
         var issues = schemaIssues + semantic.issues + trust.issues
         issues += semantic.featureGraphs.flatMap(\.issues)
         issues += semantic.formatProfiles.flatMap(\.issues)
@@ -70,6 +71,23 @@ public struct AdaptationPackageValidator: Sendable {
             }
             let recordsByID = Dictionary(grouping: records, by: \.evidenceID)
             let packageEvidence = envelope.root.objectValue?["evidence"]?.arrayValue ?? []
+            let packageEvidenceIDs = Set(packageEvidence.compactMap { $0.objectValue?["evidence_id"]?.stringValue })
+            let acceptedEvidenceIDs = Set(evidenceLedger?.evidenceIDs ?? [])
+            let features = envelope.root.objectValue?["features"]?.arrayValue ?? []
+            for (featureIndex, featureValue) in features.enumerated() {
+                guard let feature = featureValue.objectValue,
+                      let format = feature["data_format"]?.objectValue,
+                      let formatID = format["format_id"]?.stringValue else { continue }
+                let refs = format["evidence_refs"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                let binding = AdaptationFormatEvidenceBindingValidator().validate(
+                    profileID: formatID, evidenceRefs: refs, packageEvidenceIDs: packageEvidenceIDs,
+                    records: records, acceptedLedgerEvidenceIDs: acceptedEvidenceIDs, expectedScope: scope)
+                if binding.status == .fail { profileEvidenceBindingFailed = true }
+                issues += binding.issues.map {
+                    .init(code: $0.code, status: $0.status,
+                          path: "$.features[\(featureIndex)].data_format.evidence_refs." + $0.path)
+                }
+            }
             for (index, item) in packageEvidence.enumerated() {
                 guard let object = item.objectValue,
                       let evidenceID = object["evidence_id"]?.stringValue else { continue }
@@ -101,7 +119,8 @@ public struct AdaptationPackageValidator: Sendable {
         let semanticUnknown = semantic.featureGraphs.contains { $0.status == .unknown } ||
             semantic.formatProfiles.contains { $0.status == .unknown }
         let status: AdaptationValidationStatus
-        if packageIdentityBindingFailed || schemaIssues.contains(where: { $0.status == .fail }) ||
+        if packageIdentityBindingFailed || profileEvidenceBindingFailed ||
+            schemaIssues.contains(where: { $0.status == .fail }) ||
             !semantic.issues.isEmpty || semanticFailure {
             status = .fail
         } else if trust.status == .quarantined {
@@ -121,6 +140,7 @@ public struct AdaptationPackageValidator: Sendable {
         return AdaptationPackageValidationReport(status: status, issues: issues, trust: trust,
             freshness: freshness, identity: identity, featureGraphs: semantic.featureGraphs,
             formatProfiles: semantic.formatProfiles, formatSamples: semantic.formatSamples,
-            rawFormatSamples: semantic.rawFormatSamples, evidenceLedger: evidenceLedger)
+            rawFormatSamples: semantic.rawFormatSamples, evidenceLedger: evidenceLedger,
+            recommendations: semantic.recommendations)
     }
 }

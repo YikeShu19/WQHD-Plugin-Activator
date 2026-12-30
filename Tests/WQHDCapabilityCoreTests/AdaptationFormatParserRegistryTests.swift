@@ -15,27 +15,31 @@ final class AdaptationFormatParserRegistryTests: XCTestCase {
     }
     func testJSONProfileParsesSyntheticObject() throws {
         let registry = AdaptationFormatParserRegistry(registrations: [
-            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"])
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"], supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
         ])
         let result = try registry.parse(Data("{\"enabled\":true}".utf8),
-            profile: profile("JSON", encoding: "UTF-8"), budget: budget)
+            profile: profile("JSON", encoding: "UTF-8"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .notCompressed, basis: "synthetic fixture") })
         XCTAssertEqual(result.value.objectValue?["enabled"], .bool(true))
         XCTAssertTrue(result.readOnly)
+        XCTAssertEqual(result.verificationState, .unknown)
+        XCTAssertEqual(result.roundTripState, .notTested)
         XCTAssertEqual(result.rawBytes, Data("{\"enabled\":true}".utf8))
     }
     func testPlistProfileParsesSyntheticPropertyList() throws {
         let data = try PropertyListSerialization.data(fromPropertyList: ["enabled": true],
             format: .xml, options: 0)
         let registry = AdaptationFormatParserRegistry(registrations: [
-            .init(profileID: "plist-v1", supportedVersions: ["1"], containers: ["PLIST"])
+            .init(profileID: "plist-v1", supportedVersions: ["1"], containers: ["PLIST"], supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8","BINARY"])
         ])
         let result = try registry.parse(data, profile: profile("PLIST", encoding: "UTF-8",
-            id: "plist-v1"), budget: budget)
+            id: "plist-v1"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .notCompressed, basis: "synthetic fixture") })
         XCTAssertEqual(result.value.objectValue?["enabled"], .bool(true))
     }
     func testUnknownProfileAndVersionAreRejected() {
         let registry = AdaptationFormatParserRegistry(registrations: [
-            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"])
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"], supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
         ])
         XCTAssertThrowsError(try registry.parse(Data("{}".utf8),
             profile: profile("JSON", encoding: "UTF-8", id: "missing"), budget: budget))
@@ -44,7 +48,7 @@ final class AdaptationFormatParserRegistryTests: XCTestCase {
     }
     func testUnsupportedContainerAndEncodingAreRejected() {
         let registry = AdaptationFormatParserRegistry(registrations: [
-            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"])
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"], supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
         ])
         XCTAssertThrowsError(try registry.parse(Data("{}".utf8),
             profile: profile("PROTOBUF", encoding: "BINARY"), budget: budget))
@@ -53,22 +57,63 @@ final class AdaptationFormatParserRegistryTests: XCTestCase {
     }
     func testBudgetAndDeclaredMaximumLengthAreEnforced() {
         let registry = AdaptationFormatParserRegistry(registrations: [
-            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"])
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"], supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
         ])
         XCTAssertThrowsError(try registry.parse(Data("{\"long\":\"123456\"}".utf8),
             profile: profile("JSON", encoding: "UTF-8", maximumLength: 4), budget: budget))
     }
     func testMalformedJSONAndUnknownCompressionFailClosed() {
         let registry = AdaptationFormatParserRegistry(registrations: [
-            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"])
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"], supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
         ])
         XCTAssertThrowsError(try registry.parse(Data("{".utf8),
-            profile: profile("JSON", encoding: "UTF-8"), budget: budget))
+            profile: profile("JSON", encoding: "UTF-8"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .notCompressed, basis: "fixture") }))
         let compressed = AdaptationDataFormatProfile(formatID: "synthetic", revision: 1,
             containerFormat: "JSON", encoding: "UTF-8", schemaVersion: "1",
             compressionState: "UNKNOWN", encryptionState: "NONE", parserProfileID: "json-v1",
             parserProfileVersion: "1", duplicateKeyPolicy: "REJECT", unknownFieldPolicy: "REJECT",
             truncationPolicy: "REJECT", roundTripGuarantee: "NOT_TESTED")
         XCTAssertThrowsError(try registry.parse(Data("{}".utf8), profile: compressed, budget: budget))
+    }
+
+    func testUnsupportedProfileRevisionIsRejectedSeparately() {
+        let registry = AdaptationFormatParserRegistry(registrations: [
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"],
+                  supportedSchemaVersions: ["1"], supportedProfileRevisions: [2], encodings: ["UTF-8"])
+        ])
+        XCTAssertThrowsError(try registry.parse(Data("{}".utf8),
+            profile: profile("JSON", encoding: "UTF-8"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .notCompressed, basis: "fixture") }))
+    }
+
+    func testDuplicateRegistrationIsRejectedInsteadOfFirstWins() {
+        let registration = AdaptationFormatParserRegistration(profileID: "duplicate",
+            supportedVersions: ["1"], containers: ["JSON"],
+            supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
+        let registry = AdaptationFormatParserRegistry(registrations: [registration, registration])
+        XCTAssertThrowsError(try registry.parse(Data("{}".utf8),
+            profile: profile("JSON", encoding: "UTF-8", id: "duplicate"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .notCompressed, basis: "fixture") }))
+    }
+
+    func testParserRegistrationRequiresExactDataSchemaVersion() {
+        let registry = AdaptationFormatParserRegistry(registrations: [
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"],
+                  supportedSchemaVersions: ["2"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
+        ])
+        XCTAssertThrowsError(try registry.parse(Data("{}".utf8),
+            profile: profile("JSON", encoding: "UTF-8"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .notCompressed, basis: "fixture") }))
+    }
+
+    func testCompressionMismatchIsRejectedBeforeParsing() {
+        let registry = AdaptationFormatParserRegistry(registrations: [
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"],
+                  supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
+        ])
+        XCTAssertThrowsError(try registry.parse(Data("{}".utf8),
+            profile: profile("JSON", encoding: "UTF-8"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .compressed, basis: "fixture detector") }))
     }
 }
