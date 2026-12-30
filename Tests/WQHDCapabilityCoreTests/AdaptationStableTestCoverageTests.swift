@@ -21,6 +21,7 @@ final class AdaptationStableTestCoverageTests: XCTestCase {
     func testDirectUnitCoverageReferencesAreExplicitAndBounded() {
         let direct = AdaptationStableTestCoverage.entries.filter { $0.unitCoverage == "DIRECT_UNIT" }
         XCTAssertEqual(direct.count, 102)
+        XCTAssertEqual(Set(direct.compactMap(\.testMethodReference)).count, 91)
         XCTAssertTrue(direct.allSatisfy { !($0.testMethodReference ?? "").isEmpty })
         XCTAssertTrue(AdaptationStableTestCoverage.entries.filter { $0.unitCoverage == "NOT_ASSERTED" }
             .allSatisfy { $0.testMethodReference == nil })

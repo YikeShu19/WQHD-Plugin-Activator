@@ -4,7 +4,7 @@ public enum AdaptationValidationStatus: String, Codable, Hashable, Sendable {
     case pass = "PASS", fail = "FAIL", unknown = "UNKNOWN", quarantined = "QUARANTINED", blocked = "BLOCKED"
 }
 public enum AdaptationTrustState: String, Codable, Hashable, Sendable {
-    case verified = "VERIFIED", missing = "MISSING", invalid = "INVALID", unknown = "UNKNOWN", revoked = "REVOKED", expired = "EXPIRED"
+    case verified = "VERIFIED", missing = "MISSING", invalid = "INVALID", unknown = "UNKNOWN", revoked = "REVOKED", expired = "EXPIRED", clockRollbackDetected = "CLOCK_ROLLBACK_DETECTED"
 }
 public enum AdaptationFreshnessState: String, Codable, Hashable, Sendable {
     case current = "CURRENT", stale = "STALE", unknown = "UNKNOWN", conflict = "CONFLICT"

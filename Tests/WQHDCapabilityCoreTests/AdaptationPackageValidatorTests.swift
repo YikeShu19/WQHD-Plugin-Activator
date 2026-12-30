@@ -35,6 +35,13 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         let small = AdaptationResourceBudget(maximumBytes: 4, maximumDepth: 4, maximumNodes: 10, maximumStringBytes: 4, maximumArrayItems: 4)
         XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: small).parse(Data("12345".utf8)))
     }
+    func testRemotePackageOversizeAndEncodingFailuresAreRejected() {
+        let small = AdaptationResourceBudget(maximumBytes: 4, maximumDepth: 4,
+            maximumNodes: 10, maximumStringBytes: 4, maximumArrayItems: 4)
+        XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: small).parse(Data("12345".utf8)))
+        XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: budget).parse(Data([0xFF, 0xFE])))
+    }
+
     func testRejectsInvalidUTF8AndBOM() {
         XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: budget).parse(Data([0xFF,0xFE])))
         XCTAssertThrowsError(try AdaptationPackageEnvelopeParser(budget: budget).parse(Data([0xEF,0xBB,0xBF,0x7B,0x7D])))

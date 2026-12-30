@@ -444,6 +444,21 @@ final class AdaptationStableCoverageSupplementTests: XCTestCase {
         XCTAssertTrue(result.issues.contains { $0.code == "WQADP-TRU-010" })
     }
 
+    func testSchemaFieldLengthAndCountBudgetsAreEnforced() {
+        let stringBudget = AdaptationResourceBudget(maximumBytes: 128, maximumDepth: 4,
+            maximumNodes: 10, maximumStringBytes: 4, maximumArrayItems: 10)
+        XCTAssertThrowsError(try parse("{\"x\":\"12345\"}", budget: stringBudget))
+        let countBudget = AdaptationResourceBudget(maximumBytes: 128, maximumDepth: 4,
+            maximumNodes: 10, maximumStringBytes: 128, maximumArrayItems: 1)
+        XCTAssertThrowsError(try parse("{\"x\":[1,2]}", budget: countBudget))
+    }
+
+    func testClockRollbackQuarantines() {
+        let result = AdaptationPackageTrustEvaluator().evaluate(trust(time: .clockRollbackDetected))
+        XCTAssertEqual(result.status, .quarantined)
+        XCTAssertTrue(result.issues.contains { $0.code == "WQADP-TRU-012" && $0.path == "time" })
+    }
+
     func testUnknownFeatureKeyRoleIsRejected() throws {
         let json = "{\"schema_version\":\"1.0\",\"manifest\":{},\"target\":{},\"features\":[{\"feature_id\":\"f.synthetic\",\"key_group\":{\"completeness\":\"ALL_REQUIRED\",\"partial_write_allowed\":false,\"keys\":[{\"key_id\":\"k.synthetic\",\"role\":\"ALIEN\",\"value_type\":\"boolean\",\"presence_semantics\":\"UNKNOWN\",\"write_policy\":\"FORBIDDEN\",\"evidence_refs\":[]}]}}],\"evidence\":[]}"
         let issues = try schemaIssues(json)

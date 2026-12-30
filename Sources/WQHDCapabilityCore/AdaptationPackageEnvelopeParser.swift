@@ -110,7 +110,7 @@ private struct DuplicateKeyScanner {
         let start = index
         while index < bytes.count && (bytes[index] == 45 || bytes[index] == 43 || bytes[index] == 46 ||
             bytes[index] == 101 || bytes[index] == 69 || (48...57).contains(bytes[index])) { index += 1 }
-        guard start < index, Double(String(decoding: bytes[start..<index], as: UTF8.self)) != nil else {
+        guard start < index, let number = Double(String(decoding: bytes[start..<index], as: UTF8.self)), number.isFinite else {
             throw AdaptationEnvelopeParserError.malformedJSON
         }
     }

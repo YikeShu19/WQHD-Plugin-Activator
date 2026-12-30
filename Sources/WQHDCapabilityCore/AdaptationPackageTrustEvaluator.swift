@@ -19,13 +19,14 @@ public struct AdaptationPackageTrustEvaluator: Sendable {
             case ("revocation", .unknown): code = "WQADP-TRU-007"
             case ("time", .expired): code = "WQADP-TRU-008"
             case ("time", .unknown): code = "WQADP-TRU-010"
+            case ("time", .clockRollbackDetected): code = "WQADP-TRU-012"
             case ("revision", .invalid): code = "WQADP-TRU-011"
             default: code = "WQADP-TRU-014"
             }
             issues.append(AdaptationValidationIssue(code: code, status: state == .unknown ? .unknown : .quarantined, path: name))
         }
         let status: AdaptationValidationStatus = issues.isEmpty ? .pass :
-            (states.contains(.missing) || states.contains(.invalid) || states.contains(.revoked) || states.contains(.expired) ? .quarantined : .unknown)
+            (states.contains(.missing) || states.contains(.invalid) || states.contains(.revoked) || states.contains(.expired) || states.contains(.clockRollbackDetected) ? .quarantined : .unknown)
         return AdaptationTrustResult(status: status, states: snapshot,
                                      issues: issues.sorted { ($0.code,$0.path) < ($1.code,$1.path) })
     }

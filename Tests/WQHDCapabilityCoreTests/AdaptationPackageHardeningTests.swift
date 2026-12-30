@@ -57,6 +57,20 @@ final class AdaptationPackageHardeningTests: XCTestCase {
         XCTAssertTrue(semantic.issues.contains { $0.code == "WQADP-SCH-004" })
     }
 
+    func testNumericOverflowNaNAndInfinityAreRejected() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+        for token in ["1e9999", "NaN", "Infinity"] {
+            let invalid = text.replacingOccurrences(
+                of: "\"container_format\":\"PLIST\"",
+                with: "\"container_format\":\"PLIST\",\"structural_constraints\":{\"maximum_length\":\(token)}"
+            )
+            XCTAssertThrowsError(
+                try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(invalid.utf8)),
+                token
+            )
+        }
+    }
+
     func testOversizedFormatIntegerDoesNotTrapOrBecomeVerified() throws {
         let text = String(decoding: fixture(), as: UTF8.self)
             .replacingOccurrences(of: "\"round_trip_guarantee\":\"NOT_TESTED\"",
