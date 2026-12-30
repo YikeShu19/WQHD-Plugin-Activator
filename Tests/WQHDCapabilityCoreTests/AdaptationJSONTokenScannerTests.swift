@@ -31,7 +31,7 @@ final class AdaptationJSONTokenScannerTests: XCTestCase {
             XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data(source.utf8)), source)
         }
     }
-    func testRejectsInvalidSurrogatesAndBOM() {
+    func testRejectsInvalidSurrogatesAndBOM() throws {
         XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("\"\\uD800\"".utf8)))
         XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("\"\\uDC00\"".utf8)))
         let paired = try AdaptationJSONScanner(budget: budget).scan(Data("\"\\uD83D\\uDE00\"".utf8))
