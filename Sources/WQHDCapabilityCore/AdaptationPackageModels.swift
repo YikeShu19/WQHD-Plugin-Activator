@@ -120,11 +120,20 @@ public struct AdaptationPackageValidationContext: Sendable {
     public let evidenceScope: TargetScope?
     public let evaluatedAt: Date
     public let observedInvalidatingEvents: Set<String>
+    public let observedKeyStates: [String: AdaptationObservedKeyState]
+    public let activeFeatureIDs: Set<String>?
+    public let formatSamples: [String: Data]
+    public let formatParserRegistry: AdaptationFormatParserRegistry?
     public init(identity: AdaptationIdentityValidationInput? = nil, evidenceRecords: [EvidenceRecord]? = nil,
                 evidenceScope: TargetScope? = nil, evaluatedAt: Date,
-                observedInvalidatingEvents: Set<String> = []) {
+                observedInvalidatingEvents: Set<String> = [],
+                observedKeyStates: [String: AdaptationObservedKeyState] = [:],
+                activeFeatureIDs: Set<String>? = nil, formatSamples: [String: Data] = [:],
+                formatParserRegistry: AdaptationFormatParserRegistry? = nil) {
         self.identity = identity; self.evidenceRecords = evidenceRecords; self.evidenceScope = evidenceScope
         self.evaluatedAt = evaluatedAt; self.observedInvalidatingEvents = observedInvalidatingEvents
+        self.observedKeyStates = observedKeyStates; self.activeFeatureIDs = activeFeatureIDs
+        self.formatSamples = formatSamples; self.formatParserRegistry = formatParserRegistry
     }
 }
 public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
@@ -135,16 +144,20 @@ public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
     public let identity: AdaptationIdentityMatchResult?
     public let featureGraphs: [AdaptationFeatureGraphResult]
     public let formatProfiles: [AdaptationValidationResult]
+    public let formatSamples: [String: AdaptationFormatSampleResult]
+    public let rawFormatSamples: [String: Data]
     public let evidenceLedger: AdaptationEvidenceLedgerResult?
     public init(status: AdaptationValidationStatus, issues: [AdaptationValidationIssue],
                 trust: AdaptationTrustResult, freshness: AdaptationFreshnessResult,
                 identity: AdaptationIdentityMatchResult? = nil,
                 featureGraphs: [AdaptationFeatureGraphResult] = [],
                 formatProfiles: [AdaptationValidationResult] = [],
-                evidenceLedger: AdaptationEvidenceLedgerResult? = nil) {
+                formatSamples: [String: AdaptationFormatSampleResult] = [:],
+                rawFormatSamples: [String: Data] = [:], evidenceLedger: AdaptationEvidenceLedgerResult? = nil) {
         self.status = status; self.issues = issues; self.trust = trust; self.freshness = freshness
         self.identity = identity; self.featureGraphs = featureGraphs
-        self.formatProfiles = formatProfiles; self.evidenceLedger = evidenceLedger
+        self.formatProfiles = formatProfiles; self.formatSamples = formatSamples
+        self.rawFormatSamples = rawFormatSamples; self.evidenceLedger = evidenceLedger
     }
 }
 public enum AdaptationKeyRole: String, Codable, Hashable, CaseIterable, Sendable {

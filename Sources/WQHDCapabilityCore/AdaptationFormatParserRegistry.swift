@@ -17,8 +17,9 @@ public enum AdaptationFormatSampleError: Error, Equatable {
     case tooLarge, malformedSample, resourceLimit, unknownEncoding, encryptedOrCompressed
 }
 
-public struct AdaptationFormatSampleResult: Sendable, Equatable {
+public struct AdaptationFormatSampleResult: Codable, Hashable, Sendable, Equatable {
     public let value: AdaptationJSONValue
+    public let rawBytes: Data
     public let readOnly: Bool
     public let unknownFieldPolicy: String
 }
@@ -80,8 +81,8 @@ public struct AdaptationFormatParserRegistry: Sendable {
               profile.maximumEntries.map({ nodes <= $0 }) ?? true else {
             throw AdaptationFormatSampleError.resourceLimit
         }
-        return AdaptationFormatSampleResult(value: value,
-            readOnly: profile.unknownFieldPolicy.uppercased() != "PRESERVE_READ_ONLY",
+        return AdaptationFormatSampleResult(value: value, rawBytes: data,
+            readOnly: true,
             unknownFieldPolicy: profile.unknownFieldPolicy)
     }
 

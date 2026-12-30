@@ -53,7 +53,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         for (i, featureValue) in features.enumerated() {
             let path = "$.features[\(i)]"
             guard let feature = featureValue.objectValue else { issue("WQADP-SCH-004", path); continue }
-            check(feature, allowed: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","dependencies","conflicts","supersedes","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
+            check(feature, allowed: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","dependencies","conflicts","supersedes","recommends","conditional_on","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
                   required: ["feature_id","revision","title","category","risk_level","lifecycle_status","applicability","key_group","data_format","read_timing","change_policy","restore_policy","evidence_refs"],
                   path: path, issue: issue)
             for key in ["feature_id","title","category","risk_level","lifecycle_status"] { requireString(feature[key], path+"."+key, issue) }
@@ -93,7 +93,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 }
                 for key in ["group_atomicity","verification"] { requireString(policy[key], path+".restore_policy."+key, issue) }
             }
-            for listField in ["dependencies","conflicts","supersedes"] {
+            for listField in ["dependencies","conflicts","supersedes","recommends"] {
                 if let value = feature[listField], value.arrayValue == nil { issue("WQADP-SCH-004", path+"."+listField) }
             }
             if feature["evidence_refs"] != nil {
@@ -151,8 +151,28 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 if let formatID = format["format_id"]?.stringValue, !formatIDs.insert(formatID).inserted {
                     issue("WQADP-SCH-008", path+".data_format.format_id")
                 }
-                if let constraints = format["structural_constraints"], constraints.objectValue == nil {
-                    issue("WQADP-SCH-004", path+".data_format.structural_constraints")
+                if let constraintsValue = format["structural_constraints"] {
+                    if let constraints = constraintsValue.objectValue {
+                        check(constraints, allowed: ["maximum_length","maximum_depth","maximum_entries"],
+                            required: [], path: path+".data_format.structural_constraints", issue: issue)
+                        for name in ["maximum_length","maximum_depth","maximum_entries"] where constraints[name] != nil {
+                            if !isPositiveInteger(constraints[name]) {
+                                issue("WQADP-SCH-004", path+".data_format.structural_constraints."+name)
+                            }
+                        }
+                    } else {
+                        issue("WQADP-SCH-004", path+".data_format.structural_constraints")
+                    }
+                }
+                let policyValues: [String: Set<String>] = [
+                    "unknown_field_policy": ["PRESERVE_READ_ONLY","REJECT","UNKNOWN"],
+                    "duplicate_key_policy": ["REJECT","UNKNOWN"],
+                    "truncation_policy": ["REJECT","UNKNOWN"]
+                ]
+                for (name, allowedValues) in policyValues {
+                    if let raw = format[name]?.stringValue, !allowedValues.contains(raw) {
+                        issue("WQADP-SCH-009", path+".data_format."+name)
+                    }
                 }
                 if format["semantic_validation_rules"] != nil {
                     requireStringArray(format["semantic_validation_rules"], path+".data_format.semantic_validation_rules", issue)
@@ -160,6 +180,16 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 if format["evidence_refs"] != nil {
                     requireStringArray(format["evidence_refs"], path+".data_format.evidence_refs", issue)
                 }
+            }
+        }
+        for (i, featureValue) in features.enumerated() {
+            guard let feature = featureValue.objectValue, let raw = feature["conditional_on"] else { continue }
+            guard let expression = AdaptationConditionExpression.decode(raw) else {
+                issue("WQADP-CND-001", "$.features[\(i)].conditional_on")
+                continue
+            }
+            for keyID in expression.referencedKeyIDs.subtracting(keyIDs).sorted() {
+                issue("WQADP-CND-004", "$.features[\(i)].conditional_on.\(keyID)")
             }
         }
         if !referencedFormats.isSubset(of: formatIDs) {

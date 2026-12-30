@@ -20,7 +20,8 @@ final class AdaptationFormatParserRegistryTests: XCTestCase {
         let result = try registry.parse(Data("{\"enabled\":true}".utf8),
             profile: profile("JSON", encoding: "UTF-8"), budget: budget)
         XCTAssertEqual(result.value.objectValue?["enabled"], .bool(true))
-        XCTAssertFalse(result.readOnly)
+        XCTAssertTrue(result.readOnly)
+        XCTAssertEqual(result.rawBytes, Data("{\"enabled\":true}".utf8))
     }
     func testPlistProfileParsesSyntheticPropertyList() throws {
         let data = try PropertyListSerialization.data(fromPropertyList: ["enabled": true],

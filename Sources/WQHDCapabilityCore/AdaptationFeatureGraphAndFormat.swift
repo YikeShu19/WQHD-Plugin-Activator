@@ -21,11 +21,15 @@ public struct AdaptationFeatureGraphDefinition: Codable, Hashable, Sendable {
     public let requires: [String]
     public let conflictsWith: [String]
     public let supersedes: [String]
+    public let recommends: [String]?
+    public let conditionalOn: AdaptationConditionExpression?
     public let partialWriteAllowed: Bool
     public init(featureID: String, keys: [AdaptationFeatureKeyDefinition], requires: [String] = [],
-                conflictsWith: [String] = [], supersedes: [String] = [], partialWriteAllowed: Bool = false) {
+                conflictsWith: [String] = [], supersedes: [String] = [], recommends: [String]? = nil,
+                conditionalOn: AdaptationConditionExpression? = nil, partialWriteAllowed: Bool = false) {
         self.featureID = featureID; self.keys = keys; self.requires = requires
         self.conflictsWith = conflictsWith; self.supersedes = supersedes
+        self.recommends = recommends; self.conditionalOn = conditionalOn
         self.partialWriteAllowed = partialWriteAllowed
     }
 }
@@ -35,7 +39,9 @@ public struct AdaptationFeatureGraphResult: Codable, Hashable, Sendable {
 }
 public struct AdaptationFeatureGraphValidator: Sendable {
     public init() {}
-    public func validate(_ features: [AdaptationFeatureGraphDefinition]) -> AdaptationFeatureGraphResult {
+    public func validate(_ features: [AdaptationFeatureGraphDefinition],
+                         observations: [String: AdaptationObservedKeyState] = [:],
+                         activeFeatureIDs: Set<String>? = nil) -> AdaptationFeatureGraphResult {
         var issues: [AdaptationValidationIssue] = []
         let ids = Set(features.map(\.featureID))
         if ids.count != features.count { issues.append(.init(code: "WQADP-SCH-008", status: .fail, path: "features")) }
@@ -55,8 +61,15 @@ public struct AdaptationFeatureGraphValidator: Sendable {
                     issues.append(.init(code: "WQADP-GRP-007", status: .fail, path: feature.featureID+"."+key.keyID))
                 }
             }
-            for reference in feature.requires + feature.conflictsWith + feature.supersedes where !ids.contains(reference) {
+            for reference in feature.requires + feature.conflictsWith + feature.supersedes + (feature.recommends ?? []) where !ids.contains(reference) {
                 issues.append(.init(code: "WQADP-GRP-006", status: .fail, path: feature.featureID+"."+reference))
+            }
+            if let condition = feature.conditionalOn {
+                switch AdaptationConditionEvaluator().evaluate(condition, observations: observations) {
+                case .pass: break
+                case .fail: issues.append(.init(code: "WQADP-CND-002", status: .blocked, path: feature.featureID+".conditional_on"))
+                case .unknown: issues.append(.init(code: "WQADP-CND-003", status: .unknown, path: feature.featureID+".conditional_on"))
+                }
             }
             for reference in Set(feature.requires).intersection(feature.conflictsWith) {
                 issues.append(.init(code: "WQADP-GRP-008", status: .fail, path: feature.featureID+"."+reference))
@@ -66,7 +79,7 @@ public struct AdaptationFeatureGraphValidator: Sendable {
         if hasCycle(features, relation: { $0.supersedes }) { issues.append(.init(code: "WQADP-GRP-015", status: .fail, path: "supersedes")) }
         issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }
         return AdaptationFeatureGraphResult(status: issues.contains(where: { $0.status == .fail }) ? .fail :
-            (issues.isEmpty ? .pass : .unknown), issues: issues)
+            (issues.contains(where: { $0.status == .blocked }) ? .blocked : (issues.isEmpty ? .pass : .unknown)), issues: issues)
     }
     private func hasCycle(_ features: [AdaptationFeatureGraphDefinition],
                           relation: (AdaptationFeatureGraphDefinition) -> [String]) -> Bool {

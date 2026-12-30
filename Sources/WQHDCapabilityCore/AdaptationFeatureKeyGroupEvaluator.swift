@@ -209,6 +209,8 @@ public struct AdaptationFeatureKeyGroupEvaluator: Sendable {
         }
         guard matches else { return .invalid }
         if !key.allowedValues.isEmpty && !key.allowedValues.contains(value) { return .invalid }
+        // Constraint strings have no standardized executable grammar yet; never infer PASS.
+        if !key.constraints.isEmpty { return .undetermined }
         return .valid
     }
 }

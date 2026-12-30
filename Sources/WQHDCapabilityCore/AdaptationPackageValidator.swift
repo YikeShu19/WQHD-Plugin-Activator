@@ -7,7 +7,7 @@ public struct AdaptationPackageValidator: Sendable {
                          knownDimensions: Set<String> = ["app_version","app_build","os_version","os_build","target_identity","schema","read_logic","format"],
                          context: AdaptationPackageValidationContext? = nil) -> AdaptationPackageValidationReport {
         let schemaIssues = AdaptationPackageSchemaValidator().validate(envelope)
-        let semantic = AdaptationPackageSemanticDecoder().validate(envelope)
+        let semantic = AdaptationPackageSemanticDecoder().validate(envelope, context: context)
         let trust = AdaptationPackageTrustEvaluator().evaluate(trustSnapshot)
         let freshness = AdaptationFreshnessInvalidationEngine().evaluate(scopeID: scopeID,
             knownDimensions: knownDimensions, changes: changes)
@@ -97,6 +97,7 @@ public struct AdaptationPackageValidator: Sendable {
         issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }
         let semanticFailure = semantic.featureGraphs.contains { $0.status == .fail } ||
             semantic.formatProfiles.contains { $0.status == .fail }
+        let semanticBlocked = semantic.featureGraphs.contains { $0.status == .blocked }
         let semanticUnknown = semantic.featureGraphs.contains { $0.status == .unknown } ||
             semantic.formatProfiles.contains { $0.status == .unknown }
         let status: AdaptationValidationStatus
@@ -105,7 +106,7 @@ public struct AdaptationPackageValidator: Sendable {
             status = .fail
         } else if trust.status == .quarantined {
             status = .quarantined
-        } else if issues.contains(where: { $0.code == "WQADP-EVD-004" }) {
+        } else if issues.contains(where: { $0.code == "WQADP-EVD-004" }) || semanticBlocked {
             status = .blocked
         } else if issues.contains(where: { $0.code == "WQADP-EVD-002" }) || packageIdentityBindingUnknown {
             status = .unknown
@@ -119,6 +120,7 @@ public struct AdaptationPackageValidator: Sendable {
         }
         return AdaptationPackageValidationReport(status: status, issues: issues, trust: trust,
             freshness: freshness, identity: identity, featureGraphs: semantic.featureGraphs,
-            formatProfiles: semantic.formatProfiles, evidenceLedger: evidenceLedger)
+            formatProfiles: semantic.formatProfiles, formatSamples: semantic.formatSamples,
+            rawFormatSamples: semantic.rawFormatSamples, evidenceLedger: evidenceLedger)
     }
 }

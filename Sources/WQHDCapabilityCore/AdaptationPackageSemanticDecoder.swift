@@ -3,17 +3,21 @@ import Foundation
 public struct AdaptationPackageSemanticValidation: Sendable {
     public let featureGraphs: [AdaptationFeatureGraphResult]
     public let formatProfiles: [AdaptationValidationResult]
+    public let formatSamples: [String: AdaptationFormatSampleResult]
+    public let rawFormatSamples: [String: Data]
     public let issues: [AdaptationValidationIssue]
 }
 public struct AdaptationPackageSemanticDecoder: Sendable {
     public init() {}
-    public func validate(_ envelope: AdaptationPackageEnvelope) -> AdaptationPackageSemanticValidation {
+    public func validate(_ envelope: AdaptationPackageEnvelope,
+                         context: AdaptationPackageValidationContext? = nil) -> AdaptationPackageSemanticValidation {
         guard let root = envelope.root.objectValue, let features = root["features"]?.arrayValue else {
-            return AdaptationPackageSemanticValidation(featureGraphs: [], formatProfiles: [],
+            return AdaptationPackageSemanticValidation(featureGraphs: [], formatProfiles: [], formatSamples: [:], rawFormatSamples: [:],
                 issues: [.init(code: "WQADP-SCH-004", status: .fail, path: "$.features")])
         }
         var graphDefinitions: [AdaptationFeatureGraphDefinition] = []
         var formats: [AdaptationValidationResult] = []
+        var parsedSamples: [String: AdaptationFormatSampleResult] = [:]
         var issues: [AdaptationValidationIssue] = []
         for (index, item) in features.enumerated() {
             let path = "$.features[\(index)]"
@@ -54,14 +58,25 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                     writePolicy: write, restoreSemantics: object["restore_semantics"]?.stringValue))
             }
             guard let requires = Self.references(feature["dependencies"]),
+                  let recommends = Self.references(feature["recommends"]),
                   let conflicts = Self.references(feature["conflicts"]),
                   let supersedes = Self.references(feature["supersedes"]) else {
                 issues.append(.init(code: "WQADP-SCH-004", status: .fail, path: path+".dependencies/conflicts"))
                 continue
             }
+            let conditionalOn: AdaptationConditionExpression?
+            if let rawCondition = feature["conditional_on"] {
+                guard let decodedCondition = AdaptationConditionExpression.decode(rawCondition) else {
+                    issues.append(.init(code: "WQADP-CND-001", status: .fail, path: path+".conditional_on"))
+                    continue
+                }
+                conditionalOn = decodedCondition
+            } else {
+                conditionalOn = nil
+            }
             graphDefinitions.append(AdaptationFeatureGraphDefinition(featureID: id, keys: keys,
                 requires: requires, conflictsWith: conflicts,
-                supersedes: supersedes,
+                supersedes: supersedes, recommends: recommends, conditionalOn: conditionalOn,
                 partialWriteAllowed: group["partial_write_allowed"]?.boolValue ?? false))
             guard let format = feature["data_format"]?.objectValue,
                   let formatID = format["format_id"]?.stringValue,
@@ -92,12 +107,41 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 roundTripGuarantee: roundTrip,
                 semanticValidationRules: semanticRules,
                 evidenceRefs: formatEvidenceRefs)
-            formats.append(AdaptationDataFormatProfileValidator().validate(profile))
+            var profileResult = AdaptationDataFormatProfileValidator().validate(profile)
+            if let context, let sample = context.formatSamples[formatID], let registry = context.formatParserRegistry {
+                do {
+                    parsedSamples[formatID] = try registry.parse(sample, profile: profile,
+                        budget: AdaptationResourceBudget(maximumBytes: profile.maximumLength ?? 8_388_608,
+                            maximumDepth: profile.maximumDepth ?? 64, maximumNodes: profile.maximumEntries ?? 100_000,
+                            maximumStringBytes: 1_048_576, maximumArrayItems: profile.maximumEntries ?? 100_000))
+                } catch {
+                    profileResult = AdaptationValidationResult(status: .unknown,
+                        issues: profileResult.issues + [.init(code: "WQADP-FMT-012", status: .unknown, path: formatID)])
+                }
+            } else {
+                profileResult = AdaptationValidationResult(status: .unknown,
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-013", status: .unknown, path: formatID)])
+            }
+            if profile.unknownFieldPolicy != "PRESERVE_READ_ONLY" {
+                profileResult = AdaptationValidationResult(status: .unknown,
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-016", status: .unknown, path: formatID)])
+            }
+            if profile.roundTripGuarantee == "VERIFIED" {
+                profileResult = AdaptationValidationResult(status: .unknown,
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-015", status: .unknown, path: formatID)])
+            }
+            if !semanticRules.isEmpty {
+                profileResult = AdaptationValidationResult(status: .unknown,
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-014", status: .unknown, path: formatID)])
+            }
+            formats.append(profileResult)
         }
-        let graphResult = AdaptationFeatureGraphValidator().validate(graphDefinitions)
+        let graphResult = AdaptationFeatureGraphValidator().validate(graphDefinitions,
+            observations: context?.observedKeyStates ?? [:], activeFeatureIDs: context?.activeFeatureIDs)
         issues.sort { ($0.code,$0.path) < ($1.code,$1.path) }
         return AdaptationPackageSemanticValidation(featureGraphs: graphDefinitions.isEmpty ? [] : [graphResult],
-            formatProfiles: formats, issues: issues)
+            formatProfiles: formats, formatSamples: parsedSamples,
+            rawFormatSamples: context?.formatSamples ?? [:], issues: issues)
     }
     private static func stringArray(_ value: AdaptationJSONValue?) -> [String]? {
         guard let values = value?.arrayValue else { return nil }

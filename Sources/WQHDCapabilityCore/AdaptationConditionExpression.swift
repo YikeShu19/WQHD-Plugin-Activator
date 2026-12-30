@@ -1,14 +1,22 @@
 import Foundation
 
-public enum AdaptationConditionOperator: String, Equatable, Sendable {
+public enum AdaptationConditionOperator: String, Codable, Hashable, Equatable, Sendable {
     case and, or, not, eq, ne, gt, gte, lt, lte
 }
 
-public indirect enum AdaptationConditionExpression: Sendable, Equatable {
+public indirect enum AdaptationConditionExpression: Codable, Hashable, Sendable, Equatable {
     case and([AdaptationConditionExpression])
     case or([AdaptationConditionExpression])
     case not(AdaptationConditionExpression)
     case compare(AdaptationConditionOperator, keyID: String, literal: AdaptationJSONValue)
+
+    public var referencedKeyIDs: Set<String> {
+        switch self {
+        case .and(let items), .or(let items): return items.reduce(into: Set<String>()) { $0.formUnion($1.referencedKeyIDs) }
+        case .not(let item): return item.referencedKeyIDs
+        case .compare(_, let keyID, _): return [keyID]
+        }
+    }
 
     public static func decode(_ value: AdaptationJSONValue, maximumDepth: Int = 16,
                               maximumNodes: Int = 128) -> AdaptationConditionExpression? {
