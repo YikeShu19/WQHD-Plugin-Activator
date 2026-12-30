@@ -21,11 +21,11 @@ ADP-EVD-004|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationStab
 ADP-EVD-005|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-006|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationIdentityAndEvidenceTests.testEvidenceLedgerKeepsSyntheticEvidenceAtItsDeclaredGrade
 ADP-EVD-007|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|CapabilityStatusDeriverTests.testE3CannotConfirmTargetAcceptance
-ADP-EVD-008|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-008|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|CapabilityStatusDeriverTests.testE4PassConfirmsAvailability
 ADP-EVD-009|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|CapabilityStatusDeriverTests.testE5WithoutE4RemainsPending
 ADP-EVD-010|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-EVD-011|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-EVD-012|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-011|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|CapabilityStatusDeriverTests.testE4EvidenceFromDifferentBuildIsNotReused
+ADP-EVD-012|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|CapabilityStatusDeriverTests.testE4EvidenceFromGuestIsNotReusedByStandaloneTarget
 ADP-EVD-013|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-014|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-015|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
@@ -35,7 +35,7 @@ ADP-EVD-018|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-019|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-EVD-020|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|CapabilityStatusDeriverTests.testCrossSourcePassFailConflictIsPending
 ADP-EVD-021|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
-ADP-EVD-022|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
+ADP-EVD-022|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|CapabilityStatusDeriverTests.testE4EvidenceIsLimitedToExactVersionScope
 ADP-EVD-023|V07|单元、契约/集成、系统模拟|DIRECT_UNIT|AdaptationIdentityAndEvidenceTests.testInvalidGradeTypePairingIsNeverAccepted
 ADP-EVD-024|V07|单元、契约/集成、系统模拟|NOT_ASSERTED|
 ADP-FMT-001|V06|单元、契约/集成|DIRECT_UNIT|AdaptationPackageValidatorTests.testSchemaAcceptsSyntheticV1Fixture

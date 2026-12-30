@@ -6,11 +6,13 @@ final class CapabilityStatusDeriverTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let deriver = CapabilityStatusDeriver()
 
-    private func scope(version: ScopeValue = .known("1.2"), targetID: String = "target.synthetic") -> TargetScope {
+    private func scope(version: ScopeValue = .known("1.2"), targetID: String = "target.synthetic",
+                       appBuild: ScopeValue = .known("120"),
+                       installationMode: TargetExecutionRoute = .standaloneOfficialApp) -> TargetScope {
         TargetScope(targetID: targetID, platform: .known("iOS"), bundleID: .known("org.example.synthetic"),
-                    appVersion: version, appBuild: .known("120"), osVersion: .known("18.0"),
+                    appVersion: version, appBuild: appBuild, osVersion: .known("18.0"),
                     osBuild: .known("24A100"), distributionChannel: .appStore,
-                    installationMode: .standaloneOfficialApp, architecture: .arm64)
+                    installationMode: installationMode, architecture: .arm64)
     }
 
     private func pair(_ grade: EvidenceGrade) -> EvidenceType {
@@ -69,6 +71,18 @@ final class CapabilityStatusDeriverTests: XCTestCase {
     func testE3CannotConfirmTargetAcceptance() { XCTAssertNotEqual(assess([evidence("e3", grade: .e3)]).capabilityStatus, .confirmedAvailable) }
     func testConditionsProduceConditionalDecision() { XCTAssertEqual(assess([evidence("e2", grade: .e2)], conditions: ["synthetic condition"]).capabilityStatus, .conditional) }
     func testE4PassConfirmsAvailability() { XCTAssertEqual(assess([evidence("e4", grade: .e4)]).capabilityStatus, .confirmedAvailable) }
+    func testE4EvidenceFromDifferentBuildIsNotReused() {
+        let otherBuild = evidence("e4-other-build", grade: .e4, scope: scope(appBuild: .known("119")))
+        XCTAssertEqual(assess([otherBuild]).capabilityStatus, .pending)
+    }
+    func testE4EvidenceFromGuestIsNotReusedByStandaloneTarget() {
+        let guest = evidence("e4-guest", grade: .e4, scope: scope(installationMode: .liveContainerGuest))
+        XCTAssertEqual(assess([guest]).capabilityStatus, .pending)
+    }
+    func testE4EvidenceIsLimitedToExactVersionScope() {
+        let otherVersion = evidence("e4-other-version", grade: .e4, scope: scope(version: .known("1.3")))
+        XCTAssertEqual(assess([otherVersion]).capabilityStatus, .pending)
+    }
     func testE5WithoutE4RemainsPending() { XCTAssertEqual(assess([evidence("e5", grade: .e5)]).capabilityStatus, .pending) }
     func testE4AndE5RetainBothIDs() {
         let result = assess([evidence("e5", grade: .e5), evidence("e4", grade: .e4)])
