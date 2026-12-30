@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 public struct AdaptationFormatParserRegistration: Sendable, Equatable {
     public let profileID: String
@@ -55,8 +56,11 @@ public struct AdaptationFormatParserRegistry: Sendable {
             guard profile.encoding.uppercased() == "UTF-8" || profile.encoding.uppercased() == "UTF8" else {
                 throw AdaptationFormatSampleError.unknownEncoding
             }
-            do { value = try JSONDecoder().decode(AdaptationJSONValue.self, from: data) }
-            catch { throw AdaptationFormatSampleError.malformedSample }
+            do {
+                value = try AdaptationPackageEnvelopeParser(budget: budget).parse(data).root
+            } catch {
+                throw AdaptationFormatSampleError.malformedSample
+            }
         case "PLIST":
             guard profile.encoding.uppercased() == "BINARY" || profile.encoding.uppercased() == "UTF-8" ||
                     profile.encoding.uppercased() == "UTF8" else { throw AdaptationFormatSampleError.unknownEncoding }
@@ -114,13 +118,16 @@ public struct AdaptationFormatParserRegistry: Sendable {
         switch value {
         case .string(let s): return s.utf8.count <= budget.maximumStringBytes
         case .array(let values):
-            return values.count <= budget.maximumArrayItems &&
-                values.allSatisfy { withinBudget($0, depth: depth + 1, budget: budget, nodes: &nodes) }
+            guard values.count <= budget.maximumArrayItems else { return false }
+            for item in values where !withinBudget(item, depth: depth + 1, budget: budget, nodes: &nodes) { return false }
+            return true
         case .object(let values):
-            return values.count <= budget.maximumArrayItems && values.allSatisfy {
-                $0.key.utf8.count <= budget.maximumStringBytes &&
-                    withinBudget($0.value, depth: depth + 1, budget: budget, nodes: &nodes)
+            guard values.count <= budget.maximumArrayItems else { return false }
+            for (key, item) in values {
+                guard key.utf8.count <= budget.maximumStringBytes,
+                      withinBudget(item, depth: depth + 1, budget: budget, nodes: &nodes) else { return false }
             }
+            return true
         case .number(let n): return n.isFinite
         case .bool, .null: return true
         }
