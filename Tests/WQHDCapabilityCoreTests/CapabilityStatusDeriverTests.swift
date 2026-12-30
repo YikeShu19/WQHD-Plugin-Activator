@@ -8,7 +8,7 @@ final class CapabilityStatusDeriverTests: XCTestCase {
 
     private func scope(version: ScopeValue = .known("1.2"), targetID: String = "target.synthetic",
                        appBuild: ScopeValue = .known("120"),
-                       installationMode: TargetExecutionRoute = .standaloneOfficialApp) -> TargetScope {
+                       installationMode: InstallationMode = .standaloneOfficialApp) -> TargetScope {
         TargetScope(targetID: targetID, platform: .known("iOS"), bundleID: .known("org.example.synthetic"),
                     appVersion: version, appBuild: appBuild, osVersion: .known("18.0"),
                     osBuild: .known("24A100"), distributionChannel: .appStore,
