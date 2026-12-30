@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AdaptationConditionOperator: String, Sendable {
+public enum AdaptationConditionOperator: String, Equatable, Sendable {
     case and, or, not, eq, ne, gt, gte, lt, lte
 }
 
@@ -45,7 +45,7 @@ public indirect enum AdaptationConditionExpression: Sendable, Equatable {
     }
 }
 
-public enum AdaptationConditionResult: String, Sendable { case pass = "PASS", fail = "FAIL", unknown = "UNKNOWN" }
+public enum AdaptationConditionResult: String, Equatable, Sendable { case pass = "PASS", fail = "FAIL", unknown = "UNKNOWN" }
 
 public struct AdaptationConditionEvaluator: Sendable {
     public init() {}
