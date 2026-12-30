@@ -163,11 +163,14 @@ public struct AdaptationFeatureKeyGroupEvaluator: Sendable {
         switch state {
         case .absent: break
         case .unknown: unknown.append(key.keyID)
-        case .present(.bool(true)): conflicting.append(key.keyID)
-        case .present(.bool(false)): break
         case .present(let value):
             switch validate(value, for: key) {
-            case .valid: unknown.append(key.keyID)
+            case .valid:
+                if case .bool(let enabled) = value {
+                    if enabled { conflicting.append(key.keyID) }
+                } else {
+                    unknown.append(key.keyID)
+                }
             case .invalid: invalid.append(key.keyID)
             case .undetermined: unknown.append(key.keyID)
             }

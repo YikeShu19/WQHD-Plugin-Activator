@@ -64,6 +64,14 @@ final class AdaptationFeatureKeyGroupEvaluatorTests: XCTestCase {
         XCTAssertEqual(result.conflictingKeyIDs, ["conflict"])
     }
 
+    func testConflictKeyOutsideAllowedValuesBlocksGroup() {
+        let conflict = key("conflict", role: .conflict, values: [.bool(false)])
+        let result = evaluate([key("required"), conflict],
+            states: ["required": .present(.bool(true)), "conflict": .present(.bool(true))])
+        XCTAssertEqual(result.status, .blocked)
+        XCTAssertEqual(result.invalidKeyIDs, ["conflict"])
+    }
+
     func testInactiveMutuallyExclusiveFeatureDoesNotBlock() {
         let result = evaluate([key("required")], states: ["required": .present(.bool(true))],
             conflictsWith: ["other.feature"], active: ["feature.synthetic"])
