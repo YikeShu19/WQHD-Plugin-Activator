@@ -25,6 +25,13 @@ final class AdaptationFormatParserRegistryTests: XCTestCase {
         XCTAssertEqual(result.verificationState, .unknown)
         XCTAssertEqual(result.roundTripState, .notTested)
         XCTAssertEqual(result.rawBytes, Data("{\"enabled\":true}".utf8))
+        let detailed = try registry.parseDetailed(Data("{\"enabled\":true}".utf8),
+            profile: profile("JSON", encoding: "UTF-8"), budget: budget,
+            compressionInspector: .init { _, _ in .init(observation: .notCompressed, basis: "synthetic fixture") })
+        XCTAssertEqual(detailed.rawSyntaxTree?.source, detailed.sample.sourceIdentity)
+        XCTAssertEqual(result.sourceIdentity?.formatID, "synthetic")
+        XCTAssertEqual(result.sourceIdentity?.schemaVersion, "1")
+        XCTAssertEqual(result.sourceIdentity?.profileRevision, 1)
     }
     func testPlistProfileParsesSyntheticPropertyList() throws {
         let data = try PropertyListSerialization.data(fromPropertyList: ["enabled": true],

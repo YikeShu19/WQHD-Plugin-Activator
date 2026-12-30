@@ -10,11 +10,47 @@ final class AdaptationJSONTokenScannerTests: XCTestCase {
         XCTAssertEqual(tree.rootNodeID, 0)
         XCTAssertEqual(tree.source.byteCount, data.count)
         XCTAssertEqual(tree.members.first?.decodedName, "a")
+        XCTAssertEqual(tree.members.first?.colonSpan.count, 1)
+        XCTAssertEqual(tree.members.first?.valueSpan, tree.node(id: tree.members.first!.valueNodeID)?.span)
         XCTAssertEqual(tree.numberLexeme(at: "/a/0"), "1")
         XCTAssertTrue(tree.nodes.allSatisfy { $0.span.upperBound <= data.count })
+        XCTAssertNoThrow(try tree.validateInvariants(data: data))
+        XCTAssertThrowsError(try tree.validateInvariants(data: Data("{}".utf8)))
     }
     func testRejectsLeadingZeroAndDuplicateDecodedKeys() {
         XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("{\"n\":01}".utf8)))
         XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("{\"a\":1,\"\\u0061\":2}".utf8)))
+    }
+    func testRejectsMalformedNumberAndTrailingComma() {
+        for source in ["[1.]", "[1e]", "[+1]", "[01]", "[1,]", "{\"x\":1,}"] {
+            XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data(source.utf8)), source)
+        }
+    }
+    func testRejectsInvalidSurrogatesAndBOM() {
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("\"\\uD800\"".utf8)))
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("\"\\uDC00\"".utf8)))
+        let paired = try AdaptationJSONScanner(budget: budget).scan(Data("\"\\uD83D\\uDE00\"".utf8))
+        XCTAssertEqual(paired.tree.semanticProjection.stringValue, "😀")
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data([0xEF,0xBB,0xBF,0x7B,0x7D])))
+    }
+    func testOnlyJSONWhitespaceIsAccepted() {
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("[1,\u{000B}2]".utf8)))
+    }
+    func testValidHugeFiniteProjectionBoundaryIsFailClosed() {
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("[1e400]".utf8)))
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(Data("[1e-400]".utf8)))
+        XCTAssertNoThrow(try AdaptationJSONScanner(budget: budget).scan(Data("[0e-400]".utf8)))
+    }
+
+    func testIncrementalDepthNodeStringAndContainerBudgets() {
+        let depth = AdaptationResourceBudget(maximumBytes: 4096, maximumDepth: 1, maximumNodes: 20, maximumStringBytes: 100, maximumArrayItems: 10)
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: depth).scan(Data("{\"a\":{\"b\":1}}".utf8)))
+        let nodes = AdaptationResourceBudget(maximumBytes: 4096, maximumDepth: 10, maximumNodes: 2, maximumStringBytes: 100, maximumArrayItems: 10)
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: nodes).scan(Data("[1,2]".utf8)))
+        let strings = AdaptationResourceBudget(maximumBytes: 4096, maximumDepth: 10, maximumNodes: 20, maximumStringBytes: 2, maximumArrayItems: 10)
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: strings).scan(Data("\"abc\"".utf8)))
+        let items = AdaptationResourceBudget(maximumBytes: 4096, maximumDepth: 10, maximumNodes: 20, maximumStringBytes: 100, maximumArrayItems: 1)
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: items).scan(Data("[1,2]".utf8)))
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: items).scan(Data("{\"a\":1,\"b\":2}".utf8)))
     }
 }

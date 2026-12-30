@@ -13,8 +13,12 @@ final class AdaptationJSONExactNumberTests: XCTestCase {
     }
     func testDecimalAndExponentExactness() {
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1.0"), .integer(1))
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1e0"), .integer(1))
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("10e-1"), .integer(1))
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("100e-2"), .integer(1))
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1.25"), .notInteger)
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1e-999999"), .notInteger)
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("0e-999999"), .integer(0))
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1e999999"), .outOfRange)
     }
 }

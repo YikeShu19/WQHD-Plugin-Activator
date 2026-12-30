@@ -16,12 +16,7 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
             return AdaptationPackageSemanticValidation(featureGraphs: [], formatProfiles: [], formatSamples: [:], rawFormatSamples: [:], recommendations: .init(items: [], isAdvisoryOnly: true),
                 issues: [.init(code: "WQADP-SCH-004", status: .fail, path: "$.features")])
         }
-        let rawTree: AdaptationJSONRawSyntaxTree? = {
-            let byteCount = max(envelope.rawBytes.count, 1)
-            let budget = AdaptationResourceBudget(maximumBytes: byteCount, maximumDepth: 256,
-                maximumNodes: 1_000_000, maximumStringBytes: byteCount, maximumArrayItems: 1_000_000)
-            return try? AdaptationJSONScanner(budget: budget).scan(envelope.rawBytes).tree
-        }()
+        let rawTree = envelope.rawSyntaxTree.flatMap { $0.source.matches(envelope.rawBytes) ? $0 : nil }
         var graphDefinitions: [AdaptationFeatureGraphDefinition] = []
         var formats: [AdaptationValidationResult] = []
         var parsedSamples: [String: AdaptationFormatSampleResult] = [:]
@@ -103,15 +98,19 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 issues.append(.init(code: "WQADP-SCH-004", status: .fail, path: path+".data_format"))
                 continue
             }
+            let revision: Int
+            if format["revision"] == nil { revision = 1 }
+            else { revision = Self.integer(format["revision"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/revision")) ?? 0 }
+            let maximumLength = Self.integer(constraints["maximum_length"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_length"))
+            let maximumDepth = Self.integer(constraints["maximum_depth"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_depth"))
+            let maximumEntries = Self.integer(constraints["maximum_entries"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_entries"))
             let profile = AdaptationDataFormatProfile(formatID: formatID,
-                revision: Self.integer(format["revision"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/revision")) ?? 1,
+                revision: revision,
                 containerFormat: container, encoding: encoding, schemaVersion: schema,
                 compressionState: format["compression"]?.stringValue ?? "UNKNOWN",
                 encryptionState: format["encryption"]?.stringValue ?? "UNKNOWN",
                 parserProfileID: parser, parserProfileVersion: format["parser_profile_version"]?.stringValue ?? "UNKNOWN",
-                maximumLength: Self.integer(constraints["maximum_length"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_length")),
-                maximumDepth: Self.integer(constraints["maximum_depth"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_depth")),
-                maximumEntries: Self.integer(constraints["maximum_entries"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(index)/data_format/structural_constraints/maximum_entries")),
+                maximumLength: maximumLength, maximumDepth: maximumDepth, maximumEntries: maximumEntries,
                 duplicateKeyPolicy: format["duplicate_key_policy"]?.stringValue ?? "UNKNOWN",
                 unknownFieldPolicy: format["unknown_field_policy"]?.stringValue ?? "UNKNOWN",
                 truncationPolicy: format["truncation_policy"]?.stringValue ?? "UNKNOWN",
@@ -119,6 +118,10 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                 semanticValidationRules: semanticRules,
                 evidenceRefs: formatEvidenceRefs)
             var profileResult = AdaptationDataFormatProfileValidator().validate(profile)
+            if format["revision"] != nil && revision == 0 {
+                profileResult = AdaptationValidationResult(status: .fail,
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-006", status: .fail, path: formatID + ".revision")])
+            }
             if let registry = context?.formatParserRegistry {
                 let compatibility = registry.validateCompatibility(profile)
                 if compatibility.status != .pass {
@@ -131,11 +134,11 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
             }
             if let context, let sample = context.formatSamples[formatID], let registry = context.formatParserRegistry {
                 do {
-                    parsedSamples[formatID] = try registry.parse(sample, profile: profile,
+                    parsedSamples[formatID] = try registry.parseDetailed(sample, profile: profile,
                         budget: AdaptationResourceBudget(maximumBytes: profile.maximumLength ?? 8_388_608,
                             maximumDepth: profile.maximumDepth ?? 64, maximumNodes: profile.maximumEntries ?? 100_000,
                             maximumStringBytes: 1_048_576, maximumArrayItems: profile.maximumEntries ?? 100_000),
-                        compressionInspector: context.compressionInspector)
+                        compressionInspector: context.compressionInspector).sample
                 } catch let error as AdaptationFormatSampleError {
                     let failure: AdaptationValidationStatus
                     let code: String
@@ -184,6 +187,15 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
             if format["revision"] == nil {
                 profileResult = AdaptationValidationResult(status: .unknown,
                     issues: profileResult.issues + [.init(code: "WQADP-FMT-006", status: .unknown, path: formatID+".revision")])
+            }
+            let invalidNumericField =
+                (format["revision"] != nil && revision == 0) ||
+                (constraints["maximum_length"] != nil && maximumLength == nil) ||
+                (constraints["maximum_depth"] != nil && maximumDepth == nil) ||
+                (constraints["maximum_entries"] != nil && maximumEntries == nil)
+            if invalidNumericField {
+                profileResult = AdaptationValidationResult(status: .fail,
+                    issues: profileResult.issues + [.init(code: "WQADP-FMT-006", status: .fail, path: formatID + ".numeric_constraints")])
             }
             formats.append(profileResult)
         }

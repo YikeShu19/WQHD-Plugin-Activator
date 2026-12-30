@@ -11,16 +11,20 @@ public struct AdaptationJSONByteRange: Sendable, Equatable, Hashable {
     public var count: Int { upperBound - lowerBound }
 }
 
-public struct AdaptationJSONSourceIdentity: Sendable, Equatable, Hashable {
+public struct AdaptationJSONSourceIdentity: Codable, Sendable, Equatable, Hashable {
     public let byteCount: Int
     public let sha256: String
     public let profileID: String
     public let profileVersion: String
-    public init(data: Data, profileID: String = "json.strict", profileVersion: String = "1") {
+    public let formatID: String?
+    public let schemaVersion: String?
+    public let profileRevision: Int?
+    public init(data: Data, profileID: String = "json.strict", profileVersion: String = "1",
+                formatID: String? = nil, schemaVersion: String? = nil, profileRevision: Int? = nil) {
         self.byteCount = data.count
         self.sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        self.profileID = profileID
-        self.profileVersion = profileVersion
+        self.profileID = profileID; self.profileVersion = profileVersion
+        self.formatID = formatID; self.schemaVersion = schemaVersion; self.profileRevision = profileRevision
     }
     public func matches(_ data: Data) -> Bool {
         byteCount == data.count && sha256 == Self.digest(data)
@@ -30,7 +34,7 @@ public struct AdaptationJSONSourceIdentity: Sendable, Equatable, Hashable {
     }
 }
 
-public enum AdaptationJSONNodeKind: String, Sendable, Equatable {
+public enum AdaptationJSONNodeKind: String, Sendable, Equatable, Hashable {
     case object, array, string, number, boolean, null
 }
 public struct AdaptationJSONRawNode: Sendable, Equatable {
@@ -50,6 +54,8 @@ public struct AdaptationJSONRawMember: Sendable, Equatable {
     public let parentObjectID: Int
     public let decodedName: String
     public let keySpan: AdaptationJSONByteRange
+    public let colonSpan: AdaptationJSONByteRange
+    public let valueSpan: AdaptationJSONByteRange
     public let valueNodeID: Int
     public let memberSpan: AdaptationJSONByteRange
     public let pointer: String
@@ -60,23 +66,110 @@ public struct AdaptationJSONRawSyntaxTree: Sendable, Equatable {
     public let members: [AdaptationJSONRawMember]
     public let rootNodeID: Int
     public let semanticProjection: AdaptationJSONValue
-    public func node(id: Int) -> AdaptationJSONRawNode? { nodes.first { $0.id == id } }
+    private let nodeIDsByPointer: [String: Int]
+    init(source: AdaptationJSONSourceIdentity, nodes: [AdaptationJSONRawNode],
+         members: [AdaptationJSONRawMember], rootNodeID: Int,
+         semanticProjection: AdaptationJSONValue) {
+        self.source = source; self.nodes = nodes; self.members = members
+        self.rootNodeID = rootNodeID; self.semanticProjection = semanticProjection
+        self.nodeIDsByPointer = Dictionary(uniqueKeysWithValues: nodes.map { ($0.pointer, $0.id) })
+    }
+    public func node(id: Int) -> AdaptationJSONRawNode? {
+        guard nodes.indices.contains(id), nodes[id].id == id else { return nil }
+        return nodes[id]
+    }
     public func numberLexeme(at pointer: String) -> String? {
-        nodes.first { $0.pointer == pointer }?.numberLexeme
+        guard let id = nodeIDsByPointer[pointer] else { return nil }
+        return node(id: id)?.numberLexeme
+    }
+    public func stableScalarIdentity(at pointer: String) -> String? {
+        guard let id = nodeIDsByPointer[pointer], let node = node(id: id) else { return nil }
+        switch node.kind {
+        case .string: return stringValue(at: pointer)
+        case .number: return node.numberLexeme
+        default: return nil
+        }
+    }
+    public func validateInvariants(data: Data) throws {
+        guard source.matches(data), nodes.indices.contains(rootNodeID), rootNodeID == 0 else {
+            throw AdaptationJSONScannerError.invalidSpan
+        }
+        for (index, node) in nodes.enumerated() {
+            guard node.id == index, node.span.upperBound <= data.count else {
+                throw AdaptationJSONScannerError.invalidSpan
+            }
+            for childID in node.childIDs {
+                guard let child = self.node(id: childID),
+                      child.span.lowerBound >= node.span.lowerBound,
+                      child.span.upperBound <= node.span.upperBound else {
+                    throw AdaptationJSONScannerError.invalidSpan
+                }
+            }
+        }
+        let membersByParent = Dictionary(grouping: members, by: \.parentObjectID)
+        for (parentID, siblings) in membersByParent {
+            guard let parent = self.node(id: parentID), parent.kind == .object else {
+                throw AdaptationJSONScannerError.invalidSpan
+            }
+            let ordered = siblings.sorted { $0.memberSpan.lowerBound < $1.memberSpan.lowerBound }
+            let childIDs = Set(parent.childIDs)
+            for (index, member) in ordered.enumerated() {
+                guard let valueNode = self.node(id: member.valueNodeID),
+                      childIDs.contains(member.valueNodeID),
+                      member.memberSpan.lowerBound == member.keySpan.lowerBound,
+                      member.keySpan.upperBound <= member.colonSpan.lowerBound,
+                      member.colonSpan.count == 1,
+                      member.colonSpan.upperBound <= member.valueSpan.lowerBound,
+                      member.valueSpan == valueNode.span,
+                      member.memberSpan.upperBound == valueNode.span.upperBound,
+                      member.pointer == valueNode.pointer,
+                      member.memberSpan.lowerBound >= parent.span.lowerBound,
+                      member.memberSpan.upperBound <= parent.span.upperBound else {
+                    throw AdaptationJSONScannerError.invalidSpan
+                }
+                if index > 0 && ordered[index - 1].memberSpan.upperBound > member.memberSpan.lowerBound {
+                    throw AdaptationJSONScannerError.invalidSpan
+                }
+            }
+            guard Set(ordered.map(\.valueNodeID)) == Set(parent.childIDs) else {
+                throw AdaptationJSONScannerError.invalidSpan
+            }
+        }
+        for node in nodes where node.kind == .number {
+            guard let lexeme = node.numberLexeme,
+                  String(decoding: data[node.span.lowerBound..<node.span.upperBound], as: UTF8.self) == lexeme else {
+                throw AdaptationJSONScannerError.invalidSpan
+            }
+        }
+    }
+    public func stringValue(at pointer: String) -> String? {
+        func resolve(_ value: AdaptationJSONValue, components: [Substring]) -> AdaptationJSONValue? {
+            guard let first = components.first else { return value }
+            let key = String(first).replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+            switch value {
+            case .object(let object): return object[key].flatMap { resolve($0, components: Array(components.dropFirst())) }
+            case .array(let array):
+                guard let index = Int(first), array.indices.contains(index) else { return nil }
+                return resolve(array[index], components: Array(components.dropFirst()))
+            default: return nil
+            }
+        }
+        return resolve(semanticProjection, components: pointer.split(separator: "/", omittingEmptySubsequences: true))?.stringValue
     }
 }
 public struct AdaptationJSONScanResult: Sendable, Equatable {
     public let tree: AdaptationJSONRawSyntaxTree
 }
 public enum AdaptationJSONScannerError: Error, Equatable {
-    case emptyInput, invalidUTF8, byteOrderMark, malformedJSON, duplicateObjectKey
+    case emptyInput, invalidUTF8, byteOrderMark, malformedJSON, duplicateObjectKey, digestMismatch
     case resourceLimit, invalidSpan, numberNotRepresentableInLegacyProjection
 }
 public struct AdaptationJSONScanner: Sendable {
     public let budget: AdaptationResourceBudget
     public init(budget: AdaptationResourceBudget) { self.budget = budget }
     public func scan(_ data: Data, profileID: String = "json.strict",
-                     profileVersion: String = "1") throws -> AdaptationJSONScanResult {
+                     profileVersion: String = "1", formatID: String? = nil,
+                     schemaVersion: String? = nil, profileRevision: Int? = nil) throws -> AdaptationJSONScanResult {
         guard budget.isValid else { throw AdaptationEnvelopeParserError.invalidBudget }
         guard !data.isEmpty else { throw AdaptationJSONScannerError.emptyInput }
         guard data.count <= budget.maximumBytes else { throw AdaptationJSONScannerError.resourceLimit }
@@ -85,7 +178,8 @@ public struct AdaptationJSONScanner: Sendable {
         if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { throw AdaptationJSONScannerError.byteOrderMark }
         var parser = Parser(bytes: bytes, budget: budget)
         let value = try parser.parse()
-        let identity = AdaptationJSONSourceIdentity(data: data, profileID: profileID, profileVersion: profileVersion)
+        let identity = AdaptationJSONSourceIdentity(data: data, profileID: profileID, profileVersion: profileVersion,
+            formatID: formatID, schemaVersion: schemaVersion, profileRevision: profileRevision)
         let tree = AdaptationJSONRawSyntaxTree(source: identity, nodes: parser.nodes,
             members: parser.members, rootNodeID: 0, semanticProjection: value)
         return AdaptationJSONScanResult(tree: tree)
@@ -131,20 +225,24 @@ public struct AdaptationJSONScanner: Sendable {
                         let key = try parseString()
                         let keyEnd = index
                         guard object[key] == nil else { throw AdaptationJSONScannerError.duplicateObjectKey }
-                        skipWhitespace(); guard take(58) else { throw AdaptationJSONScannerError.malformedJSON }
-                        let memberValueStart = index
+                        skipWhitespace()
+                        let colonStart = index
+                        guard take(58) else { throw AdaptationJSONScannerError.malformedJSON }
                         let childPointer = pointer + "/" + Self.escapePointer(key)
                         let childID = nodes.count
                         let child = try parseValue(depth: depth + 1, pointer: childPointer)
                         object[key] = child; children.append(childID)
                         let memberEnd = index
+                        guard nodes.indices.contains(childID), nodes[childID].id == childID else {
+                            throw AdaptationJSONScannerError.invalidSpan
+                        }
                         let member = AdaptationJSONRawMember(parentObjectID: id, decodedName: key,
                             keySpan: try AdaptationJSONByteRange(lowerBound: keyStart, upperBound: keyEnd),
-                            valueNodeID: childID,
+                            colonSpan: try AdaptationJSONByteRange(lowerBound: colonStart, upperBound: colonStart + 1),
+                            valueSpan: childNode.span, valueNodeID: childID,
                             memberSpan: try AdaptationJSONByteRange(lowerBound: keyStart, upperBound: memberEnd),
                             pointer: pointer + "/" + Self.escapePointer(key))
                         members.append(member)
-                        _ = memberValueStart
                         skipWhitespace()
                         if take(125) { break }
                         guard take(44) else { throw AdaptationJSONScannerError.malformedJSON }
@@ -175,7 +273,11 @@ public struct AdaptationJSONScanner: Sendable {
                 kind = .number
                 let token = try parseNumber()
                 lexeme = token
-                guard let number = Double(token), number.isFinite else {
+                let exponentIndex = token.firstIndex(where: { $0 == "e" || $0 == "E" }) ?? token.endIndex
+                let mantissa = token[..<exponentIndex]
+                let hasNonzeroCoefficient = mantissa.utf8.contains(where: { (49...57).contains($0) })
+                guard let number = Double(token), number.isFinite,
+                      !(number == 0 && hasNonzeroCoefficient) else {
                     throw AdaptationJSONScannerError.numberNotRepresentableInLegacyProjection
                 }
                 value = .number(number)
@@ -203,9 +305,16 @@ public struct AdaptationJSONScanner: Sendable {
                     guard index < bytes.count else { throw AdaptationJSONScannerError.malformedJSON }
                     let e = bytes[index]; index += 1
                     if e == 117 {
-                        for _ in 0..<4 {
-                            guard index < bytes.count, Self.isHex(bytes[index]) else { throw AdaptationJSONScannerError.malformedJSON }
-                            index += 1
+                        let first = try readHexCodeUnit()
+                        if (0xD800...0xDBFF).contains(first) {
+                            guard index + 2 <= bytes.count, bytes[index] == 92, bytes[index + 1] == 117 else {
+                                throw AdaptationJSONScannerError.malformedJSON
+                            }
+                            index += 2
+                            let second = try readHexCodeUnit()
+                            guard (0xDC00...0xDFFF).contains(second) else { throw AdaptationJSONScannerError.malformedJSON }
+                        } else if (0xDC00...0xDFFF).contains(first) {
+                            throw AdaptationJSONScannerError.malformedJSON
                         }
                     } else if ![34,92,47,98,102,110,114,116].contains(e) {
                         throw AdaptationJSONScannerError.malformedJSON
@@ -213,6 +322,15 @@ public struct AdaptationJSONScanner: Sendable {
                 }
             }
             throw AdaptationJSONScannerError.malformedJSON
+        }
+        mutating func readHexCodeUnit() throws -> UInt16 {
+            var value: UInt16 = 0
+            for _ in 0..<4 {
+                guard index < bytes.count, Self.isHex(bytes[index]) else { throw AdaptationJSONScannerError.malformedJSON }
+                value = (value << 4) | UInt16(Self.hexValue(bytes[index]))
+                index += 1
+            }
+            return value
         }
         mutating func parseNumber() throws -> String {
             let start = index
@@ -250,6 +368,11 @@ public struct AdaptationJSONScanner: Sendable {
             index += 1; return true
         }
         static func isHex(_ byte: UInt8) -> Bool { (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte) }
+        static func hexValue(_ byte: UInt8) -> UInt8 {
+            if (48...57).contains(byte) { return byte - 48 }
+            if (65...70).contains(byte) { return byte - 55 }
+            return byte - 87
+        }
         static func escapePointer(_ value: String) -> String { value.replacingOccurrences(of: "~", with: "~0").replacingOccurrences(of: "/", with: "~1") }
     }
 }
@@ -392,81 +515,444 @@ public struct AdaptationJSONUnknownField: Sendable, Equatable {
     public let pointer: String
     public let rawMemberBytes: Data
 }
+public struct AdaptationJSONSchemaProfileKey: Sendable, Equatable, Hashable {
+    public let formatID: String
+    public let parserProfileID: String
+    public let parserProfileVersion: String
+    public let schemaVersion: String
+    public let profileRevision: Int
+    public init(formatID: String, parserProfileID: String, parserProfileVersion: String,
+                schemaVersion: String, profileRevision: Int) {
+        self.formatID = formatID; self.parserProfileID = parserProfileID
+        self.parserProfileVersion = parserProfileVersion; self.schemaVersion = schemaVersion
+        self.profileRevision = profileRevision
+    }
+}
+public enum AdaptationJSONArrayIdentityPolicy: Sendable, Equatable {
+    case stableElementKey(memberName: String)
+    case positionScoped
+    case opaqueArray
+}
+public enum AdaptationJSONArrayIdentityResult: Sendable, Equatable {
+    case stableKeys([String])
+    case positions([String])
+    case opaque
+}
+public struct AdaptationJSONUnknownField: Sendable, Equatable {
+    public let pointer: String
+    public let rawMemberBytes: Data
+}
 public struct AdaptationJSONSchemaFieldRegistry: Sendable {
+    public let profileKey: AdaptationJSONSchemaProfileKey?
     private let knownPaths: Set<String>
     private let opaquePaths: Set<String>
-    public init(knownJSONPointers: Set<String>, opaqueJSONPointers: Set<String> = []) {
-        self.knownPaths = knownJSONPointers
-        self.opaquePaths = opaqueJSONPointers
+    private let arrayPolicies: [String: AdaptationJSONArrayIdentityPolicy]
+    private let knownValueKinds: [String: AdaptationJSONNodeKind]
+    private let requiredPaths: Set<String>
+    private let arrayElementKinds: [String: Set<AdaptationJSONNodeKind>]
+    public init(knownJSONPointers: Set<String>, opaqueJSONPointers: Set<String> = [],
+                profileKey: AdaptationJSONSchemaProfileKey? = nil,
+                arrayPolicies: [String: AdaptationJSONArrayIdentityPolicy] = [:],
+                knownValueKinds: [String: AdaptationJSONNodeKind] = [:],
+                requiredJSONPointers: Set<String> = [],
+                arrayElementKinds: [String: Set<AdaptationJSONNodeKind>] = [:]) {
+        self.knownPaths = knownJSONPointers; self.opaquePaths = opaqueJSONPointers
+        self.profileKey = profileKey; self.arrayPolicies = arrayPolicies
+        self.knownValueKinds = knownValueKinds; self.requiredPaths = requiredJSONPointers
+        self.arrayElementKinds = arrayElementKinds
     }
     public func isKnown(pointer: String) -> Bool { knownPaths.contains(pointer) }
-    public func unknownInventory(in tree: AdaptationJSONRawSyntaxTree, data: Data) throws -> [AdaptationJSONUnknownField] {
-        guard tree.source.matches(data) else { throw AdaptationJSONScannerError.invalidSpan }
-        let opaqueMembers = tree.members.filter { opaquePaths.contains($0.pointer) }
-        let opaqueRoots = opaqueMembers.map(\.pointer)
-        let members = tree.members.filter { member in
-            !knownPaths.contains(member.pointer) &&
-            !opaqueRoots.contains(where: { member.pointer != $0 && member.pointer.hasPrefix($0 + "/") })
+    public func isProfileCompatible(with tree: AdaptationJSONRawSyntaxTree) -> Bool {
+        guard let profileKey else { return true }
+        return !profileKey.formatID.isEmpty && !profileKey.parserProfileID.isEmpty &&
+            !profileKey.parserProfileVersion.isEmpty && !profileKey.schemaVersion.isEmpty &&
+            profileKey.profileRevision > 0 &&
+            tree.source.profileID == profileKey.parserProfileID &&
+            tree.source.profileVersion == profileKey.parserProfileVersion &&
+            tree.source.formatID == profileKey.formatID &&
+            tree.source.schemaVersion == profileKey.schemaVersion &&
+            tree.source.profileRevision == profileKey.profileRevision
+    }
+    public func canEdit(pointer: String, tree: AdaptationJSONRawSyntaxTree) -> Bool {
+        guard knownPaths.contains(pointer), isProfileCompatible(with: tree) else { return false }
+        let ancestors = tree.members.map(\.pointer).filter {
+            pointer.hasPrefix($0 + "/") && !knownPaths.contains($0)
         }
-        return try members.map { member in
+        let opaqueArrayAncestor = tree.nodes.contains { node in
+            guard node.kind == .array,
+                  pointer == node.pointer || pointer.hasPrefix(node.pointer + "/") else { return false }
+            if case .opaqueArray = arrayPolicies[node.pointer] ?? .opaqueArray { return true }
+            return false
+        }
+        return ancestors.isEmpty && !opaqueArrayAncestor &&
+            !opaquePaths.contains(where: { pointer == $0 || pointer.hasPrefix($0 + "/") })
+    }
+    public func unknownInventory(in tree: AdaptationJSONRawSyntaxTree, data: Data) throws -> [AdaptationJSONUnknownField] {
+        try tree.validateInvariants(data: data)
+        guard isProfileCompatible(with: tree) else {
+            throw AdaptationJSONScannerError.invalidSpan
+        }
+        let opaqueArrayPointers = Set(tree.nodes.filter { $0.kind == .array }.compactMap { node -> String? in
+            if case .opaqueArray = arrayPolicies[node.pointer] ?? .opaqueArray { return node.pointer }
+            return nil
+        })
+        var stableKeysByArray: [String: [String]] = [:]
+        for (path, policy) in arrayPolicies {
+            if case .stableElementKey = policy,
+               case .stableKeys(let keys) = try arrayIdentities(at: path, in: tree) {
+                stableKeysByArray[path] = keys
+            }
+        }
+        let candidates = tree.members.filter {
+            !knownPaths.contains($0.pointer) || opaquePaths.contains($0.pointer) || opaqueArrayPointers.contains($0.pointer)
+        }
+            .sorted { lhs, rhs in
+                let ld = lhs.pointer.split(separator: "/").count
+                let rd = rhs.pointer.split(separator: "/").count
+                return ld == rd ? lhs.memberSpan.lowerBound < rhs.memberSpan.lowerBound : ld < rd
+            }
+        var selected: [AdaptationJSONRawMember] = []
+        var selectedPointers = Set<String>()
+        for member in candidates {
+            let components = member.pointer.split(separator: "/")
+            var parentComponents = Array(components.dropLast())
+            var isUnderOpaque = false
+            while !parentComponents.isEmpty {
+                let parent = "/" + parentComponents.joined(separator: "/")
+                if selectedPointers.contains(parent) || opaquePaths.contains(parent) || opaqueArrayPointers.contains(parent) {
+                    isUnderOpaque = true
+                    break
+                }
+                parentComponents.removeLast()
+            }
+            if !isUnderOpaque {
+                selected.append(member)
+                selectedPointers.insert(member.pointer)
+            }
+        }
+        return try selected.map { member in
             guard member.memberSpan.upperBound <= data.count else { throw AdaptationJSONScannerError.invalidSpan }
-            return AdaptationJSONUnknownField(pointer: member.pointer,
+            return AdaptationJSONUnknownField(pointer: canonicalPointer(member.pointer, stableKeysByArray: stableKeysByArray),
                 rawMemberBytes: data.subdata(in: member.memberSpan.lowerBound..<member.memberSpan.upperBound))
         }.sorted { $0.pointer < $1.pointer }
     }
+    private func canonicalPointer(_ pointer: String, stableKeysByArray: [String: [String]]) -> String {
+        var components = pointer.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        for (arrayPointer, keys) in stableKeysByArray {
+            let arrayComponents = arrayPointer.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            guard components.count > arrayComponents.count,
+                  Array(components.prefix(arrayComponents.count)) == arrayComponents,
+                  let index = Int(components[arrayComponents.count]), keys.indices.contains(index) else { continue }
+            components[arrayComponents.count] = "@" + keys[index]
+        }
+        return components.reduce(into: "") { result, component in
+            result += "/" + component.replacingOccurrences(of: "~", with: "~0").replacingOccurrences(of: "/", with: "~1")
+        }
+    }
+    public func validates(edits: [AdaptationJSONCandidateEdit],
+                          candidateTree: AdaptationJSONRawSyntaxTree) -> Bool {
+        guard isProfileCompatible(with: candidateTree) else { return false }
+        for edit in edits {
+            switch edit {
+            case .replaceValue(let pointer, _):
+                guard let expected = knownValueKinds[pointer],
+                      let member = candidateTree.members.first(where: { $0.pointer == pointer }),
+                      let node = candidateTree.node(id: member.valueNodeID), node.kind == expected else { return false }
+            case .insertMember(let parent, let key, _):
+                let pointer = (parent.isEmpty ? "" : parent) + "/" +
+                    key.replacingOccurrences(of: "~", with: "~0").replacingOccurrences(of: "/", with: "~1")
+                guard let expected = knownValueKinds[pointer],
+                      let member = candidateTree.members.first(where: { $0.pointer == pointer }),
+                      let node = candidateTree.node(id: member.valueNodeID), node.kind == expected else { return false }
+            case .removeMember(let pointer):
+                if requiredPaths.contains(pointer) { return false }
+            case .insertArrayElement(let pointer, let index, _):
+                guard let allowed = arrayElementKinds[pointer],
+                      let array = candidateTree.nodes.first(where: { $0.pointer == pointer && $0.kind == .array }),
+                      array.childIDs.indices.contains(index),
+                      let node = candidateTree.node(id: array.childIDs[index]), allowed.contains(node.kind) else { return false }
+            case .removeArrayElement, .reorderArray:
+                break
+            }
+        }
+        return true
+    }
+    public var configuredArrayPointers: [String] { arrayPolicies.keys.sorted() }
+    public func validateArrayPolicies(in tree: AdaptationJSONRawSyntaxTree) throws {
+        for pointer in configuredArrayPointers { _ = try arrayIdentities(at: pointer, in: tree) }
+    }
+    public func arrayIdentities(at pointer: String, in tree: AdaptationJSONRawSyntaxTree) throws -> AdaptationJSONArrayIdentityResult {
+        guard isProfileCompatible(with: tree),
+              let node = tree.nodes.first(where: { $0.pointer == pointer && $0.kind == .array }) else {
+            throw AdaptationJSONScannerError.invalidSpan
+        }
+        switch arrayPolicies[pointer] ?? .opaqueArray {
+        case .opaqueArray: return .opaque
+        case .positionScoped:
+            return .positions(node.childIDs.enumerated().map { "\(tree.source.sha256)#\($0.offset)" })
+        case .stableElementKey(let memberName):
+            guard !memberName.isEmpty else { throw AdaptationJSONScannerError.invalidSpan }
+            var keys: [String] = []
+            let membersByParent = Dictionary(grouping: tree.members, by: \.parentObjectID)
+            for childID in node.childIDs {
+                let keyMembers = (membersByParent[childID] ?? []).filter { $0.decodedName == memberName }
+                guard keyMembers.count == 1,
+                      let keyNode = tree.node(id: keyMembers[0].valueNodeID),
+                      (keyNode.kind == .string || keyNode.kind == .number),
+                      let key = tree.stableScalarIdentity(at: keyMembers[0].pointer),
+                      !key.isEmpty else { throw AdaptationJSONScannerError.invalidSpan }
+                keys.append(key)
+            }
+            guard Set(keys).count == keys.count else { throw AdaptationJSONScannerError.duplicateObjectKey }
+            return .stableKeys(keys)
+        }
+    }
+}
+public enum AdaptationJSONCandidateEdit: Sendable, Equatable {
+    case replaceValue(pointer: String, rawJSON: Data)
+    case removeMember(pointer: String)
+    case insertMember(parentPointer: String, key: String, rawJSON: Data)
+    case reorderArray(pointer: String, indices: [Int])
+    case insertArrayElement(pointer: String, index: Int, rawJSON: Data)
+    case removeArrayElement(pointer: String, index: Int)
+}
+public enum AdaptationJSONRoundTripEvidenceState: String, Codable, Sendable, Equatable {
+    case verified = "VERIFIED"
+    case notVerified = "NOT_VERIFIED"
+}
+public struct AdaptationJSONRoundTripEvidence: Codable, Sendable, Equatable {
+    public let state: AdaptationJSONRoundTripEvidenceState
+    public let sourceSHA256: String
+    public let candidateSHA256: String
+    public let unknownInventorySHA256: String
+    public let knownProjectionSHA256: String
+    public let sourceReparsed: Bool
+    public let candidateReparsed: Bool
+    public let profileMatched: Bool
+    public let unknownBytesPreserved: Bool
+    public let knownProjectionPreserved: Bool
+    public let editedFieldsValidated: Bool
 }
 public struct AdaptationJSONCandidateWriter: Sendable {
     public init() {}
     public func write(_ data: Data, tree: AdaptationJSONRawSyntaxTree,
                       replacements: [String: Data],
                       registry: AdaptationJSONSchemaFieldRegistry) throws -> Data {
-        guard tree.source.matches(data) else { throw AdaptationJSONScannerError.invalidSpan }
-        let membersByPointer = Dictionary(uniqueKeysWithValues: tree.members.map { ($0.pointer, $0) })
-        var edits: [(Range<Int>, Data)] = []
-        for (pointer, replacement) in replacements {
-            guard registry.isKnown(pointer: pointer), let member = membersByPointer[pointer],
-                  let node = tree.node(id: member.valueNodeID),
-                  node.span.upperBound <= data.count else { throw AdaptationJSONScannerError.invalidSpan }
-            edits.append((node.span.lowerBound..<node.span.upperBound, replacement))
+        try write(data, tree: tree,
+            edits: replacements.map { .replaceValue(pointer: $0.key, rawJSON: $0.value) },
+            registry: registry)
+    }
+    public func write(_ data: Data, tree: AdaptationJSONRawSyntaxTree,
+                      edits requestedEdits: [AdaptationJSONCandidateEdit],
+                      registry: AdaptationJSONSchemaFieldRegistry) throws -> Data {
+        try tree.validateInvariants(data: data)
+        guard registry.isProfileCompatible(with: tree) else {
+            throw AdaptationJSONScannerError.invalidSpan
         }
-        edits.sort { $0.0.lowerBound < $1.0.lowerBound }
-        for pair in zip(edits, edits.dropFirst()) where pair.0.0.upperBound > pair.1.0.lowerBound {
+        var edits: [(Range<Int>, Data)] = []
+        let membersByPointer = Dictionary(uniqueKeysWithValues: tree.members.map { ($0.pointer, $0) })
+        for edit in requestedEdits {
+            switch edit {
+            case .replaceValue(let pointer, let rawJSON):
+                guard registry.canEdit(pointer: pointer, tree: tree),
+                      let member = membersByPointer[pointer], let node = tree.node(id: member.valueNodeID),
+                      node.span.upperBound <= data.count else { throw AdaptationJSONScannerError.invalidSpan }
+                edits.append((node.span.lowerBound..<node.span.upperBound, rawJSON))
+            case .removeMember(let pointer):
+                guard registry.canEdit(pointer: pointer, tree: tree),
+                      let member = membersByPointer[pointer],
+                      let range = Self.removalRange(for: member, members: tree.members) else {
+                    throw AdaptationJSONScannerError.invalidSpan
+                }
+                edits.append((range, Data()))
+            case .insertMember(let parentPointer, let key, let rawJSON):
+                guard !key.isEmpty,
+                      let parent = tree.nodes.first(where: { $0.pointer == parentPointer && $0.kind == .object }),
+                      registry.canEdit(pointer: parentPointer.isEmpty ? "/" + key : parentPointer + "/" + Self.escapePointer(key), tree: tree),
+                      !tree.members.contains(where: { $0.parentObjectID == parent.id && $0.decodedName == key }) else {
+                    throw AdaptationJSONScannerError.invalidSpan
+                }
+                let keyData = try JSONEncoder().encode(key)
+                let siblings = tree.members.filter { $0.parentObjectID == parent.id }
+                let prefix = siblings.isEmpty ? Data() : Data(",".utf8)
+                var insertion = prefix; insertion.append(keyData); insertion.append(Data(":".utf8)); insertion.append(rawJSON)
+                let offset = parent.span.upperBound - 1
+                edits.append((offset..<offset, insertion))
+            case .insertArrayElement(let pointer, let index, let rawJSON):
+                let identity = try registry.arrayIdentities(at: pointer, in: tree)
+                guard registry.isKnown(pointer: pointer), !isOpaque(identity),
+                      let array = tree.nodes.first(where: { $0.pointer == pointer && $0.kind == .array }),
+                      index >= 0, index <= array.childIDs.count else { throw AdaptationJSONScannerError.invalidSpan }
+                let range: Range<Int>
+                var insertion = Data()
+                if array.childIDs.isEmpty {
+                    range = (array.span.lowerBound + 1)..<(array.span.lowerBound + 1)
+                    insertion = rawJSON
+                } else if index < array.childIDs.count {
+                    guard let next = tree.node(id: array.childIDs[index]) else { throw AdaptationJSONScannerError.invalidSpan }
+                    range = next.span.lowerBound..<next.span.lowerBound
+                    insertion.append(rawJSON); insertion.append(Data(",".utf8))
+                } else {
+                    guard let lastID = array.childIDs.last, let last = tree.node(id: lastID) else { throw AdaptationJSONScannerError.invalidSpan }
+                    range = last.span.upperBound..<last.span.upperBound
+                    insertion.append(Data(",".utf8)); insertion.append(rawJSON)
+                }
+                edits.append((range, insertion))
+            case .removeArrayElement(let pointer, let index):
+                let identity = try registry.arrayIdentities(at: pointer, in: tree)
+                guard registry.isKnown(pointer: pointer), !isOpaque(identity),
+                      let array = tree.nodes.first(where: { $0.pointer == pointer && $0.kind == .array }),
+                      array.childIDs.indices.contains(index),
+                      let current = tree.node(id: array.childIDs[index]) else { throw AdaptationJSONScannerError.invalidSpan }
+                let range: Range<Int>
+                if array.childIDs.count == 1 { range = current.span.lowerBound..<current.span.upperBound }
+                else if index < array.childIDs.count - 1 {
+                    guard let next = tree.node(id: array.childIDs[index + 1]) else { throw AdaptationJSONScannerError.invalidSpan }
+                    range = current.span.lowerBound..<next.span.lowerBound
+                } else {
+                    guard let previous = tree.node(id: array.childIDs[index - 1]) else { throw AdaptationJSONScannerError.invalidSpan }
+                    range = previous.span.upperBound..<current.span.upperBound
+                }
+                edits.append((range, Data()))
+            case .reorderArray(let pointer, let indices):
+                let identity = try registry.arrayIdentities(at: pointer, in: tree)
+                guard registry.isKnown(pointer: pointer), registry.isProfileCompatible(with: tree),
+                      !isOpaque(identity),
+                      let array = tree.nodes.first(where: { $0.pointer == pointer && $0.kind == .array }),
+                      indices.count == array.childIDs.count,
+                      Set(indices).count == indices.count,
+                      indices.allSatisfy({ array.childIDs.indices.contains($0) }) else {
+                    throw AdaptationJSONScannerError.invalidSpan
+                }
+                let parts = try indices.map { index -> Data in
+                    guard let node = tree.node(id: array.childIDs[index]) else { throw AdaptationJSONScannerError.invalidSpan }
+                    return data.subdata(in: node.span.lowerBound..<node.span.upperBound)
+                }
+                edits.append(((array.span.lowerBound + 1)..<(array.span.upperBound - 1),
+                              Data(parts.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ",").utf8)))
+            }
+        }
+        edits.sort { $0.0.lowerBound == $1.0.lowerBound ? $0.0.upperBound < $1.0.upperBound : $0.0.lowerBound < $1.0.lowerBound }
+        for pair in zip(edits, edits.dropFirst()) where
+            pair.0.0.upperBound > pair.1.0.lowerBound ||
+            pair.0.0.lowerBound == pair.1.0.lowerBound {
             throw AdaptationJSONScannerError.invalidSpan
         }
         var result = data
-        for (range, replacement) in edits.reversed() {
-            result.replaceSubrange(range, with: replacement)
-        }
+        for (range, replacement) in edits.reversed() { result.replaceSubrange(range, with: replacement) }
         return result
     }
     public func preserveOriginal(_ data: Data, tree: AdaptationJSONRawSyntaxTree) throws -> Data {
-        guard tree.source.matches(data) else { throw AdaptationJSONScannerError.invalidSpan }
+        try tree.validateInvariants(data: data)
         return data
+    }
+    private func isOpaque(_ identity: AdaptationJSONArrayIdentityResult) -> Bool {
+        if case .opaque = identity { return true }
+        return false
+    }
+    private static func removalRange(for member: AdaptationJSONRawMember,
+                                     members: [AdaptationJSONRawMember]) -> Range<Int>? {
+        let siblings = members.filter { $0.parentObjectID == member.parentObjectID }.sorted { $0.memberSpan.lowerBound < $1.memberSpan.lowerBound }
+        guard let index = siblings.firstIndex(of: member) else { return nil }
+        if siblings.count == 1 { return member.memberSpan.lowerBound..<member.memberSpan.upperBound }
+        if index < siblings.count - 1 {
+            return member.memberSpan.lowerBound..<siblings[index + 1].memberSpan.lowerBound
+        }
+        return siblings[index - 1].memberSpan.upperBound..<member.memberSpan.upperBound
+    }
+    private static func escapePointer(_ value: String) -> String {
+        value.replacingOccurrences(of: "~", with: "~0").replacingOccurrences(of: "/", with: "~1")
     }
 }
 public struct AdaptationJSONRoundTripResult: Sendable, Equatable {
     public let candidate: Data
     public let candidateTree: AdaptationJSONRawSyntaxTree
     public let unknownFields: [AdaptationJSONUnknownField]
+    public let evidence: AdaptationJSONRoundTripEvidence
 }
 public struct AdaptationJSONRoundTripPipeline: Sendable {
     public let scanner: AdaptationJSONScanner
     public init(scanner: AdaptationJSONScanner) { self.scanner = scanner }
     public func verify(_ data: Data, replacements: [String: Data] = [:],
                        registry: AdaptationJSONSchemaFieldRegistry) throws -> AdaptationJSONRoundTripResult {
-        let original = try scanner.scan(data).tree
+        try verify(data, edits: replacements.map { .replaceValue(pointer: $0.key, rawJSON: $0.value) },
+                   registry: registry)
+    }
+    public func verify(_ data: Data, edits: [AdaptationJSONCandidateEdit],
+                       registry: AdaptationJSONSchemaFieldRegistry) throws -> AdaptationJSONRoundTripResult {
+        let original = try scanner.scan(data, profileID: registry.profileKey?.parserProfileID ?? "json.strict",
+            profileVersion: registry.profileKey?.parserProfileVersion ?? "1",
+            formatID: registry.profileKey?.formatID, schemaVersion: registry.profileKey?.schemaVersion,
+            profileRevision: registry.profileKey?.profileRevision).tree
+        try registry.validateArrayPolicies(in: original)
         let originalUnknown = try registry.unknownInventory(in: original, data: data)
-        let candidate = try AdaptationJSONCandidateWriter().write(data, tree: original,
-            replacements: replacements, registry: registry)
-        let reparsed = try scanner.scan(candidate).tree
+        let candidate = try AdaptationJSONCandidateWriter().write(data, tree: original, edits: edits, registry: registry)
+        let reparsed = try scanner.scan(candidate, profileID: registry.profileKey?.parserProfileID ?? "json.strict",
+            profileVersion: registry.profileKey?.parserProfileVersion ?? "1",
+            formatID: registry.profileKey?.formatID, schemaVersion: registry.profileKey?.schemaVersion,
+            profileRevision: registry.profileKey?.profileRevision).tree
+        try registry.validateArrayPolicies(in: reparsed)
         let candidateUnknown = try registry.unknownInventory(in: reparsed, data: candidate)
-        guard originalUnknown == candidateUnknown else { throw AdaptationJSONScannerError.invalidSpan }
+        let editedFieldsValidated = registry.validates(edits: edits, candidateTree: reparsed)
+        guard editedFieldsValidated else { throw AdaptationJSONScannerError.invalidSpan }
+        let unknownPreserved = originalUnknown == candidateUnknown
+        guard unknownPreserved else { throw AdaptationJSONScannerError.invalidSpan }
+        let ignored = Set(edits.compactMap { edit -> String? in
+            switch edit {
+            case .replaceValue(let pointer, _), .removeMember(let pointer), .reorderArray(let pointer, _),
+                 .insertArrayElement(let pointer, _, _), .removeArrayElement(let pointer, _): return pointer
+            case .insertMember(let parent, let key, _): return (parent.isEmpty ? "" : parent) + "/" + Self.escapePointer(key)
+            }
+        })
+        let originalKnown = Self.knownValueInventory(tree: original, data: data, registry: registry, excluding: ignored)
+        let candidateKnown = Self.knownValueInventory(tree: reparsed, data: candidate, registry: registry, excluding: ignored)
+        let knownPreserved = originalKnown == candidateKnown
+        guard knownPreserved else { throw AdaptationJSONScannerError.invalidSpan }
+        let unknownDigest = Self.digest(originalUnknown)
+        let knownDigest = Self.digest(originalKnown)
+        let evidence = AdaptationJSONRoundTripEvidence(state: .verified,
+            sourceSHA256: original.source.sha256, candidateSHA256: reparsed.source.sha256,
+            unknownInventorySHA256: unknownDigest, knownProjectionSHA256: knownDigest,
+            sourceReparsed: true, candidateReparsed: true,
+            profileMatched: registry.isProfileCompatible(with: reparsed),
+            unknownBytesPreserved: unknownPreserved, knownProjectionPreserved: knownPreserved,
+            editedFieldsValidated: editedFieldsValidated)
         return AdaptationJSONRoundTripResult(candidate: candidate, candidateTree: reparsed,
-            unknownFields: candidateUnknown)
+            unknownFields: candidateUnknown, evidence: evidence)
     }
     public func verifyUnchanged(_ data: Data) throws -> AdaptationJSONScanResult {
         let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: [])
         let result = try verify(data, registry: registry)
         return AdaptationJSONScanResult(tree: result.candidateTree)
     }
+    private func isOpaque(_ identity: AdaptationJSONArrayIdentityResult) -> Bool {
+        if case .opaque = identity { return true }
+        return false
+    }
+    private static func knownValueInventory(tree: AdaptationJSONRawSyntaxTree, data: Data,
+        registry: AdaptationJSONSchemaFieldRegistry, excluding: Set<String>) -> [String: Data] {
+        var values: [String: Data] = [:]
+        for member in tree.members where registry.isKnown(pointer: member.pointer) &&
+            !excluding.contains(where: { member.pointer == $0 || member.pointer.hasPrefix($0 + "/") }) {
+            guard let node = tree.node(id: member.valueNodeID), node.span.upperBound <= data.count else { continue }
+            values[member.pointer] = data.subdata(in: node.span.lowerBound..<node.span.upperBound)
+        }
+        return values
+    }
+    private static func digest(_ fields: [AdaptationJSONUnknownField]) -> String {
+        var bytes = Data()
+        for field in fields.sorted(by: { $0.pointer < $1.pointer }) {
+            bytes.append(Data(field.pointer.utf8)); bytes.append(0); bytes.append(field.rawMemberBytes); bytes.append(0)
+        }
+        return AdaptationJSONSourceIdentity.digest(bytes)
+    }
+    private static func digest(_ fields: [String: Data]) -> String {
+        var bytes = Data()
+        for key in fields.keys.sorted() { bytes.append(Data(key.utf8)); bytes.append(0); bytes.append(fields[key] ?? Data()); bytes.append(0) }
+        return AdaptationJSONSourceIdentity.digest(bytes)
+    }
+    private static func escapePointer(_ value: String) -> String {
+        value.replacingOccurrences(of: "~", with: "~0").replacingOccurrences(of: "/", with: "~1")
+    }
 }
+

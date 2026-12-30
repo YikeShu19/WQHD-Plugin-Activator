@@ -11,4 +11,15 @@ final class AdaptationJSONSHA256Tests: XCTestCase {
         XCTAssertNotEqual(AdaptationJSONSourceIdentity.digest(Data("{}".utf8)),
                           AdaptationJSONSourceIdentity.digest(Data("{ }".utf8)))
     }
+    func testSourceIdentityBindsProfileTuple() {
+        let data = Data("{}".utf8)
+        let identity = AdaptationJSONSourceIdentity(data: data, profileID: "p", profileVersion: "2",
+            formatID: "f", schemaVersion: "s", profileRevision: 3)
+        XCTAssertEqual(identity.byteCount, data.count)
+        XCTAssertEqual(identity.profileID, "p")
+        XCTAssertEqual(identity.formatID, "f")
+        XCTAssertEqual(identity.schemaVersion, "s")
+        XCTAssertEqual(identity.profileRevision, 3)
+        XCTAssertTrue(identity.matches(data))
+    }
 }

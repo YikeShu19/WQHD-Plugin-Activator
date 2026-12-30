@@ -77,6 +77,26 @@ final class AdaptationPackageHardeningTests: XCTestCase {
                                   with: "\"maximum_length\":9223372036854775808")
         let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(text.utf8))
         let result = AdaptationPackageSemanticDecoder().validate(envelope)
-        XCTAssertEqual(result.formatProfiles.first?.status, .unknown)
+        XCTAssertEqual(result.formatProfiles.first?.status, .fail)
+    }
+
+    func testPackageRevisionAboveDoubleExactIntegerRangeRemainsExact() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"package_revision\":1", with: "\"package_revision\":9007199254740993")
+        let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(text.utf8))
+        let schemaIssues = AdaptationPackageSchemaValidator().validate(envelope)
+        XCTAssertFalse(schemaIssues.contains { $0.path == "$.manifest.package_revision" })
+        XCTAssertEqual(envelope.rawSyntaxTree?.numberLexeme(at: "/manifest/package_revision"), "9007199254740993")
+    }
+
+    func testSemanticDecoderUsesExactFormatRevisionLexeme() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+            .replacingOccurrences(of: "\"format_id\":\"fmt1\",\"revision\":1",
+                                  with: "\"format_id\":\"fmt1\",\"revision\":9007199254740993")
+        let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(text.utf8))
+        let result = AdaptationPackageSemanticDecoder().validate(envelope)
+        XCTAssertFalse(result.formatProfiles.first?.issues.contains {
+            $0.code == "WQADP-FMT-006" && $0.path == "fmt1.revision"
+        } ?? false)
     }
 }

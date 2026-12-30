@@ -41,21 +41,24 @@ public struct AdaptationFormatSampleResult: Codable, Hashable, Sendable, Equatab
     public let unknownFieldPolicy: String
     public let verificationState: AdaptationFormatVerificationState
     public let roundTripState: AdaptationRoundTripVerificationState
+    public let sourceIdentity: AdaptationJSONSourceIdentity?
 
     public init(value: AdaptationJSONValue, rawBytes: Data, readOnly: Bool,
                 unknownFieldPolicy: String,
                 verificationState: AdaptationFormatVerificationState = .unknown,
-                roundTripState: AdaptationRoundTripVerificationState = .notTested) {
+                roundTripState: AdaptationRoundTripVerificationState = .notTested,
+                sourceIdentity: AdaptationJSONSourceIdentity? = nil) {
         self.value = value
         self.rawBytes = rawBytes
         self.readOnly = readOnly
         self.unknownFieldPolicy = unknownFieldPolicy
         self.verificationState = verificationState
         self.roundTripState = roundTripState
+        self.sourceIdentity = sourceIdentity
     }
 
     private enum CodingKeys: String, CodingKey {
-        case value, rawBytes, readOnly, unknownFieldPolicy, verificationState, roundTripState
+        case value, rawBytes, readOnly, unknownFieldPolicy, verificationState, roundTripState, sourceIdentity
     }
 
     public init(from decoder: Decoder) throws {
@@ -66,11 +69,16 @@ public struct AdaptationFormatSampleResult: Codable, Hashable, Sendable, Equatab
             readOnly: try c.decode(Bool.self, forKey: .readOnly),
             unknownFieldPolicy: try c.decode(String.self, forKey: .unknownFieldPolicy),
             verificationState: try c.decodeIfPresent(AdaptationFormatVerificationState.self, forKey: .verificationState) ?? .unknown,
-            roundTripState: try c.decodeIfPresent(AdaptationRoundTripVerificationState.self, forKey: .roundTripState) ?? .notTested
+            roundTripState: try c.decodeIfPresent(AdaptationRoundTripVerificationState.self, forKey: .roundTripState) ?? .notTested,
+            sourceIdentity: try c.decodeIfPresent(AdaptationJSONSourceIdentity.self, forKey: .sourceIdentity)
         )
     }
 }
 
+public struct AdaptationFormatSampleParseResult: Sendable, Equatable {
+    public let sample: AdaptationFormatSampleResult
+    public let rawSyntaxTree: AdaptationJSONRawSyntaxTree?
+}
 public struct AdaptationFormatParserRegistry: Sendable {
     private let registrations: [String: AdaptationFormatParserRegistration]
     private let duplicateProfileIDs: Set<String>
@@ -104,6 +112,12 @@ public struct AdaptationFormatParserRegistry: Sendable {
     public func parse(_ data: Data, profile: AdaptationDataFormatProfile,
                       budget: AdaptationResourceBudget,
                       compressionInspector: AdaptationCompressionEvidenceInspector? = nil) throws -> AdaptationFormatSampleResult {
+        try parseDetailed(data, profile: profile, budget: budget,
+                          compressionInspector: compressionInspector).sample
+    }
+    public func parseDetailed(_ data: Data, profile: AdaptationDataFormatProfile,
+                      budget: AdaptationResourceBudget,
+                      compressionInspector: AdaptationCompressionEvidenceInspector? = nil) throws -> AdaptationFormatSampleParseResult {
         guard budget.isValid else { throw AdaptationFormatSampleError.invalidBudget }
         guard !duplicateProfileIDs.contains(profile.parserProfileID) else {
             throw AdaptationFormatSampleError.duplicateProfile
@@ -155,13 +169,19 @@ public struct AdaptationFormatParserRegistry: Sendable {
             throw AdaptationFormatSampleError.encryptedOrCompressed
         }
         let value: AdaptationJSONValue
+        var rawSyntaxTree: AdaptationJSONRawSyntaxTree?
         switch container {
         case "JSON":
             guard profile.encoding.uppercased() == "UTF-8" || profile.encoding.uppercased() == "UTF8" else {
                 throw AdaptationFormatSampleError.unknownEncoding
             }
             do {
-                value = try AdaptationPackageEnvelopeParser(budget: budget).parse(data).root
+                let scanned = try AdaptationJSONScanner(budget: budget).scan(data,
+                    profileID: profile.parserProfileID, profileVersion: profile.parserProfileVersion,
+                    formatID: profile.formatID, schemaVersion: profile.schemaVersion,
+                    profileRevision: profile.revision)
+                rawSyntaxTree = scanned.tree
+                value = scanned.tree.semanticProjection
             } catch {
                 throw AdaptationFormatSampleError.malformedSample
             }
@@ -184,9 +204,10 @@ public struct AdaptationFormatParserRegistry: Sendable {
               profile.maximumEntries.map({ nodes <= $0 }) ?? true else {
             throw AdaptationFormatSampleError.resourceLimit
         }
-        return AdaptationFormatSampleResult(value: value, rawBytes: data,
-            readOnly: true,
-            unknownFieldPolicy: profile.unknownFieldPolicy)
+        let sample = AdaptationFormatSampleResult(value: value, rawBytes: data,
+            readOnly: true, unknownFieldPolicy: profile.unknownFieldPolicy,
+            sourceIdentity: rawSyntaxTree?.source)
+        return AdaptationFormatSampleParseResult(sample: sample, rawSyntaxTree: rawSyntaxTree)
     }
 
     private static func convert(_ value: Any, depth: Int, budget: AdaptationResourceBudget) -> AdaptationJSONValue? {

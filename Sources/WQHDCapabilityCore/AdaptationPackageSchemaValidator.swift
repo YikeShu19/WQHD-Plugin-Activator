@@ -8,6 +8,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
             issues.append(AdaptationValidationIssue(code: code, status: status, path: path))
         }
         guard let root = envelope.root.objectValue else { issue("WQADP-SCH-004", "$"); return issues }
+        let rawTree = envelope.rawSyntaxTree.flatMap { $0.source.matches(envelope.rawBytes) ? $0 : nil }
         check(root, allowed: ["schema_version","manifest","target","features","evidence"],
               required: ["schema_version","manifest","target","features","evidence"], path: "$", issue: issue)
         guard let version = root["schema_version"]?.stringValue else {
@@ -21,7 +22,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         for key in ["manifest_id","publisher_id","issued_at","expires_at","content_hash","signature"] {
             requireString(manifest[key], "$.manifest."+key, issue)
         }
-        if !isPositiveInteger(manifest["package_revision"]) { issue("WQADP-SCH-004", "$.manifest.package_revision") }
+        if !isPositiveInteger(manifest["package_revision"], rawLexeme: rawTree?.numberLexeme(at: "/manifest/package_revision")) { issue("WQADP-SCH-004", "$.manifest.package_revision") }
         if let issued = parseISO8601(manifest["issued_at"]?.stringValue),
            let expires = parseISO8601(manifest["expires_at"]?.stringValue) {
             if issued >= expires { issue("WQADP-TRU-009", "$.manifest.expires_at") }
@@ -58,7 +59,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                   path: path, issue: issue)
             for key in ["feature_id","title","category","risk_level","lifecycle_status"] { requireString(feature[key], path+"."+key, issue) }
             if let id = feature["feature_id"]?.stringValue, !featureIDs.insert(id).inserted { issue("WQADP-SCH-008", path+".feature_id") }
-            if !isPositiveInteger(feature["revision"]) { issue("WQADP-SCH-004", path+".revision") }
+            if !isPositiveInteger(feature["revision"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(i)/revision")) { issue("WQADP-SCH-004", path+".revision") }
             for objectField in ["applicability","key_group","data_format","read_timing","change_policy","restore_policy"] {
                 if feature[objectField]?.objectValue == nil { issue("WQADP-SCH-004", path+"."+objectField) }
             }
@@ -169,7 +170,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                 if let formatID = format["format_id"]?.stringValue, !formatIDs.insert(formatID).inserted {
                     issue("WQADP-SCH-008", path+".data_format.format_id")
                 }
-                if format["revision"] != nil && !isPositiveInteger(format["revision"]) {
+                if format["revision"] != nil && !isPositiveInteger(format["revision"], rawLexeme: rawTree?.numberLexeme(at: "/features/\(i)/data_format/revision")) {
                     issue("WQADP-SCH-004", path+".data_format.revision")
                 }
                 if let constraintsValue = format["structural_constraints"] {
@@ -178,7 +179,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
                             required: ["maximum_length","maximum_depth","maximum_entries"],
                             path: path+".data_format.structural_constraints", issue: issue)
                         for name in ["maximum_length","maximum_depth","maximum_entries"] where constraints[name] != nil {
-                            if !isPositiveInteger(constraints[name]) {
+                            if !isPositiveInteger(constraints[name], rawLexeme: rawTree?.numberLexeme(at: "/features/\(i)/data_format/structural_constraints/" + name)) {
                                 issue("WQADP-SCH-004", path+".data_format.structural_constraints."+name)
                             }
                         }
@@ -292,9 +293,10 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: value)
     }
-    private func isPositiveInteger(_ value: AdaptationJSONValue?) -> Bool {
-        guard case .number(let n) = value else { return false }
-        return n.isFinite && n > 0 && n.rounded(.towardZero) == n && n < 9_007_199_254_740_992
+    private func isPositiveInteger(_ value: AdaptationJSONValue?, rawLexeme: String?) -> Bool {
+        guard case .number = value, let rawLexeme,
+              case .integer(let exact) = AdaptationJSONExactIntegerParser.int64(rawLexeme) else { return false }
+        return exact > 0
     }
     private func stringValues(_ value: AdaptationJSONValue?) -> [String] {
         value?.arrayValue?.compactMap(\.stringValue) ?? []

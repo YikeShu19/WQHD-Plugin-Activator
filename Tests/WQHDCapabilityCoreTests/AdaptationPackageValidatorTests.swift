@@ -257,4 +257,12 @@ final class AdaptationPackageValidatorTests: XCTestCase {
         XCTAssertEqual(report.status, .blocked)
         XCTAssertTrue(report.freshness.retainedHistoryReadOnly)
     }
+
+    func testPositiveIntegerValidationUsesExactRawLexeme() throws {
+        let text = String(decoding: json(), as: UTF8.self)
+            .replacingOccurrences(of: "\"package_revision\":1", with: "\"package_revision\":9007199254740993")
+        let envelope = try parsed(Data(text.utf8))
+        let issues = AdaptationPackageSchemaValidator().validate(envelope)
+        XCTAssertFalse(issues.contains { $0.path == "$.manifest.package_revision" })
+    }
 }

@@ -56,8 +56,11 @@ public struct AdaptationPackageEnvelope: Sendable, Equatable {
     public let rawSHA256: String?
     public let root: AdaptationJSONValue
     public let parserVersion: String
-    public init(rawBytes: Data, rawSHA256: String?, root: AdaptationJSONValue, parserVersion: String = "1") {
-        self.rawBytes = rawBytes; self.rawSHA256 = rawSHA256; self.root = root; self.parserVersion = parserVersion
+    public let rawSyntaxTree: AdaptationJSONRawSyntaxTree?
+    public init(rawBytes: Data, rawSHA256: String?, root: AdaptationJSONValue,
+                parserVersion: String = "1", rawSyntaxTree: AdaptationJSONRawSyntaxTree? = nil) {
+        self.rawBytes = rawBytes; self.rawSHA256 = rawSHA256; self.root = root
+        self.parserVersion = parserVersion; self.rawSyntaxTree = rawSyntaxTree
     }
 }
 public struct AdaptationValidationIssue: Codable, Hashable, Sendable {
