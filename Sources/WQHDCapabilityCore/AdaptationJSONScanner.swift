@@ -181,7 +181,7 @@ public struct AdaptationJSONScanner: Sendable {
         let identity = AdaptationJSONSourceIdentity(data: data, profileID: profileID, profileVersion: profileVersion,
             formatID: formatID, schemaVersion: schemaVersion, profileRevision: profileRevision)
         let tree = AdaptationJSONRawSyntaxTree(source: identity, nodes: parser.nodes,
-            members: parser.members, rootNodeID: 0, semanticProjection: value)
+            members: parser.members.sorted { $0.memberSpan.lowerBound < $1.memberSpan.lowerBound }, rootNodeID: 0, semanticProjection: value)
         return AdaptationJSONScanResult(tree: tree)
     }
 
@@ -382,130 +382,149 @@ public enum AdaptationJSONExactIntegerResult: Sendable, Equatable {
     case integer(Int64), notInteger, outOfRange, invalid
 }
 public enum AdaptationJSONExactIntegerParser {
-    public static func int64(_ lexeme: String) -> AdaptationJSONExactIntegerResult {
-        let bytes = Array(lexeme.utf8)
-        guard !bytes.isEmpty else { return .invalid }
-        var i = 0; var negative = false
-        if bytes[i] == 45 { negative = true; i += 1 }
-        guard i < bytes.count else { return .invalid }
-        let integerStart = i
-        if bytes[i] == 48 { i += 1 }
-        else if (49...57).contains(bytes[i]) { while i < bytes.count && (48...57).contains(bytes[i]) { i += 1 } }
-        else { return .invalid }
-        var digits = Array(bytes[integerStart..<i])
+    private enum MagnitudeResult {
+        case value(UInt64, negative: Bool)
+        case notInteger
+        case outOfRange
+        case invalid
+    }
+
+    // Parses the original decimal lexeme without materializing a byte or digit array.
+    // Time is O(n); auxiliary storage is O(1), independent of lexeme length.
+    private static func magnitude(_ lexeme: String, limit: UInt64) -> MagnitudeResult {
+        let bytes = lexeme.utf8
+        let count = bytes.count
+        guard count > 0 else { return .invalid }
+        func byte(_ offset: Int) -> UInt8 {
+            bytes[bytes.index(bytes.startIndex, offsetBy: offset)]
+        }
+        func isDigit(_ value: UInt8) -> Bool { value >= 48 && value <= 57 }
+
+        var index = 0
+        var negative = false
+        if byte(index) == 45 { negative = true; index += 1 }
+        guard index < count else { return .invalid }
+
+        let integerStart = index
+        if byte(index) == 48 {
+            index += 1
+            if index < count && isDigit(byte(index)) { return .invalid }
+        } else if byte(index) >= 49 && byte(index) <= 57 {
+            index += 1
+            while index < count && isDigit(byte(index)) { index += 1 }
+        } else {
+            return .invalid
+        }
+        let integerCount = index - integerStart
+
+        var fractionStart = index
         var fractionCount = 0
-        if i < bytes.count && bytes[i] == 46 {
-            i += 1; let start = i
-            while i < bytes.count && (48...57).contains(bytes[i]) { i += 1 }
-            guard i > start else { return .invalid }
-            digits += bytes[start..<i]; fractionCount = i - start
+        if index < count && byte(index) == 46 {
+            index += 1
+            fractionStart = index
+            while index < count && isDigit(byte(index)) { index += 1 }
+            fractionCount = index - fractionStart
+            guard fractionCount > 0 else { return .invalid }
         }
-        var exponent = 0
-        if i < bytes.count && (bytes[i] == 101 || bytes[i] == 69) {
-            i += 1; var expNegative = false
-            if i < bytes.count && (bytes[i] == 43 || bytes[i] == 45) { expNegative = bytes[i] == 45; i += 1 }
-            let start = i
-            while i < bytes.count && (48...57).contains(bytes[i]) {
-                let d = Int(bytes[i] - 48)
-                exponent = min(1_000_000, exponent * 10 + d); i += 1
+
+        var exponentNegative = false
+        var exponentMagnitude = 0
+        if index < count && (byte(index) == 101 || byte(index) == 69) {
+            index += 1
+            if index < count && (byte(index) == 43 || byte(index) == 45) {
+                exponentNegative = byte(index) == 45
+                index += 1
             }
-            guard i > start else { return .invalid }
-            if expNegative { exponent = -exponent }
+            let exponentStart = index
+            // Any exponent larger than the lexeme length cannot be cancelled by
+            // its fractional digit count. Saturation avoids integer overflow.
+            let cap = count + 1
+            while index < count && isDigit(byte(index)) {
+                let digit = Int(byte(index) - 48)
+                if exponentMagnitude < cap {
+                    exponentMagnitude = min(cap, exponentMagnitude * 10 + digit)
+                }
+                index += 1
+            }
+            guard index > exponentStart else { return .invalid }
         }
-        guard i == bytes.count else { return .invalid }
-        var shift = exponent - fractionCount
-        if digits.allSatisfy({ $0 == 48 }) { return .integer(0) }
-        var leadingZeroCount = 0
-        while leadingZeroCount < digits.count - 1 && digits[leadingZeroCount] == 48 {
-            leadingZeroCount += 1
+        guard index == count else { return .invalid }
+
+        let totalDigits = integerCount + fractionCount
+        func coefficientDigit(_ offset: Int) -> UInt8 {
+            offset < integerCount
+                ? byte(integerStart + offset)
+                : byte(fractionStart + offset - integerCount)
         }
-        if leadingZeroCount > 0 { digits = Array(digits.dropFirst(leadingZeroCount)) }
+
+        var firstNonzero = totalDigits
+        var lastNonzero = -1
+        for offset in 0..<totalDigits {
+            if coefficientDigit(offset) != 48 {
+                if firstNonzero == totalDigits { firstNonzero = offset }
+                lastNonzero = offset
+            }
+        }
+        if lastNonzero < 0 { return .value(0, negative: false) }
+
+        let signedExponent = exponentNegative ? -exponentMagnitude : exponentMagnitude
+        let shift = signedExponent - fractionCount
+        var digitEnd = totalDigits
         if shift < 0 {
-            let remove = -shift
-            guard remove < digits.count else { return .notInteger }
-            for b in digits.suffix(remove) where b != 48 { return .notInteger }
-            digits.removeLast(remove); shift = 0
+            let removeCount = -shift
+            let trailingZeroCount = totalDigits - 1 - lastNonzero
+            guard removeCount <= trailingZeroCount else { return .notInteger }
+            digitEnd -= removeCount
         }
-        while digits.last == 48 && digits.count > 1 && shift < 0 { digits.removeLast() }
-        let significantCount = digits.count + max(0, shift)
-        if significantCount > 19 { return .outOfRange }
-        let limit: UInt64 = negative ? 9_223_372_036_854_775_808 : 9_223_372_036_854_775_807
+
+        let appendedZeros = max(0, shift)
+        let significantDigits = digitEnd - firstNonzero
+        guard significantDigits <= Int.max - appendedZeros else { return .outOfRange }
+        let resultDigitCount = significantDigits + appendedZeros
+        let maximumDigits = limit == UInt64.max ? 20 : 19
+        guard resultDigitCount <= maximumDigits else { return .outOfRange }
+
         var value: UInt64 = 0
-        for b in digits {
-            let d = UInt64(b - 48)
-            if value > (limit - d) / 10 { return .outOfRange }
-            value = value * 10 + d
+        if firstNonzero < digitEnd {
+            for offset in firstNonzero..<digitEnd {
+                let digit = UInt64(coefficientDigit(offset) - 48)
+                guard value <= (limit - digit) / 10 else { return .outOfRange }
+                value = value * 10 + digit
+            }
         }
-        if shift > 0 {
-            for _ in 0..<shift {
-                if value > limit / 10 { return .outOfRange }
+        if appendedZeros > 0 {
+            for _ in 0..<appendedZeros {
+                guard value <= limit / 10 else { return .outOfRange }
                 value *= 10
             }
         }
-        if negative {
-            if value == 9_223_372_036_854_775_808 { return .integer(Int64.min) }
-            return .integer(-Int64(value))
+        return .value(value, negative: negative)
+    }
+
+    public static func int64(_ lexeme: String) -> AdaptationJSONExactIntegerResult {
+        let limit: UInt64 = 9_223_372_036_854_775_807
+        let negativeLimit = limit + 1
+        switch magnitude(lexeme, limit: lexeme.first == "-" ? negativeLimit : limit) {
+        case .value(let value, let negative):
+            if negative {
+                if value == negativeLimit { return .integer(Int64.min) }
+                return .integer(-Int64(value))
+            }
+            return .integer(Int64(value))
+        case .notInteger: return .notInteger
+        case .outOfRange: return .outOfRange
+        case .invalid: return .invalid
         }
-        return .integer(Int64(value))
     }
 
     public static func uint64(_ lexeme: String) -> AdaptationJSONUInt64Result {
-        let bytes = Array(lexeme.utf8)
-        guard !bytes.isEmpty else { return .invalid }
-        var i = 0
-        var negative = false
-        if bytes[i] == 45 { negative = true; i += 1 }
-        guard i < bytes.count else { return .invalid }
-        let start = i
-        if bytes[i] == 48 { i += 1 }
-        else if (49...57).contains(bytes[i]) { while i < bytes.count && (48...57).contains(bytes[i]) { i += 1 } }
-        else { return .invalid }
-        var digits = Array(bytes[start..<i])
-        var fraction = 0
-        if i < bytes.count && bytes[i] == 46 {
-            i += 1; let f = i
-            while i < bytes.count && (48...57).contains(bytes[i]) { i += 1 }
-            guard i > f else { return .invalid }
-            digits += bytes[f..<i]; fraction = i - f
+        switch magnitude(lexeme, limit: UInt64.max) {
+        case .value(let value, let negative):
+            return negative && value != 0 ? .outOfRange : .value(value)
+        case .notInteger: return .notInteger
+        case .outOfRange: return .outOfRange
+        case .invalid: return .invalid
         }
-        var exponent = 0
-        if i < bytes.count && (bytes[i] == 101 || bytes[i] == 69) {
-            i += 1; var expNegative = false
-            if i < bytes.count && (bytes[i] == 43 || bytes[i] == 45) { expNegative = bytes[i] == 45; i += 1 }
-            let e = i
-            while i < bytes.count && (48...57).contains(bytes[i]) {
-                exponent = min(1_000_000, exponent * 10 + Int(bytes[i] - 48)); i += 1
-            }
-            guard i > e else { return .invalid }
-            if expNegative { exponent = -exponent }
-        }
-        guard i == bytes.count else { return .invalid }
-        var shift = exponent - fraction
-        if digits.allSatisfy({ $0 == 48 }) { return .value(0) }
-        var leading = 0
-        while leading < digits.count - 1 && digits[leading] == 48 { leading += 1 }
-        if leading > 0 { digits = Array(digits.dropFirst(leading)) }
-        if shift < 0 {
-            let remove = -shift
-            guard remove < digits.count else { return .notInteger }
-            for digit in digits.suffix(remove) where digit != 48 { return .notInteger }
-            digits.removeLast(remove); shift = 0
-        }
-        if digits.count + max(0, shift) > 20 { return .outOfRange }
-        var value: UInt64 = 0
-        for digit in digits {
-            let d = UInt64(digit - 48)
-            if value > (UInt64.max - d) / 10 { return .outOfRange }
-            value = value * 10 + d
-        }
-        if shift > 0 {
-            for _ in 0..<shift {
-                if value > UInt64.max / 10 { return .outOfRange }
-                value *= 10
-            }
-        }
-        if negative && value != 0 { return .outOfRange }
-        return .value(value)
     }
 }
 public enum AdaptationJSONUInt64Result: Sendable, Equatable {

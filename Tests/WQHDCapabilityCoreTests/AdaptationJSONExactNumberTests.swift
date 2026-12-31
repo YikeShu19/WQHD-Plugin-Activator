@@ -21,4 +21,10 @@ final class AdaptationJSONExactNumberTests: XCTestCase {
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("0e-999999"), .integer(0))
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1e999999"), .outOfRange)
     }
+
+    func testLongLexemesRemainExactWithoutDigitExpansion() {
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.int64(String(repeating: "9", count: 100_000)), .outOfRange)
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("0." + String(repeating: "0", count: 10_000) + "1e10001"), .integer(1))
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.uint64("-0e999999"), .value(0))
+    }
 }
