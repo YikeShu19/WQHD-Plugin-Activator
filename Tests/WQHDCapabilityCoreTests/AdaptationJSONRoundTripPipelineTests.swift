@@ -60,4 +60,54 @@ final class AdaptationJSONRoundTripPipelineTests: XCTestCase {
         XCTAssertThrowsError(try AdaptationJSONRoundTripPipeline(scanner: .init(budget: budget)).verify(data,
             edits: [.removeMember(pointer: "/required")], registry: registry))
     }
+    func testLegacyCodableEvidenceDecodesButCannotBeTrustedWithoutBindings() throws {
+        let data = Data("{\"ok\":true}".utf8)
+        let source = try AdaptationJSONScanner(budget: budget).scan(data).tree.source
+        let legacy = Data("""
+        {"state":"VERIFIED","sourceSHA256":"\(source.sha256)","candidateSHA256":"\(source.sha256)",
+         "unknownInventorySHA256":"legacy-unknown","knownProjectionSHA256":"legacy-known",
+         "sourceReparsed":true,"candidateReparsed":true,"profileMatched":true,
+         "unknownBytesPreserved":true,"knownProjectionPreserved":true,"editedFieldsValidated":true}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(AdaptationJSONRoundTripEvidence.self, from: legacy)
+        XCTAssertEqual(decoded.state, .verified)
+        XCTAssertFalse(decoded.validatesBinding(source: source, candidate: data,
+            profileKey: nil, edits: []))
+    }
+
+    func testEvidenceBindsFullProfileTupleAndNormalizedEditManifestAcrossCodable() throws {
+        let data = Data("{\"known\":1,\"other\":2,\"unknown\":3}".utf8)
+        let profile = AdaptationJSONSchemaProfileKey(formatID: "fmt.test",
+            parserProfileID: "json.strict", parserProfileVersion: "1",
+            schemaVersion: "1.0", profileRevision: 7)
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/known", "/other"],
+            profileKey: profile, knownValueKinds: ["/known": .number, "/other": .number])
+        let edits: [AdaptationJSONCandidateEdit] = [
+            .replaceValue(pointer: "/known", rawJSON: Data("4".utf8)),
+            .replaceValue(pointer: "/other", rawJSON: Data("5".utf8))
+        ]
+        let source = try AdaptationJSONScanner(budget: budget).scan(data,
+            profileID: profile.parserProfileID, profileVersion: profile.parserProfileVersion,
+            formatID: profile.formatID, schemaVersion: profile.schemaVersion,
+            profileRevision: profile.profileRevision).tree.source
+        let result = try AdaptationJSONRoundTripPipeline(scanner: .init(budget: budget))
+            .verify(data, edits: edits, registry: registry)
+        XCTAssertTrue(result.evidence.validatesBinding(source: source, candidate: result.candidate,
+            profileKey: profile, edits: edits))
+        XCTAssertTrue(result.evidence.validatesBinding(source: source, candidate: result.candidate,
+            profileKey: profile, edits: Array(edits.reversed())))
+        let encoded = try JSONEncoder().encode(result.evidence)
+        let decoded = try JSONDecoder().decode(AdaptationJSONRoundTripEvidence.self, from: encoded)
+        XCTAssertEqual(decoded, result.evidence)
+        XCTAssertTrue(decoded.validatesBinding(source: source, candidate: result.candidate,
+            profileKey: profile, edits: edits))
+        let wrongProfile = AdaptationJSONSchemaProfileKey(formatID: "fmt.test",
+            parserProfileID: "json.strict", parserProfileVersion: "1",
+            schemaVersion: "1.0", profileRevision: 8)
+        XCTAssertFalse(decoded.validatesBinding(source: source, candidate: result.candidate,
+            profileKey: wrongProfile, edits: edits))
+        XCTAssertFalse(decoded.validatesBinding(source: source, candidate: result.candidate,
+            profileKey: profile, edits: [.replaceValue(pointer: "/known", rawJSON: Data("6".utf8))]))
+    }
+
 }

@@ -58,4 +58,20 @@ final class AdaptationJSONTokenScannerTests: XCTestCase {
         XCTAssertThrowsError(try AdaptationJSONScanner(budget: items).scan(Data("[1,2]".utf8)))
         XCTAssertThrowsError(try AdaptationJSONScanner(budget: items).scan(Data("{\"a\":1,\"b\":2}".utf8)))
     }
+    func testValidateInvariantsRejectsDuplicateArrayChildIDs() throws {
+        let data = Data("{\"items\":[1,2]}".utf8)
+        let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
+        var nodes = tree.nodes
+        let arrayIndex = try XCTUnwrap(nodes.firstIndex { $0.kind == .array })
+        let array = nodes[arrayIndex]
+        XCTAssertEqual(array.childIDs.count, 2)
+        nodes[arrayIndex] = AdaptationJSONRawNode(id: array.id, kind: array.kind,
+            span: array.span, pointer: array.pointer, numberLexeme: array.numberLexeme,
+            childIDs: [array.childIDs[0], array.childIDs[0]])
+        let damaged = AdaptationJSONRawSyntaxTree(source: tree.source, nodes: nodes,
+            members: tree.members, rootNodeID: tree.rootNodeID,
+            semanticProjection: tree.semanticProjection)
+        XCTAssertThrowsError(try damaged.validateInvariants(data: data))
+    }
+
 }

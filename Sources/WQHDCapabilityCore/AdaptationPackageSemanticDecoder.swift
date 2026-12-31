@@ -21,6 +21,7 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
         var formats: [AdaptationValidationResult] = []
         var parsedSamples: [String: AdaptationFormatSampleResult] = [:]
         var issues: [AdaptationValidationIssue] = []
+        var seenFormatIDs = Set<String>()
         for (index, item) in features.enumerated() {
             let path = "$.features[\(index)]"
             guard let feature = item.objectValue else {
@@ -91,6 +92,11 @@ public struct AdaptationPackageSemanticDecoder: Sendable {
                   let parser = format["parser_profile_id"]?.stringValue,
                   let roundTrip = format["round_trip_guarantee"]?.stringValue else {
                 issues.append(.init(code: "WQADP-SCH-003", status: .fail, path: path+".data_format")); continue
+            }
+            guard seenFormatIDs.insert(formatID).inserted else {
+                issues.append(.init(code: "WQADP-SCH-008", status: .fail,
+                    path: path + ".data_format.format_id"))
+                continue
             }
             let constraints = format["structural_constraints"]?.objectValue ?? [:]
             guard let semanticRules = Self.optionalStringArray(format["semantic_validation_rules"]),

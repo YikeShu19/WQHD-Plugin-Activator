@@ -95,7 +95,8 @@ public struct AdaptationJSONRawSyntaxTree: Sendable, Equatable {
             throw AdaptationJSONScannerError.invalidSpan
         }
         for (index, node) in nodes.enumerated() {
-            guard node.id == index, node.span.upperBound <= data.count else {
+            guard node.id == index, node.span.upperBound <= data.count,
+                  node.childIDs.count == Set(node.childIDs).count else {
                 throw AdaptationJSONScannerError.invalidSpan
             }
             for childID in node.childIDs {
@@ -752,12 +753,74 @@ public struct AdaptationJSONRoundTripEvidence: Codable, Sendable, Equatable {
     public let candidateSHA256: String
     public let unknownInventorySHA256: String
     public let knownProjectionSHA256: String
+    // Optional for backward-compatible decoding; legacy evidence without these
+    // bindings cannot pass validatesBinding.
+    public let parserProfileID: String?
+    public let parserProfileVersion: String?
+    public let formatID: String?
+    public let schemaVersion: String?
+    public let profileRevision: Int?
+    public let editManifestSHA256: String?
     public let sourceReparsed: Bool
     public let candidateReparsed: Bool
     public let profileMatched: Bool
     public let unknownBytesPreserved: Bool
     public let knownProjectionPreserved: Bool
     public let editedFieldsValidated: Bool
+
+    public func validatesBinding(source: AdaptationJSONSourceIdentity, candidate: Data,
+                                 profileKey: AdaptationJSONSchemaProfileKey?,
+                                 edits: [AdaptationJSONCandidateEdit]) -> Bool {
+        let expectedProfileID = profileKey?.parserProfileID ?? "json.strict"
+        let expectedProfileVersion = profileKey?.parserProfileVersion ?? "1"
+        guard state == .verified, sourceReparsed, candidateReparsed, profileMatched,
+              unknownBytesPreserved, knownProjectionPreserved, editedFieldsValidated,
+              sourceSHA256 == source.sha256,
+              candidateSHA256 == AdaptationJSONSourceIdentity.digest(candidate),
+              parserProfileID == expectedProfileID,
+              parserProfileVersion == expectedProfileVersion,
+              source.profileID == expectedProfileID,
+              source.profileVersion == expectedProfileVersion,
+              formatID == profileKey?.formatID, source.formatID == profileKey?.formatID,
+              schemaVersion == profileKey?.schemaVersion, source.schemaVersion == profileKey?.schemaVersion,
+              profileRevision == profileKey?.profileRevision, source.profileRevision == profileKey?.profileRevision,
+              editManifestSHA256 == Self.editManifestDigest(edits) else { return false }
+        return true
+    }
+
+    fileprivate static func editManifestDigest(_ edits: [AdaptationJSONCandidateEdit]) -> String {
+        let records: [[String]] = edits.map { edit in
+            switch edit {
+            case .replaceValue(let pointer, let raw):
+                return ["replace", pointer, raw.base64EncodedString()]
+            case .removeMember(let pointer):
+                return ["remove", pointer]
+            case .insertMember(let parent, let key, let raw):
+                return ["insert-member", parent, key, raw.base64EncodedString()]
+            case .reorderArray(let pointer, let indices):
+                return ["reorder", pointer, indices.map { String($0) }.joined(separator: ",")]
+            case .insertArrayElement(let pointer, let index, let raw):
+                return ["insert-array", pointer, String(index), raw.base64EncodedString()]
+            case .removeArrayElement(let pointer, let index):
+                return ["remove-array", pointer, String(index)]
+            }
+        }
+        let encodedRecords = records.map { fields -> Data in
+            var record = Data()
+            for field in fields {
+                let encoded = Data(field.utf8)
+                record.append(Data("\(encoded.count):".utf8))
+                record.append(encoded)
+            }
+            return record
+        }.sorted { $0.lexicographicallyPrecedes($1) }
+        var manifest = Data()
+        for record in encodedRecords {
+            manifest.append(Data("\(record.count):".utf8))
+            manifest.append(record)
+        }
+        return AdaptationJSONSourceIdentity.digest(manifest)
+    }
 }
 public struct AdaptationJSONCandidateWriter: Sendable {
     public init() {}
@@ -939,6 +1002,11 @@ public struct AdaptationJSONRoundTripPipeline: Sendable {
         let evidence = AdaptationJSONRoundTripEvidence(state: .verified,
             sourceSHA256: original.source.sha256, candidateSHA256: reparsed.source.sha256,
             unknownInventorySHA256: unknownDigest, knownProjectionSHA256: knownDigest,
+            parserProfileID: registry.profileKey?.parserProfileID ?? "json.strict",
+            parserProfileVersion: registry.profileKey?.parserProfileVersion ?? "1",
+            formatID: registry.profileKey?.formatID, schemaVersion: registry.profileKey?.schemaVersion,
+            profileRevision: registry.profileKey?.profileRevision,
+            editManifestSHA256: AdaptationJSONRoundTripEvidence.editManifestDigest(edits),
             sourceReparsed: true, candidateReparsed: true,
             profileMatched: registry.isProfileCompatible(with: reparsed),
             unknownBytesPreserved: unknownPreserved, knownProjectionPreserved: knownPreserved,

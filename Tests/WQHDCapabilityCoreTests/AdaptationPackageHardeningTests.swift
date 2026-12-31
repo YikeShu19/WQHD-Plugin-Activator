@@ -99,4 +99,18 @@ final class AdaptationPackageHardeningTests: XCTestCase {
             $0.code == "WQADP-FMT-006" && $0.path == "fmt1.revision"
         } ?? false)
     }
+    func testSemanticDecoderRejectsDuplicateFormatIDsWhenCalledDirectly() throws {
+        let text = String(decoding: fixture(), as: UTF8.self)
+        let start = try XCTUnwrap(text.range(of: "\"features\":[" )).upperBound
+        let end = try XCTUnwrap(text.range(of: "],\n  \"evidence\"", range: start..<text.endIndex)).lowerBound
+        let feature = String(text[start..<end])
+        let duplicated = String(text[..<start]) + feature + "," + feature + String(text[end...])
+        let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(duplicated.utf8))
+        let result = AdaptationPackageSemanticDecoder().validate(envelope)
+        XCTAssertTrue(result.issues.contains {
+            $0.code == "WQADP-SCH-008" && $0.path.hasSuffix(".data_format.format_id")
+        })
+        XCTAssertEqual(result.formatProfiles.count, 1)
+    }
+
 }
