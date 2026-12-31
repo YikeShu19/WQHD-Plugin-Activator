@@ -18,8 +18,11 @@ final class AdaptationJSONExactNumberTests: XCTestCase {
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("100e-2"), .integer(1))
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1.25"), .notInteger)
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1e-999999"), .notInteger)
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.uint64("1e-999999"), .notInteger)
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("0e-999999"), .integer(0))
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.uint64("0e-999999"), .value(0))
         XCTAssertEqual(AdaptationJSONExactIntegerParser.int64("1e999999"), .outOfRange)
+        XCTAssertEqual(AdaptationJSONExactIntegerParser.uint64("1e999999"), .outOfRange)
     }
 
     func testLongLexemesRemainExactWithoutDigitExpansion() {

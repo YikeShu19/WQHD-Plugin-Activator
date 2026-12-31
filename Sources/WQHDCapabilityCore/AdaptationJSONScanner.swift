@@ -436,13 +436,18 @@ public enum AdaptationJSONExactIntegerParser {
                 index += 1
             }
             let exponentStart = index
-            // Any exponent larger than the lexeme length cannot be cancelled by
-            // its fractional digit count. Saturation avoids integer overflow.
-            let cap = count + 1
+            // Keep enough headroom to distinguish an exponent that exceeds
+            // the coefficient length plus the largest supported integer width.
+            // Saturate without overflowing while scanning arbitrarily long exponents.
+            let cap = count > Int.max - 21 ? Int.max : count + 21
             while index < count && isDigit(byte(index)) {
                 let digit = Int(byte(index) - 48)
                 if exponentMagnitude < cap {
-                    exponentMagnitude = min(cap, exponentMagnitude * 10 + digit)
+                    if exponentMagnitude > (cap - digit) / 10 {
+                        exponentMagnitude = cap
+                    } else {
+                        exponentMagnitude = exponentMagnitude * 10 + digit
+                    }
                 }
                 index += 1
             }
@@ -467,8 +472,13 @@ public enum AdaptationJSONExactIntegerParser {
         }
         if lastNonzero < 0 { return .value(0, negative: false) }
 
-        let signedExponent = exponentNegative ? -exponentMagnitude : exponentMagnitude
-        let shift = signedExponent - fractionCount
+        let shift: Int
+        if exponentNegative {
+            guard exponentMagnitude <= Int.max - fractionCount else { return .notInteger }
+            shift = -(exponentMagnitude + fractionCount)
+        } else {
+            shift = exponentMagnitude - fractionCount
+        }
         var digitEnd = totalDigits
         if shift < 0 {
             let removeCount = -shift
