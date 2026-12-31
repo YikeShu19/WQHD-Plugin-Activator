@@ -123,4 +123,31 @@ final class AdaptationFormatParserRegistryTests: XCTestCase {
             profile: profile("JSON", encoding: "UTF-8"), budget: budget,
             compressionInspector: .init { _, _ in .init(observation: .compressed, basis: "fixture detector") }))
     }
+    func testJSONAndPlistApplyTheSameGlobalMemberAndTokenBudgets() throws {
+        let registry = AdaptationFormatParserRegistry(registrations: [
+            .init(profileID: "json-v1", supportedVersions: ["1"], containers: ["JSON"],
+                  supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"]),
+            .init(profileID: "plist-v1", supportedVersions: ["1"], containers: ["PLIST"],
+                  supportedSchemaVersions: ["1"], supportedProfileRevisions: [1], encodings: ["UTF-8"])
+        ])
+        let json = Data("{\"a\":1,\"b\":2}".utf8)
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["a": 1, "b": 2], format: .xml, options: 0)
+        let inspector = AdaptationCompressionEvidenceInspector { _, _ in
+            .init(observation: .notCompressed, basis: "synthetic fixture")
+        }
+        let memberLimit = AdaptationResourceBudget(maximumBytes: 4096, maximumDepth: 8,
+            maximumNodes: 128, maximumStringBytes: 512, maximumArrayItems: 64,
+            maximumMembers: 1, maximumTokens: 4096, maximumWorkUnits: 384)
+        XCTAssertThrowsError(try registry.parse(json, profile: profile("JSON", encoding: "UTF-8"),
+            budget: memberLimit, compressionInspector: inspector))
+        XCTAssertThrowsError(try registry.parse(plist, profile: profile("PLIST", encoding: "UTF-8",
+            id: "plist-v1"), budget: memberLimit, compressionInspector: inspector))
+        let tokenLimit = AdaptationResourceBudget(maximumBytes: 4096, maximumDepth: 8,
+            maximumNodes: 128, maximumStringBytes: 512, maximumArrayItems: 64,
+            maximumMembers: 2, maximumTokens: 4, maximumWorkUnits: 384)
+        XCTAssertThrowsError(try registry.parse(json, profile: profile("JSON", encoding: "UTF-8"),
+            budget: tokenLimit, compressionInspector: inspector))
+        XCTAssertThrowsError(try registry.parse(plist, profile: profile("PLIST", encoding: "UTF-8",
+            id: "plist-v1"), budget: tokenLimit, compressionInspector: inspector))
+    }
 }

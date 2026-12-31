@@ -35,7 +35,7 @@ final class AdaptationJSONCandidateWriterTests: XCTestCase {
             arrayPolicies: ["/items": .stableElementKey(memberName: "id")])
         let candidate = try AdaptationJSONCandidateWriter().write(data, tree: tree,
             edits: [.reorderArray(pointer: "/items", indices: [1,0])], registry: registry)
-        XCTAssertEqual(try registry.arrayIdentities(at: "/items", in: AdaptationJSONScanner(budget: budget).scan(candidate).tree), .stableKeys(["b","a"]))
+        XCTAssertEqual(try registry.arrayIdentities(at: "/items", in: AdaptationJSONScanner(budget: budget).scan(candidate).tree), .stableKeys(["s:62","s:61"]))
     }
     func testArrayElementInsertRemoveAndOpaquePolicyBoundary() throws {
         let data = Data("{\"items\":[1,2]}".utf8)

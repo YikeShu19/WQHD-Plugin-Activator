@@ -85,8 +85,12 @@ public struct AdaptationJSONRawSyntaxTree: Sendable, Equatable {
     public func stableScalarIdentity(at pointer: String) -> String? {
         guard let id = nodeIDsByPointer[pointer], let node = node(id: id) else { return nil }
         switch node.kind {
-        case .string: return stringValue(at: pointer)
-        case .number: return node.numberLexeme
+        case .string:
+            guard let value = stringValue(at: pointer), !value.isEmpty else { return nil }
+            return "s:" + value.utf8.map { String(format: "%02x", $0) }.joined()
+        case .number:
+            guard let lexeme = node.numberLexeme else { return nil }
+            return "n:" + lexeme
         default: return nil
         }
     }
@@ -192,7 +196,25 @@ public struct AdaptationJSONScanner: Sendable {
         var index = 0
         var nodes: [AdaptationJSONRawNode] = []
         var members: [AdaptationJSONRawMember] = []
+        var objectMemberCount = 0
+        var tokenCount = 0
+        var workUnitCount = 0
         init(bytes: [UInt8], budget: AdaptationResourceBudget) { self.bytes = bytes; self.budget = budget }
+
+        mutating func consumeToken() throws {
+            guard tokenCount < budget.maximumTokens else { throw AdaptationJSONScannerError.resourceLimit }
+            tokenCount += 1
+        }
+        mutating func consumeWorkUnit() throws {
+            guard workUnitCount < budget.maximumWorkUnits else { throw AdaptationJSONScannerError.resourceLimit }
+            workUnitCount += 1
+        }
+        mutating func registerObjectMember() throws {
+            guard objectMemberCount < budget.maximumMembers else { throw AdaptationJSONScannerError.resourceLimit }
+            try consumeWorkUnit()
+            objectMemberCount += 1
+        }
+        mutating func registerArrayMember() throws { try consumeWorkUnit() }
 
         mutating func parse() throws -> AdaptationJSONValue {
             skipWhitespace()
@@ -206,6 +228,8 @@ public struct AdaptationJSONScanner: Sendable {
                 throw AdaptationJSONScannerError.resourceLimit
             }
             skipWhitespace()
+            try consumeToken()
+            try consumeWorkUnit()
             let start = index
             let id = nodes.count
             nodes.append(AdaptationJSONRawNode(id: id, kind: .null,
@@ -220,15 +244,19 @@ public struct AdaptationJSONScanner: Sendable {
                 var object: [String: AdaptationJSONValue] = [:]
                 if !take(125) {
                     while true {
-                        guard object.count < budget.maximumArrayItems else { throw AdaptationJSONScannerError.resourceLimit }
+                        guard object.count < budget.maximumArrayItems,
+                              objectMemberCount < budget.maximumMembers else { throw AdaptationJSONScannerError.resourceLimit }
                         skipWhitespace()
                         let keyStart = index
                         let key = try parseString()
                         let keyEnd = index
+                        try consumeToken()
+                        try consumeWorkUnit()
                         guard object[key] == nil else { throw AdaptationJSONScannerError.duplicateObjectKey }
                         skipWhitespace()
                         let colonStart = index
                         guard take(58) else { throw AdaptationJSONScannerError.malformedJSON }
+                        try registerObjectMember()
                         let childPointer = pointer + "/" + Self.escapePointer(key)
                         let childID = nodes.count
                         let child = try parseValue(depth: depth + 1, pointer: childPointer)
@@ -257,6 +285,7 @@ public struct AdaptationJSONScanner: Sendable {
                 if !take(93) {
                     while true {
                         guard array.count < budget.maximumArrayItems else { throw AdaptationJSONScannerError.resourceLimit }
+                        try registerArrayMember()
                         let childPointer = pointer + "/" + String(array.count)
                         let childID = nodes.count
                         let child = try parseValue(depth: depth + 1, pointer: childPointer)
@@ -664,12 +693,15 @@ public struct AdaptationJSONSchemaFieldRegistry: Sendable {
         }.sorted { $0.pointer < $1.pointer }
     }
     private func canonicalPointer(_ pointer: String, stableKeysByArray: [String: [String]]) -> String {
-        var components = pointer.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        for (arrayPointer, keys) in stableKeysByArray {
+        let originalComponents = pointer.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var components = originalComponents
+        for (arrayPointer, keys) in stableKeysByArray.sorted(by: {
+            $0.key.split(separator: "/").count < $1.key.split(separator: "/").count
+        }) {
             let arrayComponents = arrayPointer.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-            guard components.count > arrayComponents.count,
-                  Array(components.prefix(arrayComponents.count)) == arrayComponents,
-                  let index = Int(components[arrayComponents.count]), keys.indices.contains(index) else { continue }
+            guard originalComponents.count > arrayComponents.count,
+                  Array(originalComponents.prefix(arrayComponents.count)) == arrayComponents,
+                  let index = Int(originalComponents[arrayComponents.count]), keys.indices.contains(index) else { continue }
             components[arrayComponents.count] = "@" + keys[index]
         }
         return components.reduce(into: "") { result, component in

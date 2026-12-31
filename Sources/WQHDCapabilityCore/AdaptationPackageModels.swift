@@ -44,12 +44,48 @@ public struct AdaptationResourceBudget: Sendable, Equatable {
     public let maximumNodes: Int
     public let maximumStringBytes: Int
     public let maximumArrayItems: Int
-    public init(maximumBytes: Int, maximumDepth: Int, maximumNodes: Int, maximumStringBytes: Int, maximumArrayItems: Int) {
-        self.maximumBytes = maximumBytes; self.maximumDepth = maximumDepth
-        self.maximumNodes = maximumNodes; self.maximumStringBytes = maximumStringBytes
+    public let maximumMembers: Int
+    public let maximumTokens: Int
+    public let maximumWorkUnits: Int
+
+    public init(maximumBytes: Int, maximumDepth: Int, maximumNodes: Int,
+                maximumStringBytes: Int, maximumArrayItems: Int) {
+        self.maximumBytes = maximumBytes
+        self.maximumDepth = maximumDepth
+        self.maximumNodes = maximumNodes
+        self.maximumStringBytes = maximumStringBytes
         self.maximumArrayItems = maximumArrayItems
+        self.maximumMembers = min(max(0, maximumArrayItems), max(0, maximumNodes))
+        self.maximumTokens = max(0, maximumBytes)
+        let nodeLimit = max(0, maximumNodes)
+        let memberLimit = min(max(0, maximumArrayItems), nodeLimit)
+        let tokenLimit = max(0, maximumBytes)
+        let (nodeAndMember, firstOverflow) = nodeLimit.addingReportingOverflow(memberLimit)
+        let (totalWork, secondOverflow) = nodeAndMember.addingReportingOverflow(tokenLimit)
+        self.maximumWorkUnits = firstOverflow || secondOverflow ? Int.max : totalWork
     }
-    public var isValid: Bool { maximumBytes > 0 && maximumDepth > 0 && maximumNodes > 0 && maximumStringBytes > 0 && maximumArrayItems > 0 }
+
+    public init(maximumBytes: Int, maximumDepth: Int, maximumNodes: Int,
+                maximumStringBytes: Int, maximumArrayItems: Int,
+                maximumMembers: Int, maximumTokens: Int, maximumWorkUnits: Int) {
+        self.maximumBytes = maximumBytes
+        self.maximumDepth = maximumDepth
+        self.maximumNodes = maximumNodes
+        self.maximumStringBytes = maximumStringBytes
+        self.maximumArrayItems = maximumArrayItems
+        self.maximumMembers = maximumMembers
+        self.maximumTokens = maximumTokens
+        self.maximumWorkUnits = maximumWorkUnits
+    }
+
+    public var isValid: Bool {
+        maximumBytes > 0 && maximumDepth > 0 && maximumNodes > 0 &&
+        maximumStringBytes > 0 && maximumArrayItems > 0 &&
+        maximumMembers > 0 && maximumMembers <= maximumArrayItems &&
+        maximumMembers <= maximumNodes &&
+        maximumTokens > 0 && maximumTokens <= maximumBytes &&
+        maximumWorkUnits > 0
+    }
 }
 public struct AdaptationPackageEnvelope: Sendable, Equatable {
     public let rawBytes: Data

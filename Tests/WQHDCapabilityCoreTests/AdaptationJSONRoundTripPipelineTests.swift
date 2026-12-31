@@ -110,4 +110,12 @@ final class AdaptationJSONRoundTripPipelineTests: XCTestCase {
             profileKey: profile, edits: [.replaceValue(pointer: "/known", rawJSON: Data("6".utf8))]))
     }
 
+    func testChangingStableElementKeyFailsWhenUnknownDescendantIdentityChanges() throws {
+        let data = Data("{\"items\":[{\"id\":\"a\",\"unknown\":1}]}".utf8)
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items", "/items/0/id"],
+            arrayPolicies: ["/items": .stableElementKey(memberName: "id")],
+            knownValueKinds: ["/items/0/id": .string])
+        XCTAssertThrowsError(try AdaptationJSONRoundTripPipeline(scanner: .init(budget: budget)).verify(data,
+            replacements: ["/items/0/id": Data("\"b\"".utf8)], registry: registry))
+    }
 }

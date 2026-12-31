@@ -33,7 +33,7 @@ final class AdaptationJSONSchemaFieldRegistryTests: XCTestCase {
         let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
         let stable = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items"],
             arrayPolicies: ["/items": .stableElementKey(memberName: "id")])
-        XCTAssertEqual(try stable.arrayIdentities(at: "/items", in: tree), .stableKeys(["a","b"]))
+        XCTAssertEqual(try stable.arrayIdentities(at: "/items", in: tree), .stableKeys(["s:61","s:62"]))
         let positional = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items"],
             arrayPolicies: ["/items": .positionScoped])
         guard case .positions(let before) = try positional.arrayIdentities(at: "/items", in: tree) else {
@@ -51,7 +51,7 @@ final class AdaptationJSONSchemaFieldRegistryTests: XCTestCase {
         let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items"],
             arrayPolicies: ["/items": .stableElementKey(memberName: "id")])
         XCTAssertEqual(try registry.arrayIdentities(at: "/items", in: tree),
-            .stableKeys(["9007199254740993", "9007199254740994"]))
+            .stableKeys(["n:9007199254740993", "n:9007199254740994"]))
     }
     func testDuplicateStableKeysFailClosedAndDefaultArrayIsOpaque() throws {
         let duplicate = Data("{\"items\":[{\"id\":\"a\"},{\"id\":\"a\"}]}".utf8)
@@ -67,5 +67,78 @@ final class AdaptationJSONSchemaFieldRegistryTests: XCTestCase {
         XCTAssertThrowsError(try stable.arrayIdentities(at: "/items", in: emptyTree))
         let opaque = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items"])
         XCTAssertEqual(try opaque.arrayIdentities(at: "/items", in: tree), .opaque)
+    }
+    func testStableKeysAreTypeTaggedAndUnicodeByteExact() throws {
+        let mixed = Data("{\"items\":[{\"id\":\"1\"},{\"id\":1}]}".utf8)
+        let mixedTree = try AdaptationJSONScanner(budget: budget).scan(mixed).tree
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items"],
+            arrayPolicies: ["/items": .stableElementKey(memberName: "id")])
+        XCTAssertEqual(try registry.arrayIdentities(at: "/items", in: mixedTree), .stableKeys(["s:31", "n:1"]))
+        let unicode = Data("{\"items\":[{\"id\":\"\\u00e9\"},{\"id\":\"e\\u0301\"}]}".utf8)
+        let unicodeTree = try AdaptationJSONScanner(budget: budget).scan(unicode).tree
+        guard case .stableKeys(let keys) = try registry.arrayIdentities(at: "/items", in: unicodeTree) else {
+            return XCTFail("Expected stable keys")
+        }
+        XCTAssertEqual(keys, ["s:c3a9", "s:65cc81"])
+    }
+
+    func testEquivalentEscapedStringKeysAreDuplicatesAndInvalidKindsFailClosed() throws {
+        let duplicate = Data("{\"items\":[{\"id\":\"a\"},{\"id\":\"\\u0061\"}]}".utf8)
+        let duplicateTree = try AdaptationJSONScanner(budget: budget).scan(duplicate).tree
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items"],
+            arrayPolicies: ["/items": .stableElementKey(memberName: "id")])
+        XCTAssertThrowsError(try registry.arrayIdentities(at: "/items", in: duplicateTree))
+        for raw in ["true", "null", "{}", "[]"] {
+            let data = Data("{\"items\":[{\"id\":\(raw)}]}".utf8)
+            let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
+            XCTAssertThrowsError(try registry.arrayIdentities(at: "/items", in: tree))
+        }
+    }
+
+    func testNestedStableArrayUnknownPathsIncludeParentIdentity() throws {
+        let data = Data("{\"items\":[{\"id\":\"a\",\"children\":[{\"id\":\"x\",\"extra\":1}]}]}".utf8)
+        let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: [
+            "/items", "/items/0/id", "/items/0/children", "/items/0/children/0/id"
+        ], arrayPolicies: [
+            "/items": .stableElementKey(memberName: "id"),
+            "/items/0/children": .stableElementKey(memberName: "id")
+        ])
+        let inventory = try registry.unknownInventory(in: tree, data: data)
+        XCTAssertEqual(inventory.map(\.pointer), ["/items/@s:61/children/@s:78/extra"])
+    }
+
+    func testOpaqueNestedArrayInventoryDoesNotLeakDescendants() throws {
+        let data = Data("{\"known\":{\"opaque\":[{\"secret\":1}]}}".utf8)
+        let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/known"],
+            arrayPolicies: ["/known/opaque": .opaqueArray])
+        let inventory = try registry.unknownInventory(in: tree, data: data)
+        XCTAssertEqual(inventory.count, 1)
+        XCTAssertEqual(inventory[0].pointer, "/known/opaque")
+    }
+
+    func testOpaqueArrayInsideStableElementIsInventoriedAsOneOpaqueMember() throws {
+        let data = Data("{\"items\":[{\"id\":\"a\",\"opaque\":[{\"secret\":1}]}]}".utf8)
+        let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items", "/items/0/id"],
+            arrayPolicies: ["/items": .stableElementKey(memberName: "id"),
+                            "/items/0/opaque": .opaqueArray])
+        let inventory = try registry.unknownInventory(in: tree, data: data)
+        XCTAssertEqual(inventory.count, 1)
+        XCTAssertEqual(inventory[0].pointer, "/items/@s:61/opaque")
+    }
+
+    func testOpaqueArrayWriterRejectsInsertRemoveAndReorder() throws {
+        let data = Data("{\"items\":[1,2]}".utf8)
+        let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/items"])
+        let writer = AdaptationJSONCandidateWriter()
+        XCTAssertThrowsError(try writer.write(data, tree: tree,
+            edits: [.insertArrayElement(pointer: "/items", index: 1, rawJSON: Data("3".utf8))], registry: registry))
+        XCTAssertThrowsError(try writer.write(data, tree: tree,
+            edits: [.removeArrayElement(pointer: "/items", index: 0)], registry: registry))
+        XCTAssertThrowsError(try writer.write(data, tree: tree,
+            edits: [.reorderArray(pointer: "/items", indices: [1, 0])], registry: registry))
     }
 }

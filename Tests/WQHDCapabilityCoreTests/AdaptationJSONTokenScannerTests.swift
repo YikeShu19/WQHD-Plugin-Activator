@@ -74,4 +74,57 @@ final class AdaptationJSONTokenScannerTests: XCTestCase {
         XCTAssertThrowsError(try damaged.validateInvariants(data: data))
     }
 
+    func testLegacyBudgetInitializerDerivesLimitsAndSaturatesOverflow() {
+        let budget = AdaptationResourceBudget(maximumBytes: 1024, maximumDepth: 64,
+            maximumNodes: 100, maximumStringBytes: 256, maximumArrayItems: 20)
+        XCTAssertTrue(budget.isValid)
+        XCTAssertEqual(budget.maximumMembers, 20)
+        XCTAssertEqual(budget.maximumTokens, 1024)
+        XCTAssertEqual(budget.maximumWorkUnits, 1144)
+        let huge = AdaptationResourceBudget(maximumBytes: Int.max, maximumDepth: 64,
+            maximumNodes: Int.max, maximumStringBytes: Int.max, maximumArrayItems: Int.max)
+        XCTAssertEqual(huge.maximumWorkUnits, Int.max)
+        XCTAssertTrue(huge.isValid)
+    }
+
+    func testExplicitBudgetRelationshipsAreValidated() {
+        XCTAssertFalse(AdaptationResourceBudget(maximumBytes: 100, maximumDepth: 8,
+            maximumNodes: 10, maximumStringBytes: 20, maximumArrayItems: 5,
+            maximumMembers: 6, maximumTokens: 100, maximumWorkUnits: 30).isValid)
+        XCTAssertFalse(AdaptationResourceBudget(maximumBytes: 100, maximumDepth: 8,
+            maximumNodes: 10, maximumStringBytes: 20, maximumArrayItems: 5,
+            maximumMembers: 5, maximumTokens: 101, maximumWorkUnits: 30).isValid)
+        XCTAssertFalse(AdaptationResourceBudget(maximumBytes: 100, maximumDepth: 8,
+            maximumNodes: 10, maximumStringBytes: 20, maximumArrayItems: 5,
+            maximumMembers: 5, maximumTokens: 100, maximumWorkUnits: 0).isValid)
+    }
+
+    func testTokenMemberAndWorkBudgetsHaveExactBoundaries() throws {
+        let data = Data("{\"a\":1}".utf8)
+        let exact = AdaptationResourceBudget(maximumBytes: data.count, maximumDepth: 1,
+            maximumNodes: 2, maximumStringBytes: 8, maximumArrayItems: 2,
+            maximumMembers: 1, maximumTokens: 3, maximumWorkUnits: 4)
+        XCTAssertNoThrow(try AdaptationJSONScanner(budget: exact).scan(data))
+        let tokenLimit = AdaptationResourceBudget(maximumBytes: data.count, maximumDepth: 1,
+            maximumNodes: 2, maximumStringBytes: 8, maximumArrayItems: 2,
+            maximumMembers: 1, maximumTokens: 2, maximumWorkUnits: 4)
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: tokenLimit).scan(data))
+        let memberLimit = AdaptationResourceBudget(maximumBytes: 64, maximumDepth: 1,
+            maximumNodes: 3, maximumStringBytes: 8, maximumArrayItems: 2,
+            maximumMembers: 1, maximumTokens: 5, maximumWorkUnits: 7)
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: memberLimit).scan(Data("{\"a\":1,\"b\":2}".utf8)))
+        let workLimit = AdaptationResourceBudget(maximumBytes: data.count, maximumDepth: 1,
+            maximumNodes: 2, maximumStringBytes: 8, maximumArrayItems: 2,
+            maximumMembers: 1, maximumTokens: 3, maximumWorkUnits: 3)
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: workLimit).scan(data))
+    }
+
+    func testDepthBoundaryAllowsSixtyFourAndRejectsSixtyFive() throws {
+        let accepted = Data((String(repeating: "[", count: 64) + "0" + String(repeating: "]", count: 64)).utf8)
+        let rejected = Data((String(repeating: "[", count: 65) + "0" + String(repeating: "]", count: 65)).utf8)
+        let budget = AdaptationResourceBudget(maximumBytes: 1024, maximumDepth: 64,
+            maximumNodes: 256, maximumStringBytes: 32, maximumArrayItems: 2)
+        XCTAssertNoThrow(try AdaptationJSONScanner(budget: budget).scan(accepted))
+        XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(rejected))
+    }
 }
