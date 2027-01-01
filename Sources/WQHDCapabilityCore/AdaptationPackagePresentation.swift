@@ -67,7 +67,7 @@ public struct AdaptationCapabilityPresentation: Codable, Hashable, Sendable {
 public enum AdaptationPackagePresentationMapper {
     public static func map(_ report: AdaptationPackageValidationReport,
                            isHistorical: Bool = false) -> AdaptationPackagePresentation {
-        let codes = Array(Set(report.issues.map(\\.code) + report.trust.issues.map(\\.code))).sorted()
+        let codes = Array(Set(report.issues.map(.code) + report.trust.issues.map(.code))).sorted()
         let status: AdaptationPackagePresentationStatus
         if report.issues.contains(where: { $0.status == .fail }) || report.status == .fail {
             status = .structureInvalid
@@ -95,7 +95,7 @@ public enum AdaptationPackagePresentationMapper {
             status = .assessmentPending
         }
 
-        let key = "adaptation.package.\\(status.rawValue.lowercased())"
+        let key = "adaptation.package.\(status.rawValue.lowercased())"
         let historical = isHistorical || status == .expired || status == .staleOrConflict ||
             status == .clockUntrusted || status == .identityMismatch
         return AdaptationPackagePresentation(status: status,
