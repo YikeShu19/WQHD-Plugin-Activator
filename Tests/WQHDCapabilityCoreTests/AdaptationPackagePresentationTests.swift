@@ -98,8 +98,14 @@ final class AdaptationPackagePresentationTests: XCTestCase {
         let value = AdaptationPackagePresentationMapper.map(report(), isHistorical: true)
         XCTAssertEqual(value.status, .readyForAssessment)
         XCTAssertTrue(value.isHistoricalReadOnly)
-        XCTAssertTrue(value.canBeginFeatureAssessment)
+        XCTAssertFalse(value.canBeginFeatureAssessment)
         XCTAssertFalse(value.featureSwitchEnabled)
+    }
+
+    func testMissingTemporalEvidenceNeverProducesReadyState() {
+        let value = AdaptationPackagePresentationMapper.map(report(temporal: nil))
+        XCTAssertEqual(value.status, .trustUnknown)
+        XCTAssertFalse(value.canBeginFeatureAssessment)
     }
 
     func testCapabilityPresentationNeverEnablesSwitch() {
@@ -114,6 +120,15 @@ final class AdaptationPackagePresentationTests: XCTestCase {
         let value = AdaptationPackagePresentationMapper.map(decision)
         XCTAssertTrue(value.mayEnterAuthorizationFlow)
         XCTAssertFalse(value.featureSwitchEnabled)
+
+        let incomplete = TargetScope(targetID: "target", platform: .unknown,
+            bundleID: .unknown, appVersion: .unknown, appBuild: .unknown,
+            osVersion: .unknown, osBuild: .unknown, distributionChannel: .unknown,
+            installationMode: .unknown, architecture: .unknown)
+        let incompleteDecision = CapabilityDecision(featureID: "feature",
+            capabilityStatus: .confirmedAvailable, reasonCodes: ["E4_CONFIRMED"],
+            evidenceIDs: ["e4"], evaluatedScope: incomplete, evaluationTimestamp: evaluatedAt)
+        XCTAssertFalse(AdaptationPackagePresentationMapper.map(incompleteDecision).mayEnterAuthorizationFlow)
     }
 
     func testLegacyReportCodableWithoutTemporalFieldDecodes() throws {

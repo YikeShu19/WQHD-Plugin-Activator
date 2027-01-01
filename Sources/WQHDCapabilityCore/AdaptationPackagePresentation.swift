@@ -84,7 +84,7 @@ public enum AdaptationPackagePresentationMapper {
         } else if report.freshness.state == .stale || report.freshness.state == .conflict {
             status = .staleOrConflict
         } else if report.trust.status != .pass ||
-                    report.manifestTemporal?.state == .unknown ||
+                    report.manifestTemporal?.state != .current ||
                     report.identity == nil || report.identity?.status == .unknown ||
                     report.freshness.state == .unknown {
             status = .trustUnknown
@@ -101,7 +101,7 @@ public enum AdaptationPackagePresentationMapper {
         return AdaptationPackagePresentation(status: status,
             titleLocalizationKey: key + ".title", detailLocalizationKey: key + ".detail",
             issueCodeReferences: codes, isHistoricalReadOnly: historical,
-            canBeginFeatureAssessment: status == .readyForAssessment,
+            canBeginFeatureAssessment: status == .readyForAssessment && !isHistorical,
             featureSwitchEnabled: false)
     }
 
@@ -109,6 +109,7 @@ public enum AdaptationPackagePresentationMapper {
         let status = AdaptationCapabilityPresentationStatus(rawValue: decision.capabilityStatus.rawValue) ?? .pending
         return AdaptationCapabilityPresentation(featureID: decision.featureID, status: status,
             reasonCodeReferences: decision.reasonCodes, evidenceReferences: decision.evidenceIDs,
-            mayEnterAuthorizationFlow: status == .confirmedAvailable, featureSwitchEnabled: false)
+            mayEnterAuthorizationFlow: status == .confirmedAvailable && decision.evaluatedScope.isComplete &&
+                !decision.evidenceIDs.isEmpty, featureSwitchEnabled: false)
     }
 }
