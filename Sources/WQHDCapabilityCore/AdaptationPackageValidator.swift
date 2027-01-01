@@ -8,7 +8,27 @@ public struct AdaptationPackageValidator: Sendable {
                          context: AdaptationPackageValidationContext? = nil) -> AdaptationPackageValidationReport {
         let schemaIssues = AdaptationPackageSchemaValidator().validate(envelope)
         let semantic = AdaptationPackageSemanticDecoder().validate(envelope, context: context)
-        let trust = AdaptationPackageTrustEvaluator().evaluate(trustSnapshot)
+        let evaluationDate = context?.evaluatedAt ?? trustSnapshot.evaluatedAt
+        let timestampConflict = context?.evaluatedAt != nil && trustSnapshot.evaluatedAt != nil &&
+            context!.evaluatedAt != trustSnapshot.evaluatedAt!
+        let temporal = AdaptationManifestTemporalValidator().evaluate(envelope,
+            evaluatedAt: timestampConflict ? nil : evaluationDate)
+        let effectiveTimeState: AdaptationTrustState
+        if trustSnapshot.timeState != .verified {
+            effectiveTimeState = trustSnapshot.timeState
+        } else {
+            switch temporal.state {
+            case .current: effectiveTimeState = .verified
+            case .expired: effectiveTimeState = .expired
+            case .notYetValid, .unknown: effectiveTimeState = .unknown
+            }
+        }
+        let effectiveTrustSnapshot = AdaptationTrustSnapshot(snapshotID: trustSnapshot.snapshotID,
+            signatureState: trustSnapshot.signatureState, publisherState: trustSnapshot.publisherState,
+            digestState: trustSnapshot.digestState, revocationState: trustSnapshot.revocationState,
+            timeState: effectiveTimeState, revisionState: trustSnapshot.revisionState,
+            evaluatedAt: timestampConflict ? nil : evaluationDate)
+        let trust = AdaptationPackageTrustEvaluator().evaluate(effectiveTrustSnapshot)
         let freshness = AdaptationFreshnessInvalidationEngine().evaluate(scopeID: scopeID,
             knownDimensions: knownDimensions, changes: changes)
         var identity: AdaptationIdentityMatchResult?

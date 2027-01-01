@@ -115,13 +115,14 @@ public struct AdaptationTrustSnapshot: Codable, Hashable, Sendable {
     public let revocationState: AdaptationTrustState
     public let timeState: AdaptationTrustState
     public let revisionState: AdaptationTrustState
+    public let evaluatedAt: Date?
     public init(snapshotID: String, signatureState: AdaptationTrustState = .unknown,
                 publisherState: AdaptationTrustState = .unknown, digestState: AdaptationTrustState = .unknown,
                 revocationState: AdaptationTrustState = .unknown, timeState: AdaptationTrustState = .unknown,
-                revisionState: AdaptationTrustState = .unknown) {
+                revisionState: AdaptationTrustState = .unknown, evaluatedAt: Date? = nil) {
         self.snapshotID = snapshotID; self.signatureState = signatureState; self.publisherState = publisherState
         self.digestState = digestState; self.revocationState = revocationState; self.timeState = timeState
-        self.revisionState = revisionState
+        self.revisionState = revisionState; self.evaluatedAt = evaluatedAt
     }
 }
 public struct AdaptationTrustResult: Codable, Hashable, Sendable {

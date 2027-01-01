@@ -286,12 +286,7 @@ public struct AdaptationPackageSchemaValidator: Sendable {
         }) { issue("WQADP-SCH-004", path, .fail) }
     }
     private func parseISO8601(_ value: String?) -> Date? {
-        guard let value else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: value)
+        AdaptationISO8601Timestamp.parse(value)
     }
     private func isPositiveInteger(_ value: AdaptationJSONValue?, rawLexeme: String?) -> Bool {
         guard case .number = value, let rawLexeme,
