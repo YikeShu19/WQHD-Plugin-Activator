@@ -252,7 +252,12 @@ public struct TargetAppIdentitySnapshot: Codable, Hashable, Sendable {
         return TargetScope(targetID: targetID, platform: value(platform), bundleID: value(bundleID),
             appVersion: value(appMarketingVersion), appBuild: value(appBuild), osVersion: value(osVersion),
             osBuild: value(osBuild), distributionChannel: distributionChannel, installationMode: mode,
-            architecture: architecture, identitySnapshotID: snapshotID, identityRevision: identityRevision)
+            architecture: architecture, identitySnapshotID: snapshotID, identityRevision: identityRevision,
+            guestHostBundleID: executionContext.guestHost?.hostBundleID,
+            guestHostAppVersion: executionContext.guestHost?.hostAppVersion,
+            guestHostAppBuild: executionContext.guestHost?.hostAppBuild,
+            guestHostInstanceID: executionContext.guestHost?.hostInstanceID,
+            guestContainerInstanceID: executionContext.guestHost?.guestContainerInstanceID)
     }
 
     /// Projects the snapshot into the legacy assessment scope. This is a data projection only;

@@ -53,8 +53,21 @@ public struct TargetScope: Codable, Hashable, Sendable {
     public let architecture: TargetArchitecture
     public let identitySnapshotID: String?
     public let identityRevision: Int?
+    public let identityApplicabilityID: String?
+    public let guestHostBundleID: String?
+    public let guestHostAppVersion: String?
+    public let guestHostAppBuild: String?
+    public let guestHostInstanceID: String?
+    public let guestContainerInstanceID: String?
 
-    public init(targetID: String, platform: ScopeValue, bundleID: ScopeValue, appVersion: ScopeValue, appBuild: ScopeValue, osVersion: ScopeValue, osBuild: ScopeValue, distributionChannel: DistributionChannel, installationMode: InstallationMode, architecture: TargetArchitecture, identitySnapshotID: String? = nil, identityRevision: Int? = nil) {
+    public init(targetID: String, platform: ScopeValue, bundleID: ScopeValue, appVersion: ScopeValue,
+                appBuild: ScopeValue, osVersion: ScopeValue, osBuild: ScopeValue,
+                distributionChannel: DistributionChannel, installationMode: InstallationMode,
+                architecture: TargetArchitecture, identitySnapshotID: String? = nil,
+                identityRevision: Int? = nil, identityApplicabilityID: String? = nil,
+                guestHostBundleID: String? = nil, guestHostAppVersion: String? = nil,
+                guestHostAppBuild: String? = nil, guestHostInstanceID: String? = nil,
+                guestContainerInstanceID: String? = nil) {
         self.targetID = targetID
         self.platform = platform
         self.bundleID = bundleID
@@ -67,6 +80,29 @@ public struct TargetScope: Codable, Hashable, Sendable {
         self.architecture = architecture
         self.identitySnapshotID = identitySnapshotID
         self.identityRevision = identityRevision
+        self.identityApplicabilityID = identityApplicabilityID
+        self.guestHostBundleID = guestHostBundleID
+        self.guestHostAppVersion = guestHostAppVersion
+        self.guestHostAppBuild = guestHostAppBuild
+        self.guestHostInstanceID = guestHostInstanceID
+        self.guestContainerInstanceID = guestContainerInstanceID
+    }
+
+    public var hasVerifiedIdentityBinding: Bool {
+        guard identitySnapshotID.map({ !$0.isEmpty }) == true, (identityRevision ?? 0) > 0,
+              identityApplicabilityID.map({ !$0.isEmpty }) == true else { return false }
+        switch installationMode {
+        case .standaloneOfficialApp:
+            return guestHostBundleID == nil && guestHostAppVersion == nil && guestHostAppBuild == nil &&
+                guestHostInstanceID == nil && guestContainerInstanceID == nil
+        case .liveContainerGuest:
+            return [guestHostBundleID, guestHostAppVersion, guestHostAppBuild,
+                    guestHostInstanceID, guestContainerInstanceID].allSatisfy {
+                guard let value = $0 else { return false }
+                return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        case .unknown: return false
+        }
     }
 
     public var isComplete: Bool {

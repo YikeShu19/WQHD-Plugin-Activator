@@ -36,6 +36,7 @@ public struct P2EvidenceLink: Codable, Equatable, Sendable {
     public let limitation: String
     public let location: InspectionEvidenceLocation
     public let evidenceObservedAtMilliseconds: Int64?
+    public let reportCreatedAtMilliseconds: Int64?
     public let reviewerKind: String
 
     public init(materialID: UUID, batchID: UUID, batchGeneration: UUID, stagedObjectID: UUID,
@@ -66,6 +67,7 @@ public struct P2EvidenceLink: Codable, Equatable, Sendable {
         basis = reference.basis; level = reference.level; observedValue = reference.observedValue
         limitation = reference.limitation; location = reference.location
         evidenceObservedAtMilliseconds = verified.envelope.evidenceObservedAtMilliseconds
+        reportCreatedAtMilliseconds = verified.envelope.createdAtMilliseconds
         reviewerKind = "automatedProducer"
     }
 }

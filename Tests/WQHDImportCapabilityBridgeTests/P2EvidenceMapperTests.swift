@@ -73,15 +73,9 @@ final class P2EvidenceMapperTests: XCTestCase {
         let result = try P2EvidenceMapper.map(materialID: material, batchID: batch,
             repository: repo, reportStore: store, scope: scope())
         XCTAssertFalse(result.candidates.isEmpty)
-        XCTAssertEqual(result.evidenceRecords.count, result.candidates.count)
-        XCTAssertTrue(result.evidenceRecords.allSatisfy {
-            $0.grade == .e0 && $0.evidenceType == .staticAnalysis &&
-            $0.sourceLocator.artifactID == material.uuidString.lowercased()
-        })
-        let decision = CapabilityStatusDeriver().derive(
-            CapabilityAssessmentRequest(featureID: "synthetic.feature", scope: scope(), evidence: result.evidenceRecords),
-            evaluatedAt: Date())
-        XCTAssertEqual(decision.capabilityStatus, .identifiableOnly)
+        XCTAssertTrue(result.evidenceRecords.isEmpty)
+        XCTAssertEqual(result.status, .candidatesOnly)
+        XCTAssertTrue(result.nonPromotableReasons.contains("VERIFIED_TARGET_CONTEXT_REQUIRED"))
     }
     func testMissingScopeLeavesCandidatesUnpromoted() throws {
         let (root, repo, store, material, batch) = try fixture()
@@ -98,7 +92,8 @@ final class P2EvidenceMapperTests: XCTestCase {
         let result = try P2EvidenceMapper.map(materialID: material, batchID: batch,
             repository: repo, reportStore: store, scope: scope())
         XCTAssertFalse(result.candidates.isEmpty)
-        XCTAssertEqual(result.evidenceRecords.count, result.candidates.count)
+        XCTAssertTrue(result.evidenceRecords.isEmpty)
+        XCTAssertEqual(result.status, .candidatesOnly)
     }
     func testStableIDsAndLosslessObservationFields() throws {
         let (root, repo, store, material, batch) = try fixture()
@@ -108,4 +103,64 @@ final class P2EvidenceMapperTests: XCTestCase {
         XCTAssertEqual(a.candidates.map { $0.link.evidenceID }, b.candidates.map { $0.link.evidenceID })
         XCTAssertTrue(a.candidates.allSatisfy { !$0.link.subject.isEmpty && !$0.link.observedValue.isEmpty && !$0.link.limitation.isEmpty })
     }
+    func testP2MapperRequiresVerifiedTimeAssessmentAndLeavesLocalClockAsCandidate() throws {
+        let (root, repo, store, material, batch) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let version = try NumericDottedVersion("27.0")
+        let snapshot = TargetAppIdentitySnapshot(snapshotID: "bridge-snapshot", identityRevision: 1,
+            targetID: "synthetic", platform: "iOS", bundleID: "example.synthetic",
+            appMarketingVersion: "27.0", appBuild: "27A1", osVersion: "27.0", osBuild: "27A1",
+            distributionChannel: .appStore, architecture: .arm64,
+            executionContext: TargetExecutionContext(route: .standaloneOfficialApp),
+            capturedAt: now.addingTimeInterval(-60),
+            identityEvidenceReferences: [IdentityEvidenceReference(evidenceID: "identity-direct",
+                coveredFields: Set(IdentityField.allCases), role: .directObservation)],
+            installationInstanceID: "install-1")
+        let identityRecord = EvidenceRecord(evidenceID: "identity-direct", evidenceType: .targetObservation,
+            grade: .e4, result: .pass, scope: snapshot.makeTargetScope(),
+            sourceLocator: EvidenceSourceLocator(kind: .targetObservation,
+                artifactSHA256: String(repeating: "d", count: 64), methodSummary: "synthetic direct observation"),
+            observedAt: snapshot.capturedAt!, reviewer: "synthetic-test")
+        let applicability = TargetAppApplicability(applicabilityID: "synthetic-applicability",
+            targetID: "synthetic", platform: "iOS", bundleID: "example.synthetic",
+            appVersionRange: VersionRange(lowerBound: VersionBound(version, inclusive: true),
+                upperBound: VersionBound(version, inclusive: true)),
+            appBuildConstraint: .exact("27A1"),
+            osVersionRange: VersionRange(lowerBound: VersionBound(version, inclusive: true),
+                upperBound: VersionBound(version, inclusive: true)),
+            osBuildConstraint: .exact("27A1"), allowedChannels: [.appStore],
+            architectureConstraint: .allowList([.arm64]), allowedRoutes: [.standaloneOfficialApp],
+            requiredIdentityFields: Set(IdentityField.allCases))
+        let context = try VerifiedTargetContext.verify(snapshot: snapshot, applicability: applicability,
+            identityEvidence: [identityRecord], evaluatedAt: now)
+        let time = EvidenceTimeAssessment(observedAt: now.addingTimeInterval(-5), recordedAt: now,
+            evaluatedAt: now, source: .localSystemClock, trustState: .unverified)
+        let invalidation = InvalidationResolution.resolve(scopeID: context.scope.canonicalScopeID,
+            knownDimensions: [], events: [])
+        let result = try P2EvidenceMapper.map(materialID: material, batchID: batch,
+            repository: repo, reportStore: store, context: context,
+            timeAssessment: time, invalidation: invalidation)
+        XCTAssertFalse(result.candidates.isEmpty)
+        XCTAssertTrue(result.evidenceRecords.isEmpty)
+        XCTAssertTrue(result.nonPromotableReasons.contains("LOCAL_CLOCK_TIME_UNVERIFIED"))
+
+        let link = try XCTUnwrap(result.candidates.first?.link)
+        let trusted = EvidenceTimeAssessment(
+            observedAt: Date(timeIntervalSince1970: Double(try XCTUnwrap(link.evidenceObservedAtMilliseconds)) / 1_000),
+            recordedAt: Date(timeIntervalSince1970: Double(try XCTUnwrap(link.reportCreatedAtMilliseconds)) / 1_000),
+            evaluatedAt: now, source: .trustedExternal, trustState: .verified)
+        let promoted = try P2EvidenceMapper.map(materialID: material, batchID: batch,
+            repository: repo, reportStore: store, context: context,
+            timeAssessment: trusted, invalidation: invalidation)
+        XCTAssertEqual(promoted.evidenceRecords.count, promoted.candidates.count)
+        XCTAssertTrue(promoted.evidenceRecords.allSatisfy {
+            $0.grade == EvidenceGrade.e0 && $0.scope.identityApplicabilityID == applicability.applicabilityID
+        })
+        let decision = CapabilityStatusDeriver().derive(
+            CapabilityAssessmentRequest(featureID: "synthetic.feature", scope: context.scope,
+                evidence: promoted.evidenceRecords), evaluatedAt: now)
+        XCTAssertEqual(decision.capabilityStatus, CapabilityStatus.identifiableOnly)
+    }
+
 }

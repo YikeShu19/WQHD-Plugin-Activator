@@ -63,12 +63,11 @@ public enum P2EvidenceMapper {
             throw P2EvidenceMappingError.resourceBudgetExceeded
         }
 
-        let targetScope = scope.flatMap { $0.isComplete ? $0 : nil }
         let observedAt = verified.envelope.evidenceObservedAtMilliseconds
-        var reasons: [String] = []
+        var reasons: [String] = ["VERIFIED_TARGET_CONTEXT_REQUIRED", "EVIDENCE_TIME_ASSESSMENT_REQUIRED"]
         if scope == nil { reasons.append("TARGET_SCOPE_NOT_SUPPLIED") }
-        else if targetScope == nil { reasons.append("TARGET_SCOPE_INCOMPLETE") }
-        if observedAt == nil { reasons.append("TRUSTED_OBSERVATION_TIME_MISSING") }
+        else { reasons.append("LEGACY_SCOPE_CANNOT_PROMOTE_EVIDENCE") }
+        if observedAt == nil { reasons.append("EVIDENCE_OBSERVATION_TIME_MISSING") }
         var candidates: [ArtifactEvidenceCandidate] = []
         var records: [EvidenceRecord] = []
         var aggregate = 0
@@ -112,23 +111,64 @@ public enum P2EvidenceMapper {
             }
             aggregate = total.partialValue
             candidates.append(ArtifactEvidenceCandidate(link: link, sourceLocator: locator))
-            if let targetScope, let observedAt, observedAt >= 0 {
-                let observedDate = Date(timeIntervalSince1970: Double(observedAt) / 1000.0)
-                let record = EvidenceRecord(evidenceID: link.evidenceID, evidenceType: .staticAnalysis,
-                    grade: .e0, result: .pass, scope: targetScope, sourceLocator: locator,
-                    observedAt: observedDate, expiresAt: nil, invalidatingEvents: [],
-                    limitations: [reference.limitation], reviewer: "automated:WQHDStaticInspector")
-                guard record.isUsable(at: Date()) else {
-                    throw P2EvidenceMappingError.invalidEvidenceReference
-                }
-                records.append(record)
-            }
+
         }
         let partial = index.omittedReferenceCount > 0
         if partial { reasons.append("EVIDENCE_INDEX_OMITTED_REFERENCES") }
-        let promoted = records.count == candidates.count && targetScope != nil && observedAt != nil
-        return P2EvidenceMappingResult(status: partial ? .partial : (promoted ? .complete : .candidatesOnly),
+        return P2EvidenceMappingResult(status: partial ? .partial : .candidatesOnly,
             candidates: candidates, evidenceRecords: records, nonPromotableReasons: reasons,
             omittedReferenceCount: index.omittedReferenceCount)
+    }
+
+    public static func map(materialID: UUID, batchID: UUID,
+                           repository: any InventoryRepository, reportStore: ReportStore,
+                           context: VerifiedTargetContext, timeAssessment: EvidenceTimeAssessment,
+                           invalidation: InvalidationResolution) throws -> P2EvidenceMappingResult {
+        let base = try map(materialID: materialID, batchID: batchID, repository: repository,
+                           reportStore: reportStore, scope: nil)
+        guard context.scope.isComplete, context.scope.hasVerifiedIdentityBinding else {
+            return P2EvidenceMappingResult(status: .candidatesOnly, candidates: base.candidates,
+                evidenceRecords: [], nonPromotableReasons: base.nonPromotableReasons + ["VERIFIED_SCOPE_INCOMPLETE"],
+                omittedReferenceCount: base.omittedReferenceCount)
+        }
+        guard timeAssessment.isPromotable else {
+            return P2EvidenceMappingResult(status: .candidatesOnly, candidates: base.candidates,
+                evidenceRecords: [], nonPromotableReasons: base.nonPromotableReasons + [timeAssessment.nonPromotableReason],
+                omittedReferenceCount: base.omittedReferenceCount)
+        }
+        guard invalidation.scopeID == context.scope.canonicalScopeID,
+              invalidation.state != .unknown, invalidation.state != .conflict else {
+            return P2EvidenceMappingResult(status: .candidatesOnly, candidates: base.candidates,
+                evidenceRecords: [], nonPromotableReasons: base.nonPromotableReasons + ["INVALIDATION_UNKNOWN_OR_SCOPE_MISMATCH"],
+                omittedReferenceCount: base.omittedReferenceCount)
+        }
+        guard let observedAt = timeAssessment.observedAt else {
+            return P2EvidenceMappingResult(status: .candidatesOnly, candidates: base.candidates,
+                evidenceRecords: [], nonPromotableReasons: base.nonPromotableReasons + ["EVIDENCE_OBSERVATION_TIME_MISSING"],
+                omittedReferenceCount: base.omittedReferenceCount)
+        }
+        var records: [EvidenceRecord] = []
+        for candidate in base.candidates {
+            let observedMilliseconds = Int64((observedAt.timeIntervalSince1970 * 1_000).rounded())
+            let recordedMilliseconds = Int64((timeAssessment.recordedAt.timeIntervalSince1970 * 1_000).rounded())
+            guard candidate.link.evidenceObservedAtMilliseconds == observedMilliseconds,
+                  candidate.link.reportCreatedAtMilliseconds == recordedMilliseconds,
+                  timeAssessment.recordedAt <= timeAssessment.evaluatedAt else {
+                throw P2EvidenceMappingError.invalidEvidenceReference
+            }
+            let events = invalidation.eventIDs(forEvidenceID: candidate.link.evidenceID)
+            let record = EvidenceRecord(evidenceID: candidate.link.evidenceID, evidenceType: .staticAnalysis,
+                grade: .e0, result: .pass, scope: context.scope, sourceLocator: candidate.sourceLocator,
+                observedAt: observedAt, expiresAt: nil, invalidatingEvents: events.sorted(),
+                limitations: [candidate.link.limitation], reviewer: "automated:WQHDStaticInspector")
+            guard record.isUsable(at: timeAssessment.evaluatedAt) else {
+                throw P2EvidenceMappingError.invalidEvidenceReference
+            }
+            records.append(record)
+        }
+        let partial = base.omittedReferenceCount > 0
+        return P2EvidenceMappingResult(status: partial ? .partial : .complete,
+            candidates: base.candidates, evidenceRecords: records,
+            nonPromotableReasons: [], omittedReferenceCount: base.omittedReferenceCount)
     }
 }
