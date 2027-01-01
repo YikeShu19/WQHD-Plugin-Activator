@@ -127,4 +127,25 @@ final class AdaptationJSONTokenScannerTests: XCTestCase {
         XCTAssertNoThrow(try AdaptationJSONScanner(budget: budget).scan(accepted))
         XCTAssertThrowsError(try AdaptationJSONScanner(budget: budget).scan(rejected))
     }
+
+    func testNumberLexemesAndDigestsRemainDistinctIncludingNegativeZero() throws {
+        let lexemes = ["0", "-0", "1", "1.0", "1e0"]
+        var digests = Set<String>()
+        for lexeme in lexemes {
+            let data = Data("{\"n\":\(lexeme)}".utf8)
+            let tree = try AdaptationJSONScanner(budget: budget).scan(data).tree
+            XCTAssertEqual(tree.numberLexeme(at: "/n"), lexeme)
+            XCTAssertNoThrow(try tree.validateInvariants(data: data))
+            digests.insert(tree.source.sha256)
+            if lexeme == "-0" {
+                guard case .number(let value)? = tree.semanticProjection.objectValue?["n"] else {
+                    return XCTFail("Expected numeric legacy projection")
+                }
+                XCTAssertEqual(value, 0)
+                XCTAssertEqual(value.sign, .minus)
+            }
+        }
+        XCTAssertEqual(digests.count, lexemes.count)
+    }
+
 }

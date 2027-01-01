@@ -118,4 +118,24 @@ final class AdaptationJSONRoundTripPipelineTests: XCTestCase {
         XCTAssertThrowsError(try AdaptationJSONRoundTripPipeline(scanner: .init(budget: budget)).verify(data,
             replacements: ["/items/0/id": Data("\"b\"".utf8)], registry: registry))
     }
+
+    func testEditedCandidateHasIndependentDigestAndEvidenceBinding() throws {
+        let data = Data("{\"known\":1,\"unknown\":{\"n\":1.0}}".utf8)
+        let registry = AdaptationJSONSchemaFieldRegistry(knownJSONPointers: ["/known"],
+            knownValueKinds: ["/known": .number])
+        let result = try AdaptationJSONRoundTripPipeline(scanner: .init(budget: budget)).verify(
+            data, replacements: ["/known": Data("2".utf8)], registry: registry)
+        let source = try AdaptationJSONScanner(budget: budget).scan(data).tree.source
+        let sourceDigest = AdaptationJSONSourceIdentity.digest(data)
+        let candidateDigest = AdaptationJSONSourceIdentity.digest(result.candidate)
+        XCTAssertNotEqual(sourceDigest, candidateDigest)
+        XCTAssertEqual(result.evidence.sourceSHA256, sourceDigest)
+        XCTAssertEqual(result.evidence.candidateSHA256, candidateDigest)
+        XCTAssertTrue(String(decoding: result.candidate, as: UTF8.self).contains("\"n\":1.0"))
+        XCTAssertTrue(result.evidence.unknownBytesPreserved)
+        XCTAssertTrue(result.evidence.validatesBinding(source: source,
+            candidate: result.candidate, profileKey: nil,
+            edits: [.replaceValue(pointer: "/known", rawJSON: Data("2".utf8))]))
+    }
+
 }

@@ -113,4 +113,38 @@ final class AdaptationPackageHardeningTests: XCTestCase {
         XCTAssertEqual(result.formatProfiles.count, 1)
     }
 
+
+    func testAllFormatIntegerFieldsUseRawLexemesAndRejectOutOfRangeValues() throws {
+        let cases: [(String, String, String)] = [
+            ("\"revision\":1", "\"revision\":9007199254740993", "/features/0/data_format/revision"),
+            ("\"maximum_length\":1024", "\"maximum_length\":9007199254740993", "/features/0/data_format/structural_constraints/maximum_length"),
+            ("\"maximum_depth\":16", "\"maximum_depth\":9007199254740993", "/features/0/data_format/structural_constraints/maximum_depth"),
+            ("\"maximum_entries\":1000", "\"maximum_entries\":9007199254740993", "/features/0/data_format/structural_constraints/maximum_entries")
+        ]
+        for (original, replacement, pointer) in cases {
+            let text = String(decoding: fixture(), as: UTF8.self).replacingOccurrences(of: original, with: replacement)
+            let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(text.utf8))
+            XCTAssertEqual(envelope.rawSyntaxTree?.numberLexeme(at: pointer), "9007199254740993")
+            let semantic = AdaptationPackageSemanticDecoder().validate(envelope)
+            let failPaths = semantic.formatProfiles.first?.issues.filter { $0.status == .fail }.map(\.path) ?? []
+            XCTAssertFalse(failPaths.contains("fmt1.revision"))
+            XCTAssertFalse(failPaths.contains("fmt1.numeric_constraints"))
+        }
+
+        let invalidCases: [(String, String, String)] = [
+            ("\"revision\":1", "\"revision\":9223372036854775808", "fmt1.revision"),
+            ("\"maximum_length\":1024", "\"maximum_length\":9223372036854775808", "fmt1.numeric_constraints"),
+            ("\"maximum_depth\":16", "\"maximum_depth\":9223372036854775808", "fmt1.numeric_constraints"),
+            ("\"maximum_entries\":1000", "\"maximum_entries\":9223372036854775808", "fmt1.numeric_constraints")
+        ]
+        for (original, replacement, expectedPath) in invalidCases {
+            let text = String(decoding: fixture(), as: UTF8.self).replacingOccurrences(of: original, with: replacement)
+            let envelope = try AdaptationPackageEnvelopeParser(budget: budget).parse(Data(text.utf8))
+            let semantic = AdaptationPackageSemanticDecoder().validate(envelope)
+            XCTAssertTrue(semantic.formatProfiles.first?.issues.contains {
+                $0.status == .fail && $0.path == expectedPath
+            } ?? false, expectedPath)
+        }
+    }
+
 }
