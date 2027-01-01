@@ -186,7 +186,8 @@ public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
     public let issues: [AdaptationValidationIssue]
     public let trust: AdaptationTrustResult
     public let freshness: AdaptationFreshnessResult
-    public let manifestTemporal: AdaptationManifestTemporalResult?\n    public let identity: AdaptationIdentityMatchResult?
+    public let manifestTemporal: AdaptationManifestTemporalResult?
+    public let identity: AdaptationIdentityMatchResult?
     public let featureGraphs: [AdaptationFeatureGraphResult]
     public let formatProfiles: [AdaptationValidationResult]
     public let formatSamples: [String: AdaptationFormatSampleResult]
@@ -195,7 +196,8 @@ public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
     public let recommendations: AdaptationRecommendationPresentation?
     public init(status: AdaptationValidationStatus, issues: [AdaptationValidationIssue],
                 trust: AdaptationTrustResult, freshness: AdaptationFreshnessResult,
-                manifestTemporal: AdaptationManifestTemporalResult? = nil,\n                identity: AdaptationIdentityMatchResult? = nil,
+                manifestTemporal: AdaptationManifestTemporalResult? = nil,
+                identity: AdaptationIdentityMatchResult? = nil,
                 featureGraphs: [AdaptationFeatureGraphResult] = [],
                 formatProfiles: [AdaptationValidationResult] = [],
                 formatSamples: [String: AdaptationFormatSampleResult] = [:],
