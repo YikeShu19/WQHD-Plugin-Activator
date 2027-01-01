@@ -158,7 +158,7 @@ public struct AdaptationPackageValidator: Sendable {
             status = .pass
         }
         return AdaptationPackageValidationReport(status: status, issues: issues, trust: trust,
-            freshness: freshness, identity: identity, featureGraphs: semantic.featureGraphs,
+            freshness: freshness, manifestTemporal: temporal, identity: identity, featureGraphs: semantic.featureGraphs,
             formatProfiles: semantic.formatProfiles, formatSamples: semantic.formatSamples,
             rawFormatSamples: semantic.rawFormatSamples, evidenceLedger: evidenceLedger,
             recommendations: semantic.recommendations)

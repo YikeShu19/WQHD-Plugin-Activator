@@ -186,7 +186,7 @@ public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
     public let issues: [AdaptationValidationIssue]
     public let trust: AdaptationTrustResult
     public let freshness: AdaptationFreshnessResult
-    public let identity: AdaptationIdentityMatchResult?
+    public let manifestTemporal: AdaptationManifestTemporalResult?\n    public let identity: AdaptationIdentityMatchResult?
     public let featureGraphs: [AdaptationFeatureGraphResult]
     public let formatProfiles: [AdaptationValidationResult]
     public let formatSamples: [String: AdaptationFormatSampleResult]
@@ -195,14 +195,14 @@ public struct AdaptationPackageValidationReport: Codable, Hashable, Sendable {
     public let recommendations: AdaptationRecommendationPresentation?
     public init(status: AdaptationValidationStatus, issues: [AdaptationValidationIssue],
                 trust: AdaptationTrustResult, freshness: AdaptationFreshnessResult,
-                identity: AdaptationIdentityMatchResult? = nil,
+                manifestTemporal: AdaptationManifestTemporalResult? = nil,\n                identity: AdaptationIdentityMatchResult? = nil,
                 featureGraphs: [AdaptationFeatureGraphResult] = [],
                 formatProfiles: [AdaptationValidationResult] = [],
                 formatSamples: [String: AdaptationFormatSampleResult] = [:],
                 rawFormatSamples: [String: Data] = [:], evidenceLedger: AdaptationEvidenceLedgerResult? = nil,
                 recommendations: AdaptationRecommendationPresentation? = .init(items: [], isAdvisoryOnly: true)) {
         self.status = status; self.issues = issues; self.trust = trust; self.freshness = freshness
-        self.identity = identity; self.featureGraphs = featureGraphs
+        self.manifestTemporal = manifestTemporal; self.identity = identity; self.featureGraphs = featureGraphs
         self.formatProfiles = formatProfiles; self.formatSamples = formatSamples
         self.rawFormatSamples = rawFormatSamples; self.evidenceLedger = evidenceLedger
         self.recommendations = recommendations
